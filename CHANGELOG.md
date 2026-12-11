@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-11
+
 ### Changed
 - **CLI command structure redesign** (NAVI-645). BREAKING: removes `connect`, `enqueue`, and deprecated `daemon` commands; no-args now prints help instead of starting the host. New surface: `navi run` (headless service), `navi portal [name]` (list/connect portals), `navi thought {list|create|get|update|delete}` (full CRUD via gateway), `navi health`. Portals are compile-time declarations with remote-client-only access. Run is headless only — no in-process TUI. Connection hierarchy: flags > `{NAME}_HOST`/`{NAME}_PORT` env > legacy `NAVI_PORTAL`. — `Semver: minor`
 
