@@ -45,10 +45,23 @@ import (
 	"github.com/flintwillow-software/opennavi/principal"
 )
 
-// PortalEnv names the environment variable a client role reads for the navi's
-// endpoint when no positional argument is given. All the client roles read it,
-// so they agree on where a navi is.
-const PortalEnv = "NAVI_PORTAL"
+// Connection environment variables for client roles (portal, thought, health).
+//
+// Hierarchy: flags > per-navi env ({NAME}_HOST, {NAME}_PORT) > generic env
+// (NAVI_HOST, NAVI_PORT) > legacy (NAVI_PORTAL). Per-portal port overrides use
+// {NAME}_{PORTAL_UPPER}_PORT (e.g., BASTILLI_TUI_PORT).
+const (
+	// PortalEnv is the legacy env var for the portal endpoint.
+	PortalEnv = "NAVI_PORTAL"
+)
+
+// EnvHost and EnvPort are the generic env vars for connection resolution.
+// Per-navi binaries should set their own prefixed versions (e.g.,
+// BASTILLI_HOST, BASTILLI_PORT) via the resolvePortalEndpoint logic.
+const (
+	EnvHost = "NAVI_HOST"
+	EnvPort = "NAVI_PORT"
+)
 
 // PartitionArgs splits a role's argument list into flags and positionals, so a
 // role may accept its flags and its positional argument in ANY order.
