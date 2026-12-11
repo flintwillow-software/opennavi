@@ -3,6 +3,7 @@ package registry
 import (
 	"encoding/json"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -189,4 +190,75 @@ func TestValidateArgsIsTheExportedEntryPoint(t *testing.T) {
 	if err := ValidateArgs(json.RawMessage(`not json`), map[string]any{}); err == nil {
 		t.Fatal("ValidateArgs must report a malformed schema")
 	}
+}
+
+// ── NAVI-651: the schema cache must be safe under concurrent dispatch ──────
+
+// TestSchemaCheckerConcurrentValidate is the regression test for NAVI-651. One
+// schemaChecker is shared by every Dispatch on a Registry, and the bridge
+// dispatches each tool call on its own goroutine — so parallel tool calls
+// reach Validate simultaneously. Before the cache was guarded, two goroutines
+// missing the cache together wrote the map at once, which is a
+// `fatal error: concurrent map writes`: the process dies, so this test aborts
+// the whole test binary rather than failing a single case.
+//
+// Run under -race to catch the unsynchronized access directly; without it, the
+// crash is probabilistic (the runtime only detects concurrent writes when they
+// actually overlap).
+func TestSchemaCheckerConcurrentValidate(t *testing.T) {
+	c := newSchemaChecker()
+	// Distinct schemas guarantee concurrent misses: each goroutine compiles and
+	// inserts a key no other goroutine is inserting, while they all share the
+	// one map.
+	const n = 64
+	schemas := make([]Schema, n)
+	for i := range schemas {
+		schemas[i] = mustParse(t, `{"type":"object","required":["id"],"properties":{"id":{"type":"integer","minimum":0}}}`+strings.Repeat(" ", i))
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(n)
+	for i := range schemas {
+		go func(s Schema) {
+			defer wg.Done()
+			var m map[string]any
+			if err := json.Unmarshal([]byte(`{"id":7}`), &m); err != nil {
+				t.Errorf("test args not an object: %v", err)
+				return
+			}
+			// Repeat so readers and writers interleave on a shared map.
+			for k := 0; k < 4; k++ {
+				if err := c.Validate(s, m); err != nil {
+					t.Errorf("concurrent validate: %v", err)
+					return
+				}
+			}
+		}(schemas[i])
+	}
+	wg.Wait()
+}
+
+// TestSchemaCheckerConcurrentSameSchema exercises the same key from every
+// goroutine, so concurrent misses collide on ONE cache entry — the interleaving
+// where the write-lock re-check matters.
+func TestSchemaCheckerConcurrentSameSchema(t *testing.T) {
+	c := newSchemaChecker()
+	s := mustParse(t, `{"type":"object","required":["id"],"properties":{"id":{"type":"integer"}}}`)
+
+	var m map[string]any
+	if err := json.Unmarshal([]byte(`{"id":1}`), &m); err != nil {
+		t.Fatalf("test args not an object: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(32)
+	for i := 0; i < 32; i++ {
+		go func() {
+			defer wg.Done()
+			if err := c.Validate(s, m); err != nil {
+				t.Errorf("concurrent validate: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
 }
