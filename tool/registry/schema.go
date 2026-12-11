@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 )
 
 // Schema is a JSON Schema (a pragmatic subset) that tool-call arguments
@@ -78,7 +79,14 @@ func normalizeArgs(args map[string]any) (map[string]any, error) {
 
 // schemaChecker validates decoded arguments against parsed schemas.
 // Parsing happens lazily and is memoized per Schema value.
+//
+// The mutex is not optional. One checker is shared by every Dispatch on a
+// Registry, and the bridge dispatches each tool call on its OWN goroutine
+// (internal/bridge), so two parallel tool calls reach Validate at once. An
+// unsynchronized map write there is a `fatal error: concurrent map writes`,
+// which kills the process rather than returning an error (NAVI-651).
 type schemaChecker struct {
+	mu    sync.RWMutex
 	cache map[string]parsedSchema
 }
 
@@ -108,8 +116,18 @@ func newSchemaChecker() *schemaChecker {
 // first use. A `{}` schema accepts any object.
 func (c *schemaChecker) Validate(schema Schema, args map[string]any) error {
 	key := string(schema.raw)
+
+	// The hit path is the common one — take the read lock only, so concurrent
+	// tool calls validating already-seen schemas do not serialize behind each
+	// other.
+	c.mu.RLock()
 	parsed, ok := c.cache[key]
+	c.mu.RUnlock()
+
 	if !ok {
+		// Compile outside the write lock: compilation is pure and a duplicate
+		// compile of the same schema is harmless, whereas holding the lock
+		// across JSON parsing would block every other tool call.
 		var doc map[string]any
 		if err := json.Unmarshal(schema.raw, &doc); err != nil {
 			return fmt.Errorf("schema is not a JSON object: %w", err)
@@ -118,9 +136,19 @@ func (c *schemaChecker) Validate(schema Schema, args map[string]any) error {
 		if err != nil {
 			return err
 		}
-		parsed = p
-		c.cache[key] = parsed
+
+		// Re-check under the write lock: another goroutine may have inserted
+		// the same key while this one was compiling.
+		c.mu.Lock()
+		if existing, ok := c.cache[key]; ok {
+			parsed = existing
+		} else {
+			c.cache[key] = p
+			parsed = p
+		}
+		c.mu.Unlock()
 	}
+
 	return validateAgainst(parsed, args, "")
 }
 
