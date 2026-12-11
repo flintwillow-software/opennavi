@@ -7,57 +7,33 @@ import (
 	"testing"
 )
 
-// TestCommandForRoutesRoles pins the role table, which is the whole CLI
-// surface: one host role, three client roles, and the aliases that keep
-// existing command lines working.
-func TestCommandForRoutesRoles(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		args []string
-		want string
-		rest []string
-		code int
-	}{
-		{"host", []string{"host", "--model", "m"}, "host", []string{"--model", "m"}, 0},
-		{"run is an alias", []string{"run", "--daemon"}, "host", []string{"--daemon"}, 0},
-		{"daemon is host --daemon", []string{"daemon", "-db", "x"}, "host", []string{"-db", "x", "--daemon"}, 0},
-		{"connect", []string{"connect", "127.0.0.1:8090"}, "connect", []string{"127.0.0.1:8090"}, 0},
-		{"enqueue", []string{"enqueue", "--db", "x"}, "enqueue", []string{"--db", "x"}, 0},
-		{"health", []string{"health"}, "health", nil, 0},
-		{"help", []string{"--help"}, "help", nil, 0},
-		{"bare", nil, "", nil, 0},
-		{"flags with no role", []string{"--daemon"}, "", []string{"--daemon"}, 0},
-		{"unknown", []string{"frobnicate"}, "", nil, 2},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			name, rest, code := commandFor(tc.args)
-			if name != tc.want || code != tc.code {
-				t.Fatalf("commandFor(%v) = (%q, %v, %d), want (%q, _, %d)", tc.args, name, rest, code, tc.want, tc.code)
-			}
-			if len(rest) != len(tc.rest) {
-				t.Fatalf("commandFor(%v) rest = %v, want %v", tc.args, rest, tc.rest)
-			}
-			for i := range rest {
-				if rest[i] != tc.rest[i] {
-					t.Fatalf("commandFor(%v) rest = %v, want %v", tc.args, rest, tc.rest)
-				}
-			}
-		})
-	}
-}
-
-// TestDefaultRoleOrientsWithoutATerminal is the bare-`navi` behaviour: a test
-// process has no terminal on stdout, so the default role must orient instead
-// of starting a UI.
-func TestDefaultRoleOrientsWithoutATerminal(t *testing.T) {
-	out, code := captureStdout(t, func() int { return defaultRole(nil) })
+// TestDispatchHelpOnNoArgs pins the new behavior: no args prints usage.
+func TestDispatchHelpOnNoArgs(t *testing.T) {
+	out, code := captureStdout(t, func() int { return dispatch(nil) })
 	if code != 0 {
-		t.Fatalf("exit code = %d, want 0 (nothing went wrong)", code)
+		t.Fatalf("exit code = %d, want 0", code)
 	}
-	for _, want := range []string{"navi host", "navi connect", "navi enqueue", "navi health"} {
+	for _, want := range []string{"navi run", "navi portal", "navi thought", "navi health"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("usage missing %q:\n%s", want, out)
 		}
+	}
+}
+
+// TestDispatchUnknownCommand tests that unknown commands print usage to stderr.
+func TestDispatchUnknownCommand(t *testing.T) {
+	old := os.Stderr
+	r, w, _ := os.Pipe()
+	os.Stderr = w
+	code := dispatch([]string{"frobnicate"})
+	_ = w.Close()
+	os.Stderr = old
+	blob, _ := io.ReadAll(r)
+	if code != 2 {
+		t.Fatalf("exit code = %d, want 2", code)
+	}
+	if !strings.Contains(string(blob), "unknown command") {
+		t.Errorf("stderr missing 'unknown command':\n%s", blob)
 	}
 }
 

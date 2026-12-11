@@ -29,7 +29,6 @@ import (
 	"github.com/flintwillow-software/opennavi/navi"
 	"github.com/flintwillow-software/opennavi/portal"
 	"github.com/flintwillow-software/opennavi/portal/gateway"
-	"github.com/flintwillow-software/opennavi/portal/tui"
 	"github.com/flintwillow-software/opennavi/principal"
 	"github.com/flintwillow-software/opennavi/thought"
 	"github.com/flintwillow-software/opennavi/tool"
@@ -57,7 +56,6 @@ type runParams struct {
 	// webhookAddr is the webhook ingress listen address (ADR 0029). The navi
 	// owns the listener; a connector declares only its route.
 	webhookAddr string
-	daemonMode  bool
 	// noThinking turns a reasoning model's hidden reasoning off (Ollama's
 	// `think: false`), so the model answers instead of spending its budget
 	// thinking. Absent from the config it says nothing at all.
@@ -128,7 +126,7 @@ func serveReferenceNavi(p runParams) error {
 			DenyTools:  rc.Tools.Blocked,
 		}),
 		navi.WithWorkers(p.workers),
-		navi.WithQueueConfig(queueConfig(rc, !p.daemonMode)),
+		navi.WithQueueConfig(queueConfig(rc, false)),
 		navi.WithShortTermMemory(),
 		// Record the start-time connector health so a later `navi health`
 		// sees a degraded metrics or portal listener without reading logs
@@ -217,14 +215,6 @@ func serveReferenceNavi(p runParams) error {
 	}
 	if err := addPortals(n, p, n); err != nil {
 		return err
-	}
-
-	if p.daemonMode {
-		go func() {
-			readSession(n.Thoughts, p.logger)
-			p.cancel()
-		}()
-		fmt.Println("navi run --daemon — headless; type a message; Ctrl+C parks the current thought; Ctrl+D ends the session")
 	}
 
 	return n.Run(p.ctx)
@@ -442,18 +432,6 @@ func addPortals(n *navi.Navi, p runParams, auth portal.Authorizer) error {
 			return err
 		}
 	}
-	if !p.daemonMode {
-		tp := tui.NewPortal()
-		if err := n.Portals.Add(tp); err != nil {
-			return err
-		}
-		// Quitting the TUI ends the run (park-in-flight semantics come
-		// from the navi's shutdown path).
-		go func() {
-			<-tp.Done()
-			p.cancel()
-		}()
-	}
 	return nil
 }
 
@@ -480,12 +458,7 @@ func connectorHealthRecorder(rc config.RuntimeConfig, p runParams) navi.HealthRe
 					"connector": h.Name, "addr": h.Addr, "error": h.Reason,
 				})
 			}
-			// A human-readable line alongside the structured log; only in
-			// daemon mode, where stderr is the console (in TUI mode the
-			// alt-screen owns the terminal).
-			if p.daemonMode {
-				fmt.Fprintf(os.Stderr, "navi: WARNING: connector %s is degraded: %s\n", h.Name, h.Reason)
-			}
+			fmt.Fprintf(os.Stderr, "navi: WARNING: connector %s is degraded: %s\n", h.Name, h.Reason)
 		}
 	}
 }

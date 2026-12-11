@@ -56,6 +56,10 @@ type Navi struct {
 	Models     *Collection[model.Provider]
 	Connectors *Collection[connector.Connector]
 	Portals    *Collection[portal.Portal]
+	// PortalDefs holds the compile-time portal declarations (name, description,
+	// default port) for CLI enumeration. Populate during composition; the CLI
+	// layer reads it to present available portals.
+	PortalDefs *PortalRegistry
 	Modes      *Collection[Mode]
 	// Roles and Groups are the compiled authorization policy (ADR 0021
 	// decisions 3 and 5): declared here like tools and models, compiled
@@ -442,6 +446,7 @@ func New(name string, opts ...Option) *Navi {
 			"connector", nil, validateConnector),
 		Portals: newCollection[portal.Portal](
 			"portal", nil, validatePortal),
+		PortalDefs: newPortalRegistry(),
 		Modes: newCollection("mode",
 			func(m Mode) string { return m.Name }, validateMode),
 		Roles: newCollection("role",
@@ -807,6 +812,7 @@ func (n *Navi) freeze() {
 	n.Models.freeze()
 	n.Connectors.freeze()
 	n.Portals.freeze()
+	n.PortalDefs.freeze()
 	n.Modes.freeze()
 	n.Datastores.freeze()
 }

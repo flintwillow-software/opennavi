@@ -8,17 +8,16 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"strings"
 	"syscall"
 
 	"github.com/flintwillow-software/opennavi/internal/ops/logging"
 )
 
-// runHost is the `navi host` role: this process IS the navi — it assembles the
-// reference navi through navi.New and serves it. The TUI is the front door;
-// --daemon is the headless presentation, which also serves the HTTP portal
-// gateway (remote portal attachments) when --portal-addr is set.
+// runHost is the `navi run` role: this process IS the navi — it assembles
+// the reference navi through navi.New and serves it as a headless service.
+// Portals are served via their listen addresses (--portal-addr); there is no
+// in-process TUI.
 func runHost(args []string) error {
 	fs := flag.NewFlagSet("host", flag.ExitOnError)
 	runtimeFile := fs.String("config", "", "path to runtime config YAML (optional)")
@@ -39,15 +38,13 @@ func runHost(args []string) error {
 	logLevel := fs.String("log-level", "", "log level: debug, info, warn, error (default info; empty = config/default)")
 	logFormat := fs.String("log-format", "", "log format: human | json (default: human on an interactive TTY, json otherwise)")
 	logFile := fs.String("log-file", "", "log file path (default stderr; files log JSON)")
-	daemonMode := fs.Bool("daemon", false, "headless presentation: no TUI, stdin-loop session driver, no foreground slot")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
-	// Log routing (NAVI-331): in TUI mode the Bubble Tea alt-screen owns
-	// the terminal, so logs go to <db-dir>/navi.log unless --log-file is
-	// explicit; --daemon keeps stderr.
-	route := resolveLogRoute(*daemonMode, *logFile, *dbPath)
+	// Log routing: run is always a service — logs to stderr by default,
+	// or to the file named by --log-file.
+	route := resolveLogRoute(*logFile)
 	var openedLogFile string
 	var lw io.Writer = os.Stderr
 	if route.path != "" {
@@ -93,7 +90,6 @@ func runHost(args []string) error {
 		oidcIssuer:   *oidcIssuer,
 		oidcAudience: *oidcAudience,
 		devAllowAll:  *devAllowAll,
-		daemonMode:   *daemonMode,
 		noThinking:   *noThinking,
 		logger:       logger,
 		slogLogger:   slogFrom(lw, human, slogLevel(*logLevel)),
@@ -133,31 +129,17 @@ func isTTY(f *os.File) bool {
 	return fi.Mode()&os.ModeCharDevice != 0
 }
 
-// logRoute is the resolved log destination for a run (NAVI-331): stderr
-// (the console) or a file path. Exactly one of them is used.
+// logRoute is the resolved log destination for a run: stderr (the
+// console) or a file path. Exactly one of them is used.
 type logRoute struct {
 	stderr bool   // render to stderr (the console)
 	path   string // file path ("" when stderr)
 }
 
-// resolveLogRoute applies the NAVI-331 routing decision:
-//   - explicit --log-file always wins (both modes) → file;
-//   - TUI mode (not --daemon) with no --log-file → default file
-//     <db-dir>/navi.log (the alt-screen owns the terminal; JSON per the
-//     file convention);
-//   - --daemon with no --log-file → stderr (that's its console).
-func resolveLogRoute(daemonMode bool, logFile, dbPath string) logRoute {
+// resolveLogRoute: explicit --log-file wins; otherwise logs to stderr.
+func resolveLogRoute(logFile string) logRoute {
 	if logFile != "" {
 		return logRoute{path: logFile}
 	}
-	if !daemonMode {
-		return logRoute{path: defaultLogPath(dbPath)}
-	}
 	return logRoute{stderr: true}
-}
-
-// defaultLogPath is the TUI-mode default: navi.log under the DB's
-// directory (the DB path's parent — the run's data dir by convention).
-func defaultLogPath(dbPath string) string {
-	return filepath.Join(filepath.Dir(dbPath), "navi.log")
 }
