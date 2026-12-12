@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Memory tools included in capability ceiling** — `capabilityCeiling()` now appends `stm_write` and `ltm_*` names when `WithShortTermMemory()` is declared, so roles can grant them at validation time before assembly adds the actual tools. (NAVI-656) — `Semver: patch`
+
 ## [0.7.3] - 2026-12-12
 
 ### Fixed

@@ -48,6 +48,15 @@ func (n *Navi) capabilityCeiling() CapabilitySet {
 	for _, t := range tools {
 		toolNames = append(toolNames, t.Def.Name)
 	}
+	// Memory tools are assembled during Run (assembleMemory), not at
+	// declaration time. When WithShortTermMemory() is set they WILL exist at
+	// runtime, so the ceiling must account for them now — otherwise a role
+	// cannot grant call:stm_write because it exceeds the ceiling at Validate()
+	// time (NAVI-656).
+	if n.shortTermMemory {
+		toolNames = append(toolNames,
+			"stm_write", "ltm_write", "ltm_search", "ltm_read", "ltm_prune", "ltm_backfill")
+	}
 	regs := n.Types.All()
 	types := make([]object.Type, 0, len(regs))
 	for _, reg := range regs {
