@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Removed extra templates** — only `navi-standard` is kept as the reference. `navi-code`, `navi-daemon`, `navi-fleet`, and `navi-sqlite` are deleted. navi-standard updated to the new CLI command structure (run, portal, thought, health). — `Semver: patch`
+
 ## [0.7.4] - 2026-12-12
 
 ### Fixed
