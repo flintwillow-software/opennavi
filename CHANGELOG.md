@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-12
+
 ### Fixed
 - **Blocked thoughts do not preempt** — a thought with unsatisfied dependencies cannot execute, so it no longer triggers preemption of running thoughts. Fixes the race where implicit-dep children would park their own parents. — `Semver: patch`
 
