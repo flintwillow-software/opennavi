@@ -514,7 +514,11 @@ func (q *Queue) Enqueue(t *Thought) error {
 	t.UpdatedAt = time.Now().UTC()
 	q.pending = append(q.pending, t)
 	q.sortPending()
-	if q.findSlotFor(t) == "" {
+	// Preemption only applies to claimable thoughts — a blocked one
+	// (unsatisfied dependencies) cannot execute yet, so it must not preempt
+	// anything. Without this check, an implicit-dep child at p1 would park
+	// its own parent at p4 (NAVI-657).
+	if q.findSlotFor(t) == "" && q.depsSatisfied(t) {
 		if victim := q.preemptCandidate(t); victim != "" {
 			q.preempt(victim, t, &evts)
 		}
