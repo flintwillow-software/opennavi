@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-12
+
 ### Added
 - **Thought client supports Ed25519 signed-request authentication** — `--key`, `--principal`, and `--key-id` flags on all `thought` subcommands, matching the gateway's `Navi-Ed25519` auth scheme. Also generates a thought ID on `thought create`. — `Semver: patch`
 
