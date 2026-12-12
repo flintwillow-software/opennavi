@@ -48,9 +48,9 @@ import (
 	"github.com/flintwillow-software/opennavi/model/ollama"
 	"github.com/flintwillow-software/opennavi/model/tokenizer"
 	"github.com/flintwillow-software/opennavi/navi"
+	"github.com/flintwillow-software/opennavi/navi/cli"
 	"github.com/flintwillow-software/opennavi/portal"
 	"github.com/flintwillow-software/opennavi/portal/gateway"
-	"github.com/flintwillow-software/opennavi/portal/tui"
 	"github.com/flintwillow-software/opennavi/principal"
 	"github.com/flintwillow-software/opennavi/thought"
 	"github.com/flintwillow-software/opennavi/tool"
@@ -58,11 +58,52 @@ import (
 	"github.com/flintwillow-software/opennavi/tool/todo"
 )
 
+const usage = `navi-standard — the reference navi template
+
+  navi-standard                  this help
+  navi-standard run              host this navi (headless service)
+  navi-standard portal           list available portals
+  navi-standard portal <name>    connect to a portal on a running navi
+  navi-standard thought          manage the thought queue
+  navi-standard health [flags]   probe a navi
+`
+
 func main() {
-	if err := run(); err != nil {
-		fmt.Fprintln(os.Stderr, "navi-standard:", err)
-		os.Exit(1)
+	os.Exit(dispatch(os.Args[1:]))
+}
+
+func dispatch(args []string) int {
+	if len(args) == 0 || args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
+		fmt.Print(usage)
+		return 0
 	}
+	switch args[0] {
+	case "run":
+		return fail(run())
+	case "portal":
+		return fail(cli.Portal(args[1:], portalDefs()))
+	case "thought":
+		return fail(cli.Thought(args[1:]))
+	case "health":
+		return fail(cli.Health(args[1:]))
+	default:
+		fmt.Fprintf(os.Stderr, "navi-standard: unknown command %q\n\n%s", args[0], usage)
+		return 2
+	}
+}
+
+func portalDefs() []cli.PortalDef {
+	return []cli.PortalDef{
+		{Name: "tui", Description: "Terminal UI portal"},
+	}
+}
+
+func fail(err error) int {
+	if err == nil {
+		return 0
+	}
+	fmt.Fprintln(os.Stderr, "navi-standard:", err)
+	return 1
 }
 
 func run() error {
@@ -724,6 +765,12 @@ func declarePolicy(n *navi.Navi) error {
 // service:cli with an Ed25519 key against a trust store) — that path is not
 // needed locally and is deliberately not configured here.
 func declarePortals(n *navi.Navi) error {
+	// Portal declarations: compile-time metadata for CLI enumeration.
+	n.PortalDefs.Register(portal.Def{
+		Name:        "tui",
+		Description: "Terminal UI portal",
+	})
+
 	addr := strings.TrimSpace(os.Getenv("NAVI_PORTAL_ADDR"))
 	if addr != "" {
 		control := portal.NewControl(n)
@@ -731,11 +778,6 @@ func declarePortals(n *navi.Navi) error {
 			return err
 		}
 		if err := n.Portals.Add(gateway.New(addr, control)); err != nil {
-			return err
-		}
-	}
-	if !headless() && stdoutIsTTY() {
-		if err := n.Portals.Add(tui.NewPortal()); err != nil {
 			return err
 		}
 	}
