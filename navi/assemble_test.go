@@ -145,14 +145,18 @@ func TestDeferralEndToEnd(t *testing.T) {
 	}
 	waitStatus(t, n, "t1", "complete")
 
+	// Find the successor: the first non-t1 thought that declared skills.
+	// Extra thoughts (cleanup, verification) may also exist but are not the
+	// one under test.
 	var successor string
 	for _, x := range n.Thoughts.GetThoughts() {
-		if x.ID != "t1" {
+		if x.ID != "t1" && len(x.Skills) > 0 {
 			successor = x.ID
+			break
 		}
 	}
 	if successor == "" {
-		t.Fatal("the agent did not queue a follow-up thought")
+		t.Fatal("the agent did not queue a follow-up thought with declared skills")
 	}
 	waitStatus(t, n, successor, "complete")
 

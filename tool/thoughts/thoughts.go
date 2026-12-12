@@ -627,6 +627,32 @@ func handleCreate(ctx context.Context, args map[string]any, handle registry.Queu
 		}
 		t.DeferUntil = due
 	}
+	// Implicit dependency on the creator (NAVI-657): when a running thought
+	// creates a child, the child is blocked until the creator completes.
+	// This prevents children from executing while their parent is still active,
+	// regardless of concurrency settings.
+	if creatorID := thought.ThoughtIDFromContext(ctx); creatorID != "" && creatorID != t.ID {
+		if creator, err := handle.Queue.GetThought(creatorID); err == nil &&
+			(creator.Status == thought.ThoughtRunning || creator.Status == thought.ThoughtPending) {
+			already := false
+			for _, dep := range t.DependsOn {
+				if dep == creatorID {
+					already = true
+					break
+				}
+			}
+			if !already {
+				t.DependsOn = append(t.DependsOn, creatorID)
+				// Mark as implicit so the plan-close mechanism doesn't treat
+				// it as a user-declared plan stage.
+				if t.Metadata == nil {
+					t.Metadata = make(map[string]string)
+				}
+				t.Metadata["implicit_dep"] = creatorID
+			}
+		}
+	}
+
 	if err := handle.Queue.Enqueue(t); err != nil {
 		return "", fmt.Errorf("thoughts_create: enqueue: %w", err)
 	}

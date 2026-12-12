@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Implicit dependency on creator** — when a running thought calls `thoughts_create`, the child is blocked until the parent completes. Prevents race conditions with concurrent workers. Marked in metadata so plan-close ignores it. (NAVI-657) — `Semver: minor`
+
 ### Changed
 - **Removed extra templates** — only `navi-standard` is kept as the reference. `navi-code`, `navi-daemon`, `navi-fleet`, and `navi-sqlite` are deleted. navi-standard updated to the new CLI command structure (run, portal, thought, health). — `Semver: patch`
 
