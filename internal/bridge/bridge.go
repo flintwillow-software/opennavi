@@ -56,6 +56,11 @@ type Options struct {
 	// originator rather than as the navi. The composition root supplies it;
 	// this package stays free of any policy vocabulary.
 	Authorize func(name string) error
+	// BaseCtx, when non-nil, is the parent context for every tool dispatch.
+	// The runner sets it to carry the current thought's ID so queue-attached
+	// tools can identify their caller (NAVI-657). Timeout/cancellation are
+	// still applied per-call on top of this base.
+	BaseCtx context.Context
 }
 
 // Bind registers every active registry tool that passes the Options
@@ -112,7 +117,7 @@ func Bind(ex *agent.ToolExecutor, reg *registry.Registry, opts Options) ([]strin
 			timeout = override
 		}
 
-		ex.RegisterTool(agentTool(def), dispatchHandler(reg, def.Name, timeout, opts.Authorize))
+		ex.RegisterTool(agentTool(def), dispatchHandler(reg, def.Name, timeout, opts.Authorize, opts.BaseCtx))
 		bound = append(bound, name)
 	}
 	sort.Strings(bound)
@@ -133,7 +138,7 @@ func agentTool(def registry.ToolDefinition) agent.AgentTool {
 // dispatchHandler wraps reg.Dispatch with the per-call authorization check
 // and the timeout envelope. The handler's signature matches agent.ToolExecutor's
 // (no ctx): the timeout context is built here.
-func dispatchHandler(reg *registry.Registry, name string, timeout time.Duration, authorize func(string) error) func(map[string]any) (string, error) {
+func dispatchHandler(reg *registry.Registry, name string, timeout time.Duration, authorize func(string) error, baseCtx context.Context) func(map[string]any) (string, error) {
 	return func(args map[string]any) (string, error) {
 		// Authorization precedes argument handling: a caller who may not call
 		// the tool learns nothing about what it expects, and no work is done
@@ -148,7 +153,10 @@ func dispatchHandler(reg *registry.Registry, name string, timeout time.Duration,
 			return "", fmt.Errorf("%s: encode arguments: %w", name, err)
 		}
 
-		ctx := context.Background()
+		ctx := baseCtx
+		if ctx == nil {
+			ctx = context.Background()
+		}
 		if timeout > 0 {
 			var cancel context.CancelFunc
 			ctx, cancel = context.WithTimeout(ctx, timeout)

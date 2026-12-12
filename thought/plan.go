@@ -28,9 +28,14 @@ func Plan(t *Thought, all []*Thought) []*Thought {
 		start = t
 		byID[t.ID] = t
 	}
+	// Build the dependent map, excluding implicit deps (metadata "implicit_dep")
+	// so the plan-close mechanism only sees user-declared plan edges.
 	dependents := make(map[string][]string, len(all))
 	for _, o := range all {
 		for _, dep := range o.DependsOn {
+			if o.Metadata["implicit_dep"] == dep {
+				continue // implicit scheduling edge, not a plan stage
+			}
 			dependents[dep] = append(dependents[dep], o.ID)
 		}
 	}
@@ -43,7 +48,12 @@ func Plan(t *Thought, all []*Thought) []*Thought {
 		queue = queue[1:]
 		next := append([]string(nil), dependents[id]...)
 		if cur := byID[id]; cur != nil {
-			next = append(next, cur.DependsOn...)
+			for _, dep := range cur.DependsOn {
+				if cur.Metadata["implicit_dep"] == dep {
+					continue // skip implicit edges in backward walk
+				}
+				next = append(next, dep)
+			}
 		}
 		for _, nid := range next {
 			if seen[nid] {

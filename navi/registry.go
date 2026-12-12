@@ -1,6 +1,7 @@
 package navi
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/flintwillow-software/opennavi/internal/bridge"
@@ -131,7 +132,8 @@ func (n *Navi) bindOptions(t *thought.Thought) (bridge.Options, error) {
 
 	allowed := intersectAllowed(requested, n.Permissions.AllowTools, n.Permissions.DenyTools)
 	opts := bridge.Options{
-		Policy: bridge.Policy{Allowed: allowed, Blocked: blocked},
+		Policy:  bridge.Policy{Allowed: allowed, Blocked: blocked},
+		BaseCtx: thought.WithThoughtID(context.Background(), t.ID),
 	}
 	if maxAccess != tool.AccessExecute {
 		for lvl := tool.AccessReadOnly; lvl <= maxAccess; lvl++ {
