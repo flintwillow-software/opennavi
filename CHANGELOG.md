@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-12
+
 ### Added
 - **Implicit dependency on creator** — when a running thought calls `thoughts_create`, the child is blocked until the parent completes. Prevents race conditions with concurrent workers. Marked in metadata so plan-close ignores it. (NAVI-657) — `Semver: minor`
 
