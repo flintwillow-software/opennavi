@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Thought client pretty output** — gateway objects have a nested `fields` wrapper that `printPretty` now unwraps correctly, and the result column is shown. — `Semver: patch`
+
 ## [0.7.2] - 2026-12-12
 
 ### Added

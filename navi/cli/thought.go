@@ -458,15 +458,21 @@ func printPretty(objs []map[string]any) error {
 		return nil
 	}
 	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "ID\tSTATUS\tPRIORITY\tMODEL\tUPDATED\tPROMPT")
+	fmt.Fprintln(w, "ID\tSTATUS\tPRIORITY\tMODEL\tUPDATED\tRESULT\tPROMPT")
 	for _, obj := range objs {
-		id := strVal(obj, "id")
-		status := strVal(obj, "status")
-		prio := intVal(obj, "priority")
-		model := strVal(obj, "model")
-		updated := strVal(obj, "updated_at")
-		prompt := truncate(strVal(obj, "prompt"), 60)
-		fmt.Fprintf(w, "%s\t%s\t%d\t%s\t%s\t%s\n", id, status, prio, model, updated, prompt)
+		// The gateway wraps objects as {"fields": {...}, "id": "...", "type": "..."}.
+		fields := obj
+		if f, ok := obj["fields"].(map[string]any); ok {
+			fields = f
+		}
+		id := strVal(fields, "id")
+		status := strVal(fields, "status")
+		prio := intVal(fields, "priority")
+		model := strVal(fields, "model")
+		updated := strVal(fields, "updated_at")
+		result := truncate(strVal(fields, "result"), 50)
+		prompt := truncate(strVal(fields, "prompt"), 40)
+		fmt.Fprintf(w, "%s\t%s\t%d\t%s\t%s\t%s\t%s\n", id, status, prio, model, updated, result, prompt)
 	}
 	return w.Flush()
 }
