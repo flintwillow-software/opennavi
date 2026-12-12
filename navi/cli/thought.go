@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -11,6 +12,8 @@ import (
 	"strings"
 	"text/tabwriter"
 	"time"
+
+	"github.com/flintwillow-software/opennavi/portal"
 )
 
 // Thought is the `thought` client role: CRUD operations against a running navi's
@@ -48,6 +51,29 @@ func Thought(args []string) error {
 	}
 }
 
+// authFlags returns the common auth/connection flags shared by all thought subcommands.
+type authFlags struct {
+	url       *string
+	token     *string
+	principal *string
+	key       *string
+	keyID     *string
+}
+
+func addAuthFlags(fs *flag.FlagSet) authFlags {
+	return authFlags{
+		url:       fs.String("url", "", "navi endpoint URL"),
+		token:     fs.String("token", "", "bearer token"),
+		principal: fs.String("principal", "", "principal reference for signed requests"),
+		key:       fs.String("key", "", "path to Ed25519 private key PEM"),
+		keyID:     fs.String("key-id", "", "key ID within the principal"),
+	}
+}
+
+func (a authFlags) resolve() (string, thoughtAuth, error) {
+	return resolveThoughtConnection(*a.url, *a.token, *a.principal, *a.key, *a.keyID)
+}
+
 // ── list ────────────────────────────────────────────────────────────────────
 
 func thoughtList(args []string) error {
@@ -55,15 +81,14 @@ func thoughtList(args []string) error {
 	format := fs.String("format", "pretty", "output format: pretty, json, yaml")
 	status := fs.String("status", "", "filter by status (pending, running, complete, failed, cancelled)")
 	limit := fs.Int("limit", 50, "maximum number of thoughts to show")
-	url := fs.String("url", "", "navi endpoint URL")
-	token := fs.String("token", "", "bearer token")
+	auth := addAuthFlags(fs)
 
 	flags, _ := PartitionArgs(args, fs)
 	if err := fs.Parse(flags); err != nil {
 		return err
 	}
 
-	endpoint, creds, err := resolveThoughtConnection(*url, *token)
+	endpoint, creds, err := auth.resolve()
 	if err != nil {
 		return err
 	}
@@ -102,8 +127,7 @@ func thoughtCreate(args []string) error {
 	provider := fs.String("provider", "", "provider override")
 	model := fs.String("model", "", "model override")
 	mode := fs.String("mode", "", "session mode for this thought")
-	url := fs.String("url", "", "navi endpoint URL")
-	token := fs.String("token", "", "bearer token")
+	auth := addAuthFlags(fs)
 
 	flags, positional := PartitionArgs(args, fs)
 	if err := fs.Parse(flags); err != nil {
@@ -118,14 +142,18 @@ func thoughtCreate(args []string) error {
 		return fmt.Errorf("thought create: priority must be 0-10")
 	}
 
-	endpoint, creds, err := resolveThoughtConnection(*url, *token)
+	endpoint, creds, err := auth.resolve()
 	if err != nil {
 		return err
 	}
 
+	// Generate an ID for the thought (the control channel requires one).
+	id := fmt.Sprintf("cli-%d", time.Now().UnixNano())
+
 	// Enqueue through the control channel.
 	payload := map[string]any{
 		"action":   "enqueue",
+		"id":       id,
 		"prompt":   prompt,
 		"priority": float64(*priority),
 	}
@@ -144,7 +172,7 @@ func thoughtCreate(args []string) error {
 		return fmt.Errorf("thought create: %w", err)
 	}
 	_ = resp
-	fmt.Printf("thought created (priority %d)\n", *priority)
+	fmt.Printf("thought created: %s (priority %d)\n", id, *priority)
 	return nil
 }
 
@@ -153,8 +181,7 @@ func thoughtCreate(args []string) error {
 func thoughtGet(args []string) error {
 	fs := flag.NewFlagSet("thought get", flag.ExitOnError)
 	format := fs.String("format", "pretty", "output format: pretty, json, yaml")
-	url := fs.String("url", "", "navi endpoint URL")
-	token := fs.String("token", "", "bearer token")
+	auth := addAuthFlags(fs)
 
 	flags, positional := PartitionArgs(args, fs)
 	if err := fs.Parse(flags); err != nil {
@@ -164,7 +191,7 @@ func thoughtGet(args []string) error {
 		return fmt.Errorf("thought get: thought ID is required")
 	}
 
-	endpoint, creds, err := resolveThoughtConnection(*url, *token)
+	endpoint, creds, err := auth.resolve()
 	if err != nil {
 		return err
 	}
@@ -188,8 +215,7 @@ func thoughtUpdate(args []string) error {
 	message := fs.String("message", "", "message to steer the running thought with")
 	priority := fs.Int("priority", -1, "bump priority to this value (0-10)")
 	retry := fs.Bool("retry", false, "re-queue a failed thought")
-	url := fs.String("url", "", "navi endpoint URL")
-	token := fs.String("token", "", "bearer token")
+	auth := addAuthFlags(fs)
 
 	flags, positional := PartitionArgs(args, fs)
 	if err := fs.Parse(flags); err != nil {
@@ -200,7 +226,7 @@ func thoughtUpdate(args []string) error {
 	}
 	id := positional[0]
 
-	endpoint, creds, err := resolveThoughtConnection(*url, *token)
+	endpoint, creds, err := auth.resolve()
 	if err != nil {
 		return err
 	}
@@ -234,8 +260,7 @@ func thoughtUpdate(args []string) error {
 
 func thoughtDelete(args []string) error {
 	fs := flag.NewFlagSet("thought delete", flag.ExitOnError)
-	url := fs.String("url", "", "navi endpoint URL")
-	token := fs.String("token", "", "bearer token")
+	auth := addAuthFlags(fs)
 	force := fs.Bool("force", false, "skip confirmation")
 
 	flags, positional := PartitionArgs(args, fs)
@@ -247,7 +272,7 @@ func thoughtDelete(args []string) error {
 	}
 	id := positional[0]
 
-	endpoint, creds, err := resolveThoughtConnection(*url, *token)
+	endpoint, creds, err := auth.resolve()
 	if err != nil {
 		return err
 	}
@@ -274,14 +299,20 @@ func thoughtDelete(args []string) error {
 
 // ── connection helpers ──────────────────────────────────────────────────────
 
-func resolveThoughtConnection(url, token string) (endpoint string, creds map[string]string, err error) {
+// thoughtAuth carries either a bearer token or a credential source for signed requests.
+type thoughtAuth struct {
+	token string
+	cred  portal.CredentialSource
+}
+
+func resolveThoughtConnection(url, token, principalRef, keyPath, keyID string) (endpoint string, auth thoughtAuth, err error) {
 	if url == "" {
 		host := os.Getenv("NAVI_HOST")
 		if host == "" {
 			host = os.Getenv(PortalEnv)
 		}
 		if host == "" {
-			return "", nil, fmt.Errorf("no navi address configured — set $NAVI_HOST or pass --url")
+			return "", thoughtAuth{}, fmt.Errorf("no navi address configured — set $NAVI_HOST or pass --url")
 		}
 		port := os.Getenv("NAVI_PORT")
 		if port != "" {
@@ -292,26 +323,32 @@ func resolveThoughtConnection(url, token string) (endpoint string, creds map[str
 	}
 	ep, err := NormalizeURL(url)
 	if err != nil {
-		return "", nil, err
+		return "", thoughtAuth{}, err
 	}
 
-	creds = map[string]string{}
-	if token != "" {
-		creds["Authorization"] = "Bearer " + token
+	auth = thoughtAuth{token: token}
+	if keyPath != "" {
+		cred, _, cerr := Credential(token, principalRef, keyPath, keyID)
+		if cerr != nil {
+			return "", thoughtAuth{}, cerr
+		}
+		auth.cred = cred
 	}
-	return ep, creds, nil
+	return ep, auth, nil
 }
 
 // ── HTTP helpers ────────────────────────────────────────────────────────────
 
 var httpClient = &http.Client{Timeout: 10 * time.Second}
 
-func gatewayGet(endpoint, path string, creds map[string]string) ([]byte, error) {
+func gatewayGet(endpoint, path string, auth thoughtAuth) ([]byte, error) {
 	req, err := http.NewRequest("GET", endpoint+path, nil)
 	if err != nil {
 		return nil, err
 	}
-	applyAuth(req, creds)
+	if err := signRequest(req, path, nil, auth); err != nil {
+		return nil, err
+	}
 
 	resp, err := httpClient.Do(req)
 	if err != nil {
@@ -329,22 +366,24 @@ func gatewayGet(endpoint, path string, creds map[string]string) ([]byte, error) 
 	return body, nil
 }
 
-func gatewayPost(endpoint, path string, payload any, creds map[string]string) ([]byte, error) {
-	var body io.Reader
+func gatewayPost(endpoint, path string, payload any, auth thoughtAuth) ([]byte, error) {
+	var bodyBytes []byte
 	if payload != nil {
-		blob, err := json.Marshal(payload)
+		var err error
+		bodyBytes, err = json.Marshal(payload)
 		if err != nil {
 			return nil, err
 		}
-		body = bytes.NewReader(blob)
 	}
 
-	req, err := http.NewRequest("POST", endpoint+path, body)
+	req, err := http.NewRequest("POST", endpoint+path, bytes.NewReader(bodyBytes))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	applyAuth(req, creds)
+	if err := signRequest(req, path, bodyBytes, auth); err != nil {
+		return nil, err
+	}
 
 	resp, err := httpClient.Do(req)
 	if err != nil {
@@ -362,10 +401,31 @@ func gatewayPost(endpoint, path string, payload any, creds map[string]string) ([
 	return respBody, nil
 }
 
-func applyAuth(req *http.Request, creds map[string]string) {
-	for k, v := range creds {
-		req.Header.Set(k, v)
+// signRequest applies authentication to a request. It uses the CredentialSource
+// when available (Ed25519 signed requests), otherwise falls back to a bearer token.
+func signRequest(req *http.Request, path string, body []byte, auth thoughtAuth) error {
+	if auth.cred != nil {
+		now := time.Now()
+		cred, err := auth.cred.Credential(req.Method, path, body, now)
+		if err != nil {
+			return fmt.Errorf("sign request: %w", err)
+		}
+		switch cred.Scheme {
+		case portal.SchemeBearer:
+			req.Header.Set("Authorization", "Bearer "+cred.Token)
+		case portal.SchemeEd25519:
+			// Format: Navi-Ed25519 <principal> <key-id> <unix-seconds> <base64url-sig>
+			header := fmt.Sprintf("Navi-Ed25519 %s %s %d %s",
+				cred.Principal.String(), cred.KeyID, cred.SignedAt,
+				base64.RawURLEncoding.EncodeToString(cred.Proof))
+			req.Header.Set("Authorization", header)
+		}
+		return nil
 	}
+	if auth.token != "" {
+		req.Header.Set("Authorization", "Bearer "+auth.token)
+	}
+	return nil
 }
 
 // ── output formatting ───────────────────────────────────────────────────────
