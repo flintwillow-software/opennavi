@@ -234,23 +234,24 @@ func TestSortOrdersThePage(t *testing.T) {
 
 	m, _ := newFilterModel(t, objs)
 
+	// RUNNING leads every key: `mid` is the work happening now, so it sorts
+	// above `hi` (p0) and `lo` (p5) however the page is ordered.
 	m.sortBy = sortPriority
 	m.refreshList()
-	if got := rowIDs(m); got[0] != "hi" || got[1] != "mid" || got[2] != "lo" {
-		t.Fatalf("priority sort = %v, want [hi mid lo]", got)
+	if got := rowIDs(m); got[0] != "mid" || got[1] != "hi" || got[2] != "lo" {
+		t.Fatalf("priority sort = %v, want the running row first [mid hi lo]", got)
 	}
 
 	m.sortBy = sortCreated
 	m.refreshList()
-	if got := rowIDs(m); got[0] != "hi" || got[2] != "lo" {
-		t.Fatalf("created sort = %v, want newest first [hi mid lo]", got)
+	if got := rowIDs(m); got[0] != "mid" || got[1] != "hi" || got[2] != "lo" {
+		t.Fatalf("created sort = %v, want [mid hi lo] (running, then newest first)", got)
 	}
 
 	m.sortBy = sortStatus
 	m.refreshList()
-	// pending(0) < running(2) < complete(4) in the lifecycle vocabulary.
-	if got := rowIDs(m); got[0] != "hi" || got[1] != "mid" || got[2] != "lo" {
-		t.Fatalf("status sort = %v, want [hi mid lo]", got)
+	if got := rowIDs(m); got[0] != "mid" || got[1] != "hi" || got[2] != "lo" {
+		t.Fatalf("status sort = %v, want [mid hi lo]", got)
 	}
 
 	m.sortBy = sortDefault

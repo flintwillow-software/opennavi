@@ -885,16 +885,19 @@ func (m *tuiModel) nextClaimable(pageIDs []string) string {
 	best := ""
 	bestPrio := 1 << 30
 	for _, id := range pageIDs {
-		if m.statusOf(id) != "pending" {
+		// "blocked" is a pending thought that is waiting on a dependency, so it
+		// is still queued work and still eligible to be the head.
+		switch m.statusOf(id) {
+		case "pending", "blocked":
+		default:
 			continue
 		}
-		// Computed HERE from the current statuses rather than read from the
-		// badge: refreshBlocked only runs on a page re-read, so on a feed event
-		// that completes a parent the flag is still stale and the newly
-		// unblocked child never becomes the head.
-		if m.isBlocked(id) {
-			continue
-		}
+		// Blocked thoughts DO count. "Runs next" means the best-priority work
+		// waiting in the queue, not "claimable this instant": a child at p3
+		// waiting on its p4 parent runs the moment that parent finishes, and
+		// excluding it highlighted a p5 thought that will run after it instead.
+		// (Blockedness still governs the box's own colour and the queue's
+		// claim order; this is the highlight's question, not the scheduler's.)
 		p := intField(m.items[id].Fields["priority"])
 		if p < bestPrio {
 			best, bestPrio = id, p

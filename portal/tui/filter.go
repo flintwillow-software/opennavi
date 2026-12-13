@@ -336,6 +336,15 @@ func sortRows(objs []object.Object, key sortKey) []object.Object {
 	}
 	out := append([]object.Object(nil), objs...)
 	sort.SliceStable(out, func(i, j int) bool {
+		// RUNNING is always first, whatever the sort key. It is the work the
+		// navi is doing right now, so burying it under a priority order — a
+		// running thought is by definition already past the queue — makes the
+		// table read as if nothing were happening.
+		ri := stringField(out[i], "status") == "running"
+		rj := stringField(out[j], "status") == "running"
+		if ri != rj {
+			return ri
+		}
 		return lessBy(out[i], out[j], key)
 	})
 	return out

@@ -4,6 +4,9 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/flintwillow-software/opennavi/object"
 
 	tea "github.com/charmbracelet/bubbletea"
 )
@@ -545,5 +548,63 @@ func TestNextMarkerFollowsTheQueue(t *testing.T) {
 	m.badges["c"] = badge{status: "cancelled"}
 	if got := m.nextThought(); got != "a" {
 		t.Errorf("next = %q after the head was cancelled, want a", got)
+	}
+}
+
+// TestRunningIsAlwaysFirstInQueueSort: a running thought sorts above everything
+// regardless of the chosen key. It is the work happening now; a priority order
+// buries it, because a running thought has already left the queue.
+func TestRunningIsAlwaysFirstInQueueSort(t *testing.T) {
+	mk := func(id, status string, prio int) object.Object {
+		return object.Object{Type: "thought", ID: id, Fields: map[string]any{
+			"id": id, "status": status, "priority": prio,
+			"created_at": time.Now(), "updated_at": time.Now(),
+		}}
+	}
+	objs := []object.Object{
+		mk("p1", "pending", 1),
+		mk("run", "running", 9), // worst priority, must still lead
+		mk("p2", "pending", 2),
+	}
+	for _, key := range []sortKey{sortPriority, sortStatus, sortCreated, sortUpdated} {
+		got := sortRows(objs, key)
+		if got[0].ID != "run" {
+			t.Errorf("sort key %v put %q first, want the running thought",
+				key, got[0].ID)
+		}
+	}
+}
+
+// TestNextHeadIncludesABlockedChild: the "runs next" highlight follows PRIORITY
+// among all queued work, including a child that is merely waiting on its
+// parent.
+//
+// It used to require a claimable-now thought, so a p3 child behind a running
+// parent lost the highlight to a p5 thought that will run AFTER it.
+func TestNextHeadIncludesABlockedChild(t *testing.T) {
+	q := newQueue(t)
+	tport, _ := newInProcess(t, q)
+	m := NewModel(tport)
+	m.theme = newThemeFor(false)
+	_ = m.Init()
+	mk := func(id string, prio int, deps ...string) {
+		x := th(id, prio)
+		x.Prompt = id
+		x.DependsOn = deps
+		if err := q.Enqueue(x); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mk("root", 4)
+	mk("kid", 3, "root")
+	mk("later", 5)
+	drain(m)
+	m.setBadge("root", func(b *badge) { b.status = "running" })
+	m.setBadge("kid", func(b *badge) { b.status = "blocked" })
+	m.setBadge("later", func(b *badge) { b.status = "pending" })
+	m.refreshList()
+
+	if got := m.nextThought(); got != "kid" {
+		t.Errorf("next = %q, want the p3 child (it runs before the p5 thought)", got)
 	}
 }
