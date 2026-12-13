@@ -522,7 +522,7 @@ func (m *tuiModel) refreshList() {
 		return
 	}
 	objs = m.applyClientFilters(objs)
-	objs = sortRows(objs, m.sortBy)
+	objs = sortRows(objs, m.sortBy, m.statusOf)
 	m.list = view.ListOf(t, objs, next)
 	m.items = make(map[string]object.Object, len(objs))
 	for _, o := range objs {

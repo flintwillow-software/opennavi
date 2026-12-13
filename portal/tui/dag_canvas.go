@@ -190,25 +190,47 @@ func (m *tuiModel) renderDAG(cv *chainView, w, h int) []string {
 		col[depth[i]] = append(col[depth[i]], i)
 	}
 
-	// Vertical placement: three rows per box plus one blank between.
+	// VERTICAL AXIS IS PRIORITY. A node's row is its queue priority band, so a
+	// child at p2 sits ABOVE its p4 parent and a p1 grandchild above that: the
+	// screen reads top-to-bottom as "what runs soonest", which is the whole
+	// point of the height convention. Depth stays horizontal, so dependency
+	// still reads left-to-right.
 	const boxH = 3
 	const vgap = 1
-	top := make([]int, len(cv.rows))
-	colHeight := make([]int, cols)
-	for d := range col {
-		y := 0
-		for _, i := range col[d] {
-			top[i] = y
-			y += boxH + vgap
+	const band = boxH + vgap
+
+	minP, maxP := 0, 0
+	for i, r := range cv.rows {
+		if i == 0 || r.priority < minP {
+			minP = r.priority
 		}
-		colHeight[d] = y - vgap
+		if i == 0 || r.priority > maxP {
+			maxP = r.priority
+		}
+	}
+	// Priorities are 0..10 (ADR 0035), so the axis is at most eleven bands —
+	// bounded by design, not by the number of thoughts.
+	top := make([]int, len(cv.rows))
+	occupied := make(map[[2]int]bool, len(cv.rows))
+	for d := range col {
+		for _, i := range col[d] {
+			y := (cv.rows[i].priority - minP) * band
+			// Two thoughts of the same priority in one column would collide;
+			// push the later one down a band until it has the row to itself.
+			for occupied[[2]int{d, y}] {
+				y += band
+			}
+			occupied[[2]int{d, y}] = true
+			top[i] = y
+		}
 	}
 	bodyH := 0
-	for _, ch := range colHeight {
-		if ch > bodyH {
-			bodyH = ch
+	for i := range cv.rows {
+		if top[i]+boxH > bodyH {
+			bodyH = top[i] + boxH
 		}
 	}
+	_ = maxP
 
 	// A dependency whose parent sits MORE than one level back cannot be drawn
 	// as a plain arrow: the horizontal run would cross the boxes in between. It

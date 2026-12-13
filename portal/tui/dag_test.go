@@ -567,7 +567,7 @@ func TestRunningIsAlwaysFirstInQueueSort(t *testing.T) {
 		mk("p2", "pending", 2),
 	}
 	for _, key := range []sortKey{sortPriority, sortStatus, sortCreated, sortUpdated} {
-		got := sortRows(objs, key)
+		got := sortRows(objs, key, nil)
 		if got[0].ID != "run" {
 			t.Errorf("sort key %v put %q first, want the running thought",
 				key, got[0].ID)
@@ -650,5 +650,41 @@ func TestNextHeadBreaksTiesByArrival(t *testing.T) {
 	m.refreshList()
 	if got := m.nextThought(); got != "c2" {
 		t.Errorf("next = %q after c1 completed, want c2", got)
+	}
+}
+
+// TestBlockedSortsBelowPending: in the queue's priority sort a BLOCKED thought
+// sorts below runnable work, whatever its priority.
+//
+// A blocked thought carries its queue priority in the data but cannot be
+// claimed, so ranking it by priority alone put a blocked p1 above a runnable
+// p5 — reading as "this runs first" when it cannot run at all. The status group
+// (running, pending, blocked, terminal) now leads the chosen key.
+func TestBlockedSortsBelowPending(t *testing.T) {
+	mk := func(id, status string, prio int) object.Object {
+		return object.Object{Type: "thought", ID: id, Fields: map[string]any{
+			"id": id, "status": "pending", "priority": prio,
+			"created_at": time.Now(), "updated_at": time.Now(),
+		}}
+	}
+	objs := []object.Object{
+		mk("blocked-p1", "blocked", 1),
+		mk("pending-p5", "pending", 5),
+		mk("running-p9", "running", 9),
+	}
+	// The display status is the overlay's: a blocked row is "pending" in the
+	// data, so the sort needs the surface's own view of it.
+	display := map[string]string{
+		"blocked-p1": "blocked", "pending-p5": "pending", "running-p9": "running",
+	}
+	statusOf := func(id string) string { return display[id] }
+
+	got := sortRows(objs, sortPriority, statusOf)
+	want := []string{"running-p9", "pending-p5", "blocked-p1"}
+	for i, id := range want {
+		if got[i].ID != id {
+			t.Fatalf("priority sort = [%s %s %s], want %v",
+				got[0].ID, got[1].ID, got[2].ID, want)
+		}
 	}
 }

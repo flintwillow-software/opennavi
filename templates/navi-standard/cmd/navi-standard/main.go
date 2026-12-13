@@ -400,8 +400,11 @@ func openDatastore() (*sqlite.Store, string, error) {
 // Model names are env-overridable so a deployment retargets without a rebuild.
 func declareModels(n *navi.Navi) error {
 	// Primary: local Ollama, marked default. No credential.
+	// qwen4:35b-a3b is the open-weight model the workspace standardised on: it
+	// is the local default because a navi on a playground must not need a cloud
+	// key, and NAVI_OLLAMA_MODEL still retargets it without a rebuild.
 	if err := n.Models.Add(model.Ollama(
-		envOr("NAVI_OLLAMA_MODEL", "qwen3.8:27b"),
+		envOr("NAVI_OLLAMA_MODEL", "qwen4:35b-a3b"),
 		model.Default(),
 		model.WithEndpoint(ollamaEndpoint()),
 	)); err != nil {
