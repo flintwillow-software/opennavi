@@ -2117,6 +2117,12 @@ func (m *tuiModel) render() string {
 	if f.status == "" && (m.mode == ModeCurrent || m.mode == ModeLive) {
 		f.status = m.chatStatus()
 	}
+	// Home reports how much work the grid is showing: the number of CHAINS (tiles)
+	// and the number of thoughts in them. A per-tile label cannot say this — it
+	// counts nodes, which reads as a chain count.
+	if f.status == "" && m.mode == ModeHome {
+		f.status = m.homeSummary()
+	}
 	if m.mode == ModeList && m.active != "" {
 		f.status = m.activeID + " · " + m.active
 		if m.status != "" {

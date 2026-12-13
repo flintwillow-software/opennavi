@@ -508,20 +508,17 @@ func (m *tuiModel) tileLines(cv *chainView, w, h int) []string {
 		w = 1
 	}
 	out := make([]string, 0, h)
-	title := " chains · " + itoa(cv.total)
-	if cv.hidden > 0 {
-		title += "  +" + itoa(cv.hidden)
-	}
-	out = append(out, truncate(" "+m.theme.Title(title), w, "…"))
-	if h > 1 {
-		out = append(out, m.theme.Subtle(strings.Repeat("─", maxInt(1, w))))
-	}
+	// No per-tile title. It said "chains · N" while N was the NODE count in one
+	// chain — so a six-thought chain read as six chains. The diagram is
+	// self-describing, and the accurate summary lives in the footer (see
+	// homeSummary).
+	//
 	// The BLOCK DIAGRAM is the preferred form: boxes per node, one column per
 	// dependency level, edges drawn between them. It needs room for boxes, and
 	// when the tile is too small it falls back to the compact row list below —
 	// a diagram squeezed below its minimum is a smear of border pieces.
-	if diagram := m.renderDAG(cv, w, h-len(out)); diagram != nil {
-		return append(out, diagram...)
+	if diagram := m.renderDAG(cv, w, h); diagram != nil {
+		return diagram
 	}
 	budget := h - len(out)
 	for i, row := range cv.rows {
@@ -681,4 +678,28 @@ func (m *tuiModel) chainKey(k tea.KeyMsg) bool {
 		m.goTab(tabQueue)
 	}
 	return false
+}
+
+// homeSummary is home's footer text: how many chains the grid holds and how
+// many thoughts they contain. Empty when there is no grid (the fallback queue
+// list already shows its own count).
+func (m *tuiModel) homeSummary() string {
+	grid := m.gridFor()
+	if grid == nil {
+		return ""
+	}
+	chains := len(grid.tiles)
+	nodes := 0
+	for _, t := range grid.tiles {
+		nodes += t.total
+	}
+	s := itoa(chains) + " chain"
+	if chains != 1 {
+		s += "s"
+	}
+	s += " · " + itoa(nodes) + " thought"
+	if nodes != 1 {
+		s += "s"
+	}
+	return s
 }

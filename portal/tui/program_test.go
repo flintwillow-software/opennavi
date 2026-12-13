@@ -126,10 +126,12 @@ func TestProgramSwitchesTabs(t *testing.T) {
 		t.Errorf("`4` did not draw the settings stub; got:\n%s", out)
 	}
 
-	// 1 returns home, which draws the chain grid.
+	// 1 returns home, which draws the chain grid as a block diagram: boxes,
+	// not the word "chains" (which was a mislabelled node count).
 	key1 := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}}
-	if out := drawUntil(t, tm, &key1); !strings.Contains(out, "chains") {
-		t.Errorf("`1` did not draw the chain grid; got:\n%s", out)
+	out1 := drawUntil(t, tm, &key1)
+	if !strings.Contains(out1, "┌") || !strings.Contains(out1, "▶") {
+		t.Errorf("`1` did not draw the chain grid; got:\n%s", out1)
 	}
 
 	tm.Send(tea.Quit())

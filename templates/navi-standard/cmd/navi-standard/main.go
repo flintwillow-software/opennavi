@@ -32,6 +32,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -217,9 +218,12 @@ func declareIdentity() (*navi.Navi, error) {
 		// A structured logger handed to every component through Deps. The
 		// default is slog.Default(); we set a text handler so a local run is
 		// readable in a terminal.
-		navi.WithLogger(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
-			Level: logLevel(),
-		}))),
+		//
+		// When the in-process TUI is running, the log goes to a FILE instead:
+		// the TUI owns the terminal (alt screen), so a single log line written
+		// to stderr paints over the frame — it appeared as a raw slog line
+		// across the status bar and pushed the real footer off the screen.
+		navi.WithLogger(newLogger()),
 		// The datastore is RAM-first: writes land in memory and flush on a
 		// cadence. This tunes that cadence; 0 selects the default (~250ms),
 		// negative is synchronous write-through.
@@ -883,6 +887,36 @@ func ollamaEndpoint() string {
 // headless reports whether the run is explicitly non-interactive. NAVI_DAEMON
 // mirrors cmd/navi's --daemon: it forces the headless presentation even when a
 // terminal is attached.
+// newLogger builds the navi's logger AND installs it as the process default.
+// Components that reach for slog.Default() rather than the injected logger
+// (start-up diagnostics, provider probes) would otherwise still write to the
+// terminal and paint over a TUI frame.
+func newLogger() *slog.Logger {
+	lg := slog.New(slog.NewTextHandler(logWriter(), &slog.HandlerOptions{
+		Level: logLevel(),
+	}))
+	slog.SetDefault(lg)
+	return lg
+}
+
+// logWriter is where the structured log goes. A TUI run writes to a file
+// because anything on the terminal corrupts the screen; a headless run keeps the
+// terminal, where the log IS the output.
+func logWriter() io.Writer {
+	if headless() || !stdoutIsTTY() || !tuiRequested() {
+		return os.Stderr
+	}
+	path := envOr("NAVI_LOG_FILE", filepath.Join("var", "navi-standard.log"))
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return os.Stderr
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return os.Stderr
+	}
+	return f
+}
+
 // tuiRequested reports whether the operator asked for the in-process TUI.
 // Hosting defaults to headless, so this is an explicit opt-in.
 func tuiRequested() bool {
