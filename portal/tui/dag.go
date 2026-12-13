@@ -2,6 +2,7 @@ package tui
 
 import (
 	"strings"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 
@@ -42,7 +43,10 @@ type chainRow struct {
 	deps []string
 	// priority is the thought's queue priority (0 is the most urgent band,
 	// ADR 0035). It breaks ties between tiles that are equally urgent.
-	priority  int
+	priority int
+	// next is true for the thought the queue will claim next, so the renderer
+	// can give it a colour of its own.
+	next      bool
 	extraDeps int // dependencies beyond the primary parent, shown as (+n)
 }
 
@@ -386,6 +390,17 @@ func (m *tuiModel) buildChainGrid(capRows int) *chainGrid {
 	grid.tiles = kept
 	_ = comps
 
+	// The thought the queue will claim NEXT: the claimable one with the best
+	// (priority, arrival) — the same order Dequeue uses (ADR 0035). It gets its
+	// own colour so "what runs next" is legible even when a row holds several
+	// thoughts of the same band.
+	next := m.nextClaimable(pageIDs)
+	for _, t := range grid.tiles {
+		for i := range t.rows {
+			t.rows[i].next = t.rows[i].id == next
+		}
+	}
+
 	// ORDER BY URGENCY, and let the GRID carry it: tiles fill left to right and
 	// wrap, so the work that runs soonest sits highest on the screen. Sorting
 	// by a tile's ROOT put a pending standalone thought above a chain whose
@@ -541,21 +556,23 @@ func (m *tuiModel) bodyHome(f frame) []string {
 	used := 0
 	const gap = 3
 
-	band := -1
+	band := -1 // (urgency, priority) of the row being filled
 	for _, tile := range grid.tiles {
 		nw := m.tileNaturalWidth(tile, w)
-		// A new URGENCY BAND starts a new row. Height is how this screen conveys
-		// priority, and packing three tiles side by side put running, paused and
-		// pending work all on the same line — the ordering was right and the
-		// layout said nothing. Tiles of equal urgency may still share a row;
-		// tiles of different urgency never do.
-		if u := tileUrgency(tile); u != band {
+		// A new URGENCY BAND — or a new PRIORITY within one — starts a new row.
+		// Height is how this screen conveys priority, and packing tiles side by
+		// side put running, paused and pending work all on the same line (and
+		// two pending thoughts of different priority on one line too), so the
+		// ordering was right in the data and invisible on screen. Only tiles of
+		// equal urgency AND priority may share a row.
+		key := tileUrgency(tile)*100 + tilePriority(tile)
+		if key != band {
 			if len(cur) > 0 {
 				rows = append(rows, cur)
 			}
 			cur = nil
 			used = 0
-			band = u
+			band = key
 		}
 		if used > 0 && used+gap+nw > w {
 			rows = append(rows, cur)
@@ -846,4 +863,46 @@ func (m *tuiModel) homeSummary() string {
 		s += "s"
 	}
 	return s
+}
+
+// nextClaimable is the id of the thought the queue will claim next: among the
+// ones that COULD run (pending and unblocked) it is the best (priority,
+// arrival), which is the order Dequeue uses. Empty when nothing is claimable.
+//
+// "Unblocked" is read from the live overlay's derived flag, because a blocked
+// thought is pending in the status field but will never be claimed by priority.
+func (m *tuiModel) nextClaimable(pageIDs []string) string {
+	best := ""
+	bestPrio := 1 << 30
+	for _, id := range pageIDs {
+		if m.statusOf(id) != "pending" {
+			continue
+		}
+		if b, ok := m.badges[id]; ok && b.blocked {
+			continue
+		}
+		p := intField(m.items[id].Fields["priority"])
+		if p < bestPrio {
+			best, bestPrio = id, p
+			continue
+		}
+		if p == bestPrio && best != "" && !m.createdBefore(best, id) {
+			continue
+		}
+		if p == bestPrio {
+			best = id
+		}
+	}
+	return best
+}
+
+// createdBefore reports whether a was enqueued before b, which is the queue's
+// tie-break within a priority band.
+func (m *tuiModel) createdBefore(a, b string) bool {
+	ta, okA := m.items[a].Fields["created_at"].(time.Time)
+	tb, okB := m.items[b].Fields["created_at"].(time.Time)
+	if !okA || !okB {
+		return false
+	}
+	return ta.Before(tb)
 }

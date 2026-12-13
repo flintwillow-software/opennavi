@@ -442,4 +442,25 @@ func TestBoxOutlineCarriesTheLifecycle(t *testing.T) {
 	if colour("whatever") != want["pending"] {
 		t.Error("an unknown status does not fall back to the pending colour")
 	}
+
+	// The thought the queue will CLAIM next is not merely pending: it is what
+	// happens next, and gets a colour of its own so a row holding several queued
+	// thoughts still says which one goes first.
+	head := fmt.Sprintf("%v", th.boxColorForNext("pending", true))
+	if head == want["pending"] {
+		t.Error("the queue head shares the queued colour")
+	}
+	for status, c := range want {
+		if status == "pending" {
+			continue
+		}
+		if head == c {
+			t.Errorf("the queue head shares the %q colour", status)
+		}
+	}
+	// The distinction is for PENDING work only: a running or complete thought
+	// that happens to be flagged must keep its lifecycle colour.
+	if got := fmt.Sprintf("%v", th.boxColorForNext("running", true)); got != want["running"] {
+		t.Error("the next flag overrode a running thought's colour")
+	}
 }

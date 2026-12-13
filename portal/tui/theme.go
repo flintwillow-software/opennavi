@@ -56,6 +56,7 @@ type theme struct {
 	boxDone    lipgloss.TerminalColor // green
 	boxNow     lipgloss.TerminalColor // blue
 	boxNext    lipgloss.TerminalColor // yellow
+	boxUpNext  lipgloss.TerminalColor // yellow-green: the queue head
 	boxBlocked lipgloss.TerminalColor // orange
 	boxDead    lipgloss.TerminalColor // red
 }
@@ -114,6 +115,7 @@ func newThemeFor(colored bool) theme {
 		boxDone:    adapt(lipgloss.Color("#0A7D4F"), green),
 		boxNow:     adapt(lipgloss.Color("#0A6EBD"), lipgloss.Color("#5AA9F0")),
 		boxNext:    adapt(lipgloss.Color("#8A6D00"), lipgloss.Color("#E8C547")),
+		boxUpNext:  adapt(lipgloss.Color("#3F7D14"), lipgloss.Color("#A8E05F")),
 		boxBlocked: adapt(lipgloss.Color("#A8541B"), lipgloss.Color("#E8873A")),
 		boxDead:    adapt(lipgloss.Color("#C0392B"), red),
 	}
@@ -328,6 +330,16 @@ func truncateLeft(s string, width int, marker string) string {
 // catches and a rendering test cannot, because lipgloss downgrades colour to the
 // terminal's profile).
 func (t theme) boxColorFor(status string) lipgloss.TerminalColor {
+	return t.boxColorForNext(status, false)
+}
+
+// boxColorForNext is boxColorFor with the queue head distinguished: the thought
+// the queue will claim next is not merely "pending", it is what happens NEXT, so
+// it gets its own colour rather than sharing the queued yellow.
+func (t theme) boxColorForNext(status string, next bool) lipgloss.TerminalColor {
+	if next && status == "pending" {
+		return t.boxUpNext
+	}
 	switch status {
 	case "complete":
 		return t.boxDone
@@ -350,3 +362,9 @@ func (t theme) boxBorderFor(status string) func(string) string {
 
 // boxText is the uniform style for a node's label and glyph.
 func (t theme) boxText(s string) string { return t.apply(t.assist, s) }
+
+// boxBorderForNext is boxBorderFor with the queue head coloured distinctly.
+func (t theme) boxBorderForNext(status string, next bool) func(string) string {
+	st := lipgloss.NewStyle().Foreground(t.boxColorForNext(status, next))
+	return func(s string) string { return t.apply(st, s) }
+}

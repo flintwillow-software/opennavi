@@ -252,7 +252,7 @@ func (m *tuiModel) renderDAG(cv *chainView, w, h int) []string {
 		// The OUTLINE carries the lifecycle; the interior text is uniform, so a
 		// grid of boxes can be read as colour before any label is read.
 		st := m.theme.boxText
-		border := m.theme.boxBorderFor(r.status)
+		border := m.theme.boxBorderForNext(r.status, r.next)
 
 		canvas.text(x, y, "┌"+strings.Repeat("─", boxW-2)+"┐", border)
 		canvas.text(x, y+2, "└"+strings.Repeat("─", boxW-2)+"┘", border)
