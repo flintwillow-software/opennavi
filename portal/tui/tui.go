@@ -2117,6 +2117,12 @@ func (m *tuiModel) render() string {
 	if f.status == "" && (m.mode == ModeCurrent || m.mode == ModeLive) {
 		f.status = m.chatStatus()
 	}
+	// The queue's filter/sort rides the footer, immediately left of the keybind
+	// hint: both are things the reader consults about the CONTROLS rather than
+	// about the content.
+	if m.mode == ModeList {
+		f.notes = m.listNotes()
+	}
 	// Home reports how much work the grid is showing: the number of CHAINS (tiles)
 	// and the number of thoughts in them. A per-tile label cannot say this — it
 	// counts nodes, which reads as a chain count.
@@ -2158,17 +2164,13 @@ func (m *tuiModel) headerSubtitle() string {
 	if m.mode == ModeHome {
 		return ""
 	}
-	// The queue's state (type, filter, sort) and the running activity share the
-	// right-hand slot: both are transient facts about what you are looking at.
-	notes := m.listNotes()
+	// The queue's filter/sort moved to the STATUS BAR (left of the keybind
+	// hint): it is a property of the screen's controls, not a title, and the
+	// header row it occupied was a gap between the chrome and the table.
 	if m.active != "" {
-		act := m.activeID + " · " + m.active
-		if notes != "" {
-			return act + " · " + notes
-		}
-		return act
+		return m.activeID + " · " + m.active
 	}
-	return notes
+	return ""
 }
 
 // panelLabel is the label on the panel's top edge: the screen and the object

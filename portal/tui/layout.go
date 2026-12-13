@@ -162,6 +162,9 @@ type frame struct {
 	// naviName is the FOOTER's left text: the name of the navi this client is
 	// attached to, as the navi reports it. It is never guessed locally.
 	naviName string
+	// notes is the FOOTER's right-hand text before the keybind hint: the
+	// screen's own control state (the queue's active filter and sort).
+	notes string
 }
 
 // panelPad is the gutter between the panel's rail and its content. One column
@@ -632,6 +635,9 @@ func (f frame) footerRegion() string {
 	right := ""
 	if f.help != "" {
 		right = f.help + " "
+	}
+	if f.notes != "" {
+		right = f.theme.Subtle(f.notes) + "   " + right
 	}
 	centre := ""
 	if f.status != "" {

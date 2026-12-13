@@ -7,6 +7,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/flintwillow-software/opennavi/object"
+	"github.com/flintwillow-software/opennavi/thought"
 )
 
 // The chain grid (NAVI-661, superseding ADR 0038 decision 3; the DAG rules
@@ -394,7 +395,16 @@ func (m *tuiModel) buildChainGrid(capRows int) *chainGrid {
 	// (priority, arrival) — the same order Dequeue uses (ADR 0035). It gets its
 	// own colour so "what runs next" is legible even when a row holds several
 	// thoughts of the same band.
-	next := m.nextClaimable(pageIDs)
+	//
+	// Chosen from the nodes the grid actually DREW, not from the page: a child
+	// queued a moment ago is in the event stream before the next page read, so
+	// keying on the page left the highlight on the previous head — or on
+	// nothing — while the new child was already on screen.
+	var drawn []string
+	for _, t := range grid.tiles {
+		drawn = append(drawn, t.ids...)
+	}
+	next := m.nextClaimable(drawn)
 	for _, t := range grid.tiles {
 		for i := range t.rows {
 			t.rows[i].next = t.rows[i].id == next
@@ -878,7 +888,11 @@ func (m *tuiModel) nextClaimable(pageIDs []string) string {
 		if m.statusOf(id) != "pending" {
 			continue
 		}
-		if b, ok := m.badges[id]; ok && b.blocked {
+		// Computed HERE from the current statuses rather than read from the
+		// badge: refreshBlocked only runs on a page re-read, so on a feed event
+		// that completes a parent the flag is still stale and the newly
+		// unblocked child never becomes the head.
+		if m.isBlocked(id) {
 			continue
 		}
 		p := intField(m.items[id].Fields["priority"])
@@ -916,4 +930,19 @@ func (m *tuiModel) nextThought() string {
 		ids = append(ids, r.ID)
 	}
 	return m.nextClaimable(ids)
+}
+
+// isBlocked reports whether a thought is waiting on a dependency that has not
+// completed. It is derived on demand from the current statuses, so it is never
+// older than the event that changed them.
+func (m *tuiModel) isBlocked(id string) bool {
+	if m.statusOf(id) != string(thought.ThoughtPending) {
+		return false
+	}
+	for _, dep := range stringListField(m.items[id], "depends_on") {
+		if m.statusOf(dep) != string(thought.ThoughtComplete) {
+			return true
+		}
+	}
+	return false
 }
