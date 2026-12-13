@@ -398,15 +398,26 @@ func openDatastore() (*sqlite.Store, string, error) {
 // reportProviders makes visible at startup.
 //
 // Model names are env-overridable so a deployment retargets without a rebuild.
+//
+// NAVI_DEFAULT_PROVIDER chooses which declared provider CARRIES the default
+// marker, and therefore which one a thought runs on when it names no provider.
+// Renaming the OpenRouter model was not enough: a thought still went to the
+// default, which was always Ollama — so `NAVI_OPENROUTER_MODEL=…` alone left
+// the work on the local model (and failed outright when no Ollama was running).
 func declareModels(n *navi.Navi) error {
-	// Primary: local Ollama, marked default. No credential.
+	localDefault := providerIsDefault("ollama")
+
+	// Primary: local Ollama. No credential.
 	// qwen4:35b-a3b is the open-weight model the workspace standardised on: it
-	// is the local default because a navi on a playground must not need a cloud
-	// key, and NAVI_OLLAMA_MODEL still retargets it without a rebuild.
+	// is the default because a navi on a playground must not need a cloud key,
+	// and NAVI_OLLAMA_MODEL still retargets it without a rebuild.
+	ollamaOpts := []model.Option{model.WithEndpoint(ollamaEndpoint())}
+	if localDefault {
+		ollamaOpts = append(ollamaOpts, model.Default())
+	}
 	if err := n.Models.Add(model.Ollama(
 		envOr("NAVI_OLLAMA_MODEL", "qwen4:35b-a3b"),
-		model.Default(),
-		model.WithEndpoint(ollamaEndpoint()),
+		ollamaOpts...,
 	)); err != nil {
 		return err
 	}
@@ -414,14 +425,24 @@ func declareModels(n *navi.Navi) error {
 	// Secondary: OpenRouter (cloud). Requires OPENROUTER_API_KEY — a
 	// reference, resolved at the call site and never stored (ADR 0008). With
 	// no key it is declared but unusable, and reportProviders says so.
+	cloudOpts := []model.Option{model.WithCredential(model.DefaultOpenRouterCredential)}
+	if !localDefault {
+		cloudOpts = append(cloudOpts, model.Default())
+	}
 	if err := n.Models.Add(model.OpenRouter(
 		envOr("NAVI_OPENROUTER_MODEL", "anthropic/claude-sonnet-4"),
-		model.WithCredential(model.DefaultOpenRouterCredential),
+		cloudOpts...,
 	)); err != nil {
 		return err
 	}
 
 	return nil
+}
+
+// providerIsDefault reports whether a provider name is the one the operator
+// chose to carry the default marker (NAVI_DEFAULT_PROVIDER, default "ollama").
+func providerIsDefault(name string) bool {
+	return strings.EqualFold(strings.TrimSpace(envOr("NAVI_DEFAULT_PROVIDER", "ollama")), name)
 }
 
 // ── tools ────────────────────────────────────────────────────────────────

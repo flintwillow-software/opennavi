@@ -133,7 +133,7 @@ run-navi-standard: build-navi-standard
     set -euo pipefail
     mkdir -p var/data
     rm -f var/data/navi-standard.db var/data/navi-standard.db-wal var/data/navi-standard.db-shm
-    echo "navi-standard: ollama at ${OLLAMA_HOST:-http://localhost:11434}"
+    echo "navi-standard: default provider ${NAVI_DEFAULT_PROVIDER:-ollama} · ollama at ${OLLAMA_HOST:-http://localhost:11434}"
     echo "navi-standard: database var/data/navi-standard.db (fresh)"
     echo "navi-standard: starting the TUI in-process — 1-4 switch tabs, n queues a thought, q quits"
     export OLLAMA_HOST="${OLLAMA_HOST:-http://localhost:11434}"

@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **`NAVI_DEFAULT_PROVIDER` selects which provider carries the default** — renaming the OpenRouter model with `NAVI_OPENROUTER_MODEL` was not enough: the default marker was compiled onto Ollama, so a thought still ran on the local model (and failed outright when no Ollama was listening). Set `NAVI_DEFAULT_PROVIDER=openrouter` to run thoughts on the cloud model. — `Semver: minor`
+
 ### Fixed
 - **Tool results carry their `tool_call_id` to cloud providers** — the id was dropped in the agent's `AgentMessage`→`Message` conversion, so every tool-role message reached the OpenAI-compatible wire format with an empty `tool_call_id` and OpenRouter rejected the round trip with `400: tool messages must include a non-empty string tool_call_id`. A navi could not use a single tool on a cloud provider; Ollama hid it because its adapter rebuilds the message from the result's own fields. — `Semver: patch`
 

@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/flintwillow-software/opennavi/model"
 	"github.com/flintwillow-software/opennavi/navi"
 	"github.com/flintwillow-software/opennavi/principal"
 )
@@ -353,6 +354,50 @@ func TestThoughtSchedulingToolsAreDeclared(t *testing.T) {
 		})
 		if !d.Allowed {
 			t.Errorf("operator cannot call %s: %s", name, d.Reason)
+		}
+	}
+}
+
+// TestDefaultProviderIsSelectable: NAVI_DEFAULT_PROVIDER decides which declared
+// provider a thought runs on when it names none.
+//
+// Setting NAVI_OPENROUTER_MODEL alone left the work on Ollama — the default
+// marker was compiled onto the local provider — so the env var looked like it
+// retargeted the navi when it only renamed a model nobody was using.
+func TestDefaultProviderIsSelectable(t *testing.T) {
+	cases := []struct {
+		env      string
+		wantName string
+		wantID   string
+	}{
+		{"", "ollama", "qwen4:35b-a3b"},
+		{"openrouter", "openrouter", "deepseek/deepseek-v4.1-flash-1017"},
+	}
+	for _, c := range cases {
+		baseEnv(t)
+		if c.env != "" {
+			t.Setenv("NAVI_DEFAULT_PROVIDER", c.env)
+			t.Setenv("NAVI_OPENROUTER_MODEL", "deepseek/deepseek-v4.1-flash-1017")
+		}
+		n, store, err := compose()
+		if err != nil {
+			t.Fatalf("compose: %v", err)
+		}
+		// Exactly one provider may carry the default marker.
+		var defaults []model.Provider
+		for _, p := range n.Models.All() {
+			if p.Default {
+				defaults = append(defaults, p)
+			}
+		}
+		store.Close()
+		if len(defaults) != 1 {
+			t.Fatalf("env %q: %d providers marked default, want exactly 1", c.env, len(defaults))
+		}
+		def := defaults[0]
+		if def.Name != c.wantName || def.Model != c.wantID {
+			t.Errorf("env %q: default = %s/%s, want %s/%s",
+				c.env, def.Name, def.Model, c.wantName, c.wantID)
 		}
 	}
 }
