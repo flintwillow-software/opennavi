@@ -268,9 +268,16 @@ func (m *tuiModel) renderDAG(cv *chainView, w, h int) []string {
 		// One leading space inside the border, then the cursor marker slot, the
 		// status glyph, and the label — so a selected node reads `▸ ● label`
 		// rather than the run-together `▸● label`.
-		room := inner - 5
+		// The queue priority rides the box's right edge (`p1`). Height conveys
+		// priority BETWEEN tiles, so without this a thought's priority vanished
+		// inside a chain — a blocked child at p1 looked equal to its p4 parent,
+		// even though it jumps the queue the moment its parent finishes.
+		prio := "p" + itoa(r.priority)
+		prioW := displayWidth(prio)
+		room := inner - 5 - prioW - 1
 		if room < 1 {
 			room = 1
+			prio, prioW = "", 0
 		}
 		canvas.set(x, y+1, '│', border)
 		canvas.set(x+1, y+1, []rune(mark)[0], m.theme.Marker)
@@ -278,6 +285,9 @@ func (m *tuiModel) renderDAG(cv *chainView, w, h int) []string {
 		canvas.set(x+3, y+1, []rune(glyph)[0], st)
 		canvas.set(x+4, y+1, ' ', border)
 		canvas.text(x+5, y+1, fit(label, room), st)
+		if prio != "" {
+			canvas.text(x+boxW-1-prioW, y+1, prio, st)
+		}
 		canvas.set(x+boxW-1, y+1, '│', border)
 	}
 

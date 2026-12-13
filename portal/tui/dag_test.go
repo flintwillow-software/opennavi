@@ -464,3 +464,39 @@ func TestBoxOutlineCarriesTheLifecycle(t *testing.T) {
 		t.Error("the next flag overrode a running thought's colour")
 	}
 }
+
+// TestBoxesShowTheirPriority: every node's queue priority is on its box.
+//
+// Height conveys priority BETWEEN tiles, so inside a chain it vanished: a
+// blocked child at p1 looked equal to its p4 parent, even though it jumps the
+// queue the moment the parent finishes. The priority rides the box's right edge
+// so it survives any layout.
+func TestBoxesShowTheirPriority(t *testing.T) {
+	q := newQueue(t)
+	tport, _ := newInProcess(t, q)
+	m := NewModel(tport)
+	m.theme = newThemeFor(false)
+	_ = m.Init()
+	mk := func(id string, prio int, deps ...string) {
+		x := th(id, prio)
+		x.Prompt = id
+		x.DependsOn = deps
+		if err := q.Enqueue(x); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mk("parent", 4)
+	mk("child", 1, "parent")
+	drain(m)
+	m.setBadge("parent", func(b *badge) { b.status = "running" })
+	m.setBadge("child", func(b *badge) { b.status = "blocked" })
+	m.refreshList()
+	resize(m, 140, 20)
+
+	view := m.View()
+	for _, want := range []string{"p4", "p1"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("box does not show %q:\n%s", want, view)
+		}
+	}
+}
