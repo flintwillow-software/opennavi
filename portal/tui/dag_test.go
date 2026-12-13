@@ -282,3 +282,51 @@ func TestQuitWorksFromHome(t *testing.T) {
 		t.Error("`q` did not quit from the home grid")
 	}
 }
+
+// TestHomeRowsAreAsTallAsTheirTiles: the grid packs rows by CONTENT, not by an
+// equal share of the body.
+//
+// Sharing the height equally gave a one-thought row the same band as a
+// four-level chain, so the grid spread into mostly empty rows and the boxes
+// drifted far apart vertically.
+func TestHomeRowsAreAsTallAsTheirTiles(t *testing.T) {
+	q := newQueue(t)
+	tport, _ := newInProcess(t, q)
+	m := NewModel(tport)
+	m.theme = newThemeFor(false)
+	_ = m.Init()
+	mk := func(id, prompt string, deps ...string) {
+		x := th(id, 4)
+		x.Prompt = prompt
+		x.DependsOn = deps
+		if err := q.Enqueue(x); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mk("w1", "What's the weather like in San Bruno")
+	mk("w2", "What's the weather like in San Bruno tomorrow")
+	mk("t1", "test multi-thought queuing")
+	mk("t2", "Look into how to make root beer", "t1")
+	mk("t3", "Create a step-by-step guide", "t2")
+	drain(m)
+	for _, id := range []string{"w1", "w2", "t1", "t2", "t3"} {
+		m.setBadge(id, func(b *badge) { b.status = "pending" })
+	}
+	m.setBadge("t2", func(b *badge) { b.status = "running" })
+	m.refreshList()
+	resize(m, 120, 40)
+
+	lines := strings.Split(m.View(), "\n")
+	// Find the last row holding a box bottom, and require that the content is
+	// packed: the grid must not stretch to the bottom of the terminal.
+	lastBox := 0
+	for i, l := range lines {
+		if strings.Contains(l, "└") {
+			lastBox = i
+		}
+	}
+	if lastBox > 14 {
+		t.Errorf("grid content ends at row %d of %d; rows are not sized to content:\n%s",
+			lastBox, len(lines), strings.Join(lines, "\n"))
+	}
+}

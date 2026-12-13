@@ -476,18 +476,31 @@ func (m *tuiModel) bodyHome(f frame) []string {
 		rows = append(rows, cur)
 	}
 
-	// Height is shared between the rows the tiles needed.
-	rowH := h
-	if len(rows) > 1 {
-		rowH = h / len(rows)
+	// Each row is as tall as its TALLEST tile, not an equal share of the body.
+	// Sharing the height equally gave a one-thought row the same band as a
+	// four-level chain, so the grid spread out into mostly empty rows.
+	trim := func(ls []string) []string {
+		for len(ls) > 0 && strings.TrimSpace(ls[len(ls)-1]) == "" {
+			ls = ls[:len(ls)-1]
+		}
+		return ls
 	}
 
 	out := make([]string, 0, h)
 	for _, row := range rows {
-		height := rowH
-		for _, p := range row {
-			for len(p.lines) < height {
-				p.lines = append(p.lines, "")
+		height := 0
+		for i := range row {
+			row[i].lines = trim(row[i].lines)
+			if len(row[i].lines) > height {
+				height = len(row[i].lines)
+			}
+		}
+		if height < 3 {
+			height = 3
+		}
+		for i := range row {
+			for len(row[i].lines) < height {
+				row[i].lines = append(row[i].lines, "")
 			}
 		}
 		for r := 0; r < height && len(out) < h; r++ {
