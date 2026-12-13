@@ -500,3 +500,50 @@ func TestBoxesShowTheirPriority(t *testing.T) {
 		}
 	}
 }
+
+// TestNextMarkerFollowsTheQueue: the "runs next" highlight moves when the queue
+// changes — a higher-priority thought arriving, or the current head being
+// superseded — rather than sticking to whatever was next when the grid was
+// first built.
+func TestNextMarkerFollowsTheQueue(t *testing.T) {
+	q := newQueue(t)
+	tport, _ := newInProcess(t, q)
+	m := NewModel(tport)
+	m.theme = newThemeFor(false)
+	_ = m.Init()
+	mk := func(id string, prio int, deps ...string) {
+		x := th(id, prio)
+		x.Prompt = id
+		x.DependsOn = deps
+		if err := q.Enqueue(x); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mk("root", 4)
+	mk("a", 5)
+	mk("b", 9)
+	drain(m)
+	m.setBadge("root", func(b *badge) { b.status = "running" })
+	m.setBadge("a", func(b *badge) { b.status = "pending" })
+	m.setBadge("b", func(b *badge) { b.status = "pending" })
+	m.refreshList()
+	if got := m.nextThought(); got != "a" {
+		t.Fatalf("next = %q, want a (p5 beats p9)", got)
+	}
+
+	// A higher-priority thought arrives: it becomes the head.
+	mk("c", 1)
+	drain(m)
+	m.setBadge("c", func(b *badge) { b.status = "pending" })
+	m.refreshList()
+	if got := m.nextThought(); got != "c" {
+		t.Errorf("next = %q after a p1 thought arrived, want c", got)
+	}
+
+	// The head is superseded — it goes away, and the marker returns to the
+	// best of the rest.
+	m.badges["c"] = badge{status: "cancelled"}
+	if got := m.nextThought(); got != "a" {
+		t.Errorf("next = %q after the head was cancelled, want a", got)
+	}
+}

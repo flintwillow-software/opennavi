@@ -56,7 +56,7 @@ type theme struct {
 	boxDone    lipgloss.TerminalColor // green
 	boxNow     lipgloss.TerminalColor // blue
 	boxNext    lipgloss.TerminalColor // yellow
-	boxUpNext  lipgloss.TerminalColor // magenta: the queue head
+	boxUpNext  lipgloss.TerminalColor // purple: the queue head
 	boxBlocked lipgloss.TerminalColor // orange
 	boxDead    lipgloss.TerminalColor // red
 }
@@ -115,11 +115,12 @@ func newThemeFor(colored bool) theme {
 		boxDone:  adapt(lipgloss.Color("#0A7D4F"), green),
 		boxNow:   adapt(lipgloss.Color("#0A6EBD"), lipgloss.Color("#5AA9F0")),
 		boxNext:  adapt(lipgloss.Color("#8A6D00"), lipgloss.Color("#E8C547")),
-		// Magenta, deliberately NOT a greenish yellow: the queue head sat too
+		// Purple, deliberately NOT a greenish yellow: the queue head sat too
 		// close to both the queued yellow and the completed green, so at a glance
-		// "runs next" and "already done" were confusable. Magenta is the one hue
-		// the lifecycle ramp leaves free.
-		boxUpNext:  adapt(lipgloss.Color("#A63A86"), lipgloss.Color("#E06CC8")),
+		// "runs next" and "already done" were confusable. Purple is the hue the
+		// lifecycle ramp leaves free, and it reads as a distinct STATE rather
+		// than as a brighter version of pending.
+		boxUpNext:  adapt(lipgloss.Color("#6B3FA0"), lipgloss.Color("#B183F0")),
 		boxBlocked: adapt(lipgloss.Color("#A8541B"), lipgloss.Color("#E8873A")),
 		boxDead:    adapt(lipgloss.Color("#C0392B"), red),
 	}
@@ -221,17 +222,12 @@ func (t theme) panelStatus(s string, style func(string) string) string {
 // The vocabulary covers both the queue's event kinds and the thought statuses
 // they map to (see displayStatus), so a caller can pass either.
 func (t theme) statusStyle(status string) lipgloss.Style {
-	switch status {
-	case "running", "started", "active", "live":
-		return t.good
-	case "failed", "error", "cancelled":
-		return t.bad
-	case "paused", "preempted", "blocked":
-		return t.warn
-	}
-	// complete/completed/done and anything unknown: quiet. A finished thought
-	// is not an alarm, and an unrecognised status should not shout.
-	return t.subtle
+	// ONE palette for the whole app: the queue table's Status column, a footer
+	// message, and a box outline in the block diagram all say "running" in the
+	// same blue. Two mappings drifted before — the table coloured running green
+	// while the diagram coloured it blue — and the same state read as two
+	// different things.
+	return lipgloss.NewStyle().Foreground(t.boxColorFor(status))
 }
 
 // Status colours an enum cell (a thought's state, a memory scope) so the eye

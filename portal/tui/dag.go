@@ -906,3 +906,14 @@ func (m *tuiModel) createdBefore(a, b string) bool {
 	}
 	return ta.Before(tb)
 }
+
+// nextThought is the queue head over the page, for the "runs next" highlight.
+// It is recomputed rather than cached: a grid that remembered its head would go
+// on pointing at a thought that had already run.
+func (m *tuiModel) nextThought() string {
+	ids := make([]string, 0, len(m.list.Rows))
+	for _, r := range m.list.Rows {
+		ids = append(ids, r.ID)
+	}
+	return m.nextClaimable(ids)
+}
