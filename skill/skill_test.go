@@ -78,3 +78,34 @@ func TestCoreThoughtsDistinguishesSteeredFromCancelled(t *testing.T) {
 		t.Fatalf("core_thoughts does not distinguish a steered yield from a cancellation:\n%s", content)
 	}
 }
+
+// TestCoreThoughtsTeachesHandoff pins the two obligations that keep a plan of
+// thoughts from paying twice: finish before you queue, and inherit the handoff
+// rather than restart.
+//
+// The first exists because a child depends on its creator (NAVI-657), so
+// queueing urgent follow-up work does not let a thought stop sooner — it makes
+// finishing promptly MORE important. The second exists because a parked or
+// steered parent leaves a handoff, and a successor that ignores it redoes
+// finished work to re-derive trust in it.
+func TestCoreThoughtsTeachesHandoff(t *testing.T) {
+	content := CoreThoughts().Content
+
+	obligations := []struct {
+		what string
+		want []string
+	}{
+		{"a child waits for its creator", []string{"does not run until you COMPLETE", "depends on you"}},
+		{"so finish promptly instead of widening", []string{"complete promptly", "widen the task"}},
+		{"leave a handoff, not a log", []string{"what is finished, what is not", "next concrete step"}},
+		{"a successor reads the handoff first", []string{"check short-term memory", "handoff"}},
+		{"and does not redo finished work", []string{"do not redo finished work", "Restarting from scratch"}},
+	}
+	for _, o := range obligations {
+		for _, want := range o.want {
+			if !strings.Contains(content, want) {
+				t.Errorf("core thoughts does not teach %s (missing %q)", o.what, want)
+			}
+		}
+	}
+}

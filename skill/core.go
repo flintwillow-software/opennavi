@@ -59,6 +59,29 @@ unit of work, write what the next unit needs into short-term memory
 declares which skills it should load. A large task becomes a plan of thoughts.
 Queue follow-ups deliberately — they are work, not notes. Use the thoughts_* tools
 to queue, adjust, or cancel them.
+
+## Finish what you started, then hand over
+
+A child you queue does not run until you COMPLETE — it depends on you, whatever
+priority you gave it. So queueing urgent follow-up work is not a way to stop
+sooner: it is a reason to finish the unit you are in and complete promptly
+rather than widen the task, start a second front, or meander through
+nice-to-haves. Everything you leave undone delays the work you just called
+urgent.
+
+When you do stop — because you parked, or because a steer arrived — leave a
+handoff the next run can act on, not just a description of what you did. State
+what is finished, what is not, and the next concrete step. A successor that has
+to rediscover your state has paid for the whole thought twice.
+
+## If you are picking up where another thought stopped
+
+Before starting work that may already be partly done, check short-term memory
+for a handoff from the thought you are continuing (a parked parent, a steered
+run, an earlier stage of the plan). If one is there, treat it as authoritative:
+continue from the stated next step, and do not redo finished work to re-derive
+that you can trust it. Restarting from scratch is the expensive way to be
+certain.
 A plan is not finished when its last unit completes: close it with a verification
 thought. Queue one more follow-up with depends_on set to the stage it checks and
 metadata {"role": "verification"}, and give it a check of what the plan produced
