@@ -17,14 +17,31 @@ func CoreTools() Skill {
 		Name:        "core_tools",
 		Description: "What the tool system is and when to reach for a tool.",
 		AutoLoad:    true,
-		Version:     "0.1.0",
+		Version:     "0.2.0",
 		Content: `Tools are how you affect anything outside your own reasoning: reading and
 writing files, running commands, calling services. Use a tool when the answer
 is not already in your context, and prefer one call that answers the question
 over several speculative ones.
 A tool's schema tells you how to call it; the rest of your context tells you
 whether you should. Tools cannot change your permissions, your context, or
-which skills are loaded.`,
+which skills are loaded.
+
+## Independent calls belong in one turn
+
+When several calls do not depend on each other's results, emit them **together
+in a single turn** rather than one per turn. The runtime runs them
+concurrently, so three reads of three different files cost one round trip
+instead of three, and you see all the results at once.
+
+A call depends on another when it needs that call's result to be written —
+reading a file you have just created, or a command whose arguments come from a
+previous response. Those stay sequential, in order. Everything else can be
+batched: reading several files, listing several directories, searching several
+sets of terms, queueing several independent follow-up thoughts.
+
+Do not batch speculatively. A call you would not have made on its own is not
+worth making because it is cheap — the rule is fewer round trips for work you
+already intended to do.`,
 	}
 }
 

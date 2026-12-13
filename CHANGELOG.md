@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **`core_tools` teaches batching independent tool calls** — the executor has always run a turn's tool calls concurrently (parallel mode, bounded at 4), but nothing told the model it could emit more than one per turn, so a thought that needed three independent reads paid three round trips. The core skill now says to emit independent calls together in one turn and to keep dependent ones sequential, with the dependency rule stated (a call depends on another when it needs that call's result to write its arguments) and a caution against batching speculatively. Advisory only: whether several calls arrive in one turn is the model's choice. — `Semver: minor`
+
 ## [0.8.1] - 2026-12-12
 
 ### Fixed
