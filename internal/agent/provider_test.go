@@ -171,3 +171,36 @@ func TestProviderCloseDelegates(t *testing.T) {
 	// The mock's Close is a no-op; this just proves delegation compiles
 	// and runs without error.
 }
+
+// TestToolCallIDSurvivesToTheWire: a tool-role message keeps the id of the call
+// it answers, and the provider layer turns it into a ToolResult.
+//
+// The ID was dropped in the AgentMessage→Message hop, so the OpenAI-compatible
+// wire format emitted `role:"tool"` with an empty `tool_call_id` — a 400 from
+// any cloud provider ("tool messages must include a non-empty string
+// tool_call_id"). Ollama hid the bug because its adapter rebuilds the message
+// from the result's own fields, so nothing failed until a navi ran on
+// OpenRouter.
+func TestToolCallIDSurvivesToTheWire(t *testing.T) {
+	msgs := []AgentMessage{
+		{Role: RoleAssistant, ToolCalls: []ToolCall{
+			{ToolCallID: "call_7", Name: "file_read", Arguments: []byte(`{"path":"a"}`)},
+		}},
+		{Role: RoleTool, ToolResult: "contents", ToolCallID: "call_7"},
+	}
+
+	// The AgentMessage→Message hop.
+	converted := convertToLLM(msgs)
+	if converted[1].ToolCallID != "call_7" {
+		t.Fatalf("convertToLLM dropped the tool call id: %+v", converted[1])
+	}
+
+	// The Message→llm.Message hop.
+	out := toLLMMessages(converted)
+	if len(out[1].ToolResults) != 1 {
+		t.Fatalf("tool message carries %d results, want 1: %+v", len(out[1].ToolResults), out[1])
+	}
+	if got := out[1].ToolResults[0].ToolCallID; got != "call_7" {
+		t.Errorf("wire tool_call_id = %q, want call_7", got)
+	}
+}

@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Tool results carry their `tool_call_id` to cloud providers** — the id was dropped in the agent's `AgentMessage`→`Message` conversion, so every tool-role message reached the OpenAI-compatible wire format with an empty `tool_call_id` and OpenRouter rejected the round trip with `400: tool messages must include a non-empty string tool_call_id`. A navi could not use a single tool on a cloud provider; Ollama hid it because its adapter rebuilds the message from the result's own fields. — `Semver: patch`
+
 ### Changed
 - **`core_thoughts` teaches handoff discipline** — a queued child depends on its creator (NAVI-657), so queueing urgent follow-up work does not let a thought stop sooner: the guidance now says so and tells the model to finish the unit in hand and complete promptly rather than widen the task. It also tells a successor to read the handoff a parked or steered parent left in short-term memory and continue from the stated next step instead of redoing finished work to re-derive trust in it. — `Semver: minor`
 - **`core_tools` teaches batching independent tool calls** — the executor has always run a turn's tool calls concurrently (parallel mode, bounded at 4), but nothing told the model it could emit more than one per turn, so a thought that needed three independent reads paid three round trips. The core skill now says to emit independent calls together in one turn and to keep dependent ones sequential, with the dependency rule stated (a call depends on another when it needs that call's result to write its arguments) and a caution against batching speculatively. Advisory only: whether several calls arrive in one turn is the model's choice. — `Semver: minor`

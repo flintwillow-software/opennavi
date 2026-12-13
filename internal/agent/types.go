@@ -252,6 +252,10 @@ type Message struct {
 	Role      string     `json:"role"`
 	Content   []Content  `json:"content,omitempty"`
 	ToolCalls []ToolCall `json:"tool_calls,omitempty"`
+	// ToolCallID identifies the call a tool-role message is the result of. It
+	// is required by the OpenAI-compatible wire format (a tool message without
+	// one is a 400), so it must survive the AgentMessage -> Message hop.
+	ToolCallID string `json:"tool_call_id,omitempty"`
 }
 
 // Content represents a block within a message (text, image, etc.).

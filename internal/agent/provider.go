@@ -225,6 +225,18 @@ func toLLMMessages(messages []Message) []llm.Message {
 			Role:    llm.Role(strings.ToLower(m.Role)),
 			Content: FlattenContent(m.Content),
 		}
+		// A tool-role message must carry its ToolResults, not just its text: the
+		// OpenAI-compatible wire format needs a `tool_call_id` on every tool
+		// message, and an empty one is a 400 ("tool messages must include a
+		// non-empty string tool_call_id"). Ollama tolerated the omission because
+		// its adapter rebuilds the message from the result's fields; a cloud
+		// provider does not.
+		if lm.Role == llm.RoleTool && m.ToolCallID != "" {
+			lm.ToolResults = []llm.ToolResult{{
+				ToolCallID: m.ToolCallID,
+				Content:    lm.Content,
+			}}
+		}
 		for _, tc := range m.ToolCalls {
 			lm.ToolCalls = append(lm.ToolCalls, llm.ToolCall{
 				ID:        tc.ToolCallID,
