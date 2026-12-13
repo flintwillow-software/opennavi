@@ -1,0 +1,495 @@
+package tui
+
+import (
+	"reflect"
+	"strings"
+)
+
+// The chain tile as a BLOCK DIAGRAM (NAVI-661).
+//
+// The first cut drew a chain as an indented list with `├─`/`└─` connectors: one
+// node per row, depth expressed as leading whitespace. That reads as a tree of
+// text, not as a chart. This file lays each node out as a BOX, arranges the
+// boxes into one column per dependency level (a layered DAG), and draws the
+// edges between them — so a chain is legible as a structure at a glance, and a
+// queue can be as deep as it likes (t01 → t11 → t1111) instead of collapsing
+// into a wall of indent.
+//
+// Layout: columns are levels, left to right. Within a column boxes are stacked.
+// Edges leave a parent's right edge, run vertically in the gutter to the child's
+// centre row, and enter the child's left edge with an arrow.
+
+// dagCell is one character cell on the diagram canvas, with the style of the
+// thing that put it there. Styling is carried per cell rather than applied per
+// line because a line mixes a box border, a label, and an edge — each in a
+// different colour.
+type dagCell struct {
+	r  rune
+	st func(string) string
+}
+
+// dagCanvas is a character grid a tile is drawn into.
+type dagCanvas struct {
+	w, h  int
+	cells [][]dagCell
+}
+
+func newDAGCanvas(w, h int) *dagCanvas {
+	if w < 1 {
+		w = 1
+	}
+	if h < 1 {
+		h = 1
+	}
+	c := &dagCanvas{w: w, h: h, cells: make([][]dagCell, h)}
+	for y := range c.cells {
+		row := make([]dagCell, w)
+		for x := range row {
+			row[x] = dagCell{r: ' '}
+		}
+		c.cells[y] = row
+	}
+	return c
+}
+
+func (c *dagCanvas) set(x, y int, r rune, st func(string) string) {
+	if x < 0 || x >= c.w || y < 0 || y >= c.h {
+		return
+	}
+	c.cells[y][x] = dagCell{r: r, st: st}
+}
+
+// text writes a string starting at x, in one style.
+func (c *dagCanvas) text(x, y int, s string, st func(string) string) {
+	for _, r := range s {
+		c.set(x, y, r, st)
+		x++
+	}
+}
+
+// line renders one canvas row, grouping runs of the same style so the output
+// carries no more escape sequences than it must.
+func (c *dagCanvas) line(y int) string {
+	if y < 0 || y >= c.h {
+		return ""
+	}
+	var b strings.Builder
+	x := 0
+	for x < c.w {
+		st := c.cells[y][x].st
+		var run strings.Builder
+		for x < c.w && sameFunc(c.cells[y][x].st, st) {
+			run.WriteRune(c.cells[y][x].r)
+			x++
+		}
+		if st == nil {
+			b.WriteString(run.String())
+		} else {
+			b.WriteString(st(run.String()))
+		}
+	}
+	return b.String()
+}
+
+// sameFunc compares two style funcs by identity. Funcs are not comparable in Go,
+// so this compares the rendered effect: a nil/non-nil mismatch is the common
+// case (plain run beside a styled one) and pointer comparison covers the rest.
+func sameFunc(a, b func(string) string) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return funcID(a) == funcID(b)
+}
+
+// funcID is a function value's identity. Go funcs are not comparable, so the
+// underlying code pointer is the only handle — sufficient here because the
+// theme's style funcs are a small fixed set of methods.
+func funcID(f func(string) string) uintptr {
+	return reflect.ValueOf(f).Pointer()
+}
+
+// boxW is one node box's width, borders included.
+const dagBoxMin = 11
+const dagBoxMax = 30
+
+// dagEdge is one parent→child link on the diagram.
+type dagEdge struct {
+	from, to int // indices into the tile's rows
+}
+
+// renderDAG lays a tile out as a layered block diagram at the given size.
+// It returns nil when the space is too small for boxes, so the caller can fall
+// back to the compact row form rather than drawing a smear of border pieces.
+func (m *tuiModel) renderDAG(cv *chainView, w, h int) []string {
+	if len(cv.rows) == 0 || w < dagBoxMin*2 || h < 3 {
+		return nil
+	}
+	idx := make(map[string]int, len(cv.rows))
+	for i, r := range cv.rows {
+		idx[r.id] = i
+	}
+
+	// Depth is the LONGEST path from a root, so a node appears below its
+	// deepest parent rather than overlapping a sibling's branch.
+	depth := make([]int, len(cv.rows))
+	children := make([][]int, len(cv.rows))
+	hasParent := make([]bool, len(cv.rows))
+	for i, r := range cv.rows {
+		for _, dep := range r.deps {
+			p, ok := idx[dep]
+			if !ok || p == i {
+				continue
+			}
+			children[p] = append(children[p], i)
+			hasParent[i] = true
+			if depth[p]+1 > depth[i] {
+				depth[i] = depth[p] + 1
+			}
+		}
+	}
+	// Rows arrive in DFS order, so a parent's depth is final before its
+	// children are visited. One residual pass settles any that were not.
+	for pass := 0; pass < len(cv.rows); pass++ {
+		changed := false
+		for i, r := range cv.rows {
+			for _, dep := range r.deps {
+				p, ok := idx[dep]
+				if ok && depth[p]+1 > depth[i] {
+					depth[i] = depth[p] + 1
+					changed = true
+				}
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+
+	cols := 0
+	for _, d := range depth {
+		if d+1 > cols {
+			cols = d + 1
+		}
+	}
+	if cols < 1 {
+		cols = 1
+	}
+	// A gutter of three columns carries the edge and its arrow.
+	const gutter = 3
+	boxW := (w - gutter*(cols-1)) / cols
+	if boxW > dagBoxMax {
+		boxW = dagBoxMax
+	}
+	if boxW < dagBoxMin {
+		return nil
+	}
+
+	// Column membership, preserving DFS order so parents stay above children.
+	col := make([][]int, cols)
+	for i := range cv.rows {
+		col[depth[i]] = append(col[depth[i]], i)
+	}
+
+	// Vertical placement: three rows per box plus one blank between.
+	const boxH = 3
+	const vgap = 1
+	top := make([]int, len(cv.rows))
+	colHeight := make([]int, cols)
+	for d := range col {
+		y := 0
+		for _, i := range col[d] {
+			top[i] = y
+			y += boxH + vgap
+		}
+		colHeight[d] = y - vgap
+	}
+	bodyH := 0
+	for _, ch := range colHeight {
+		if ch > bodyH {
+			bodyH = ch
+		}
+	}
+
+	// A dependency whose parent sits MORE than one level back cannot be drawn
+	// as a plain arrow: the horizontal run would cross the boxes in between. It
+	// gets a lane below the body instead — down a gutter, along the lane, and up
+	// into the child's own gutter — so a merge (a node with two parents) is
+	// visible as two arrows arriving, which is the point of drawing a DAG rather
+	// than a tree.
+	var longEdges [][2]int
+	for i, r := range cv.rows {
+		for _, dep := range r.deps {
+			p, ok := idx[dep]
+			if !ok || p == i || depth[i] <= depth[p] {
+				continue
+			}
+			if depth[i] != depth[p]+1 {
+				longEdges = append(longEdges, [2]int{p, i})
+			}
+		}
+	}
+
+	need := bodyH + len(longEdges)
+	if need > h {
+		// Too tall to draw honestly: show what fits rather than a clipped
+		// fragment with edges pointing into nothing.
+		need = h
+	}
+
+	canvas := newDAGCanvas(w, need)
+	left := make([]int, cols)
+	for d := range left {
+		left[d] = d * (boxW + gutter)
+	}
+
+	// Boxes.
+	for i, r := range cv.rows {
+		d := depth[i]
+		if d >= cols || top[i]+boxH > need {
+			continue
+		}
+		x, y := left[d], top[i]
+		st := m.roleStyle(r.status)
+		border := m.theme.border
+
+		canvas.text(x, y, "┌"+strings.Repeat("─", boxW-2)+"┐", border)
+		canvas.text(x, y+2, "└"+strings.Repeat("─", boxW-2)+"┘", border)
+
+		// Content: cursor marker, status glyph, prompt.
+		inner := boxW - 2
+		label := r.label
+		glyph := chainGlyph(r.status)
+		mark := " "
+		if r.id == m.homeID {
+			mark = "▸"
+		}
+		// One leading space inside the border, then the cursor marker slot, the
+		// status glyph, and the label — so a selected node reads `▸ ● label`
+		// rather than the run-together `▸● label`.
+		room := inner - 5
+		if room < 1 {
+			room = 1
+		}
+		canvas.set(x, y+1, '│', border)
+		canvas.set(x+1, y+1, []rune(mark)[0], m.theme.Marker)
+		canvas.set(x+2, y+1, ' ', border)
+		canvas.set(x+3, y+1, []rune(glyph)[0], st)
+		canvas.set(x+4, y+1, ' ', border)
+		canvas.text(x+5, y+1, fit(label, room), st)
+		canvas.set(x+boxW-1, y+1, '│', border)
+	}
+
+	// How many children each parent draws, so a linear chain gets a straight
+	// arrow and only a fan-out gets a trunk.
+	kids := make([]int, len(cv.rows))
+	for i, r := range cv.rows {
+		for _, dep := range r.deps {
+			if p, ok := idx[dep]; ok && depth[i] == depth[p]+1 {
+				kids[p]++
+			}
+		}
+	}
+	// A child with SEVERAL parents is a merge: the edges must arrive at distinct
+	// rows and join a bar just left of the box, otherwise they lie on top of one
+	// another and the extra dependency is invisible.
+	parents := make([][]int, len(cv.rows))
+	for i, r := range cv.rows {
+		for _, dep := range r.deps {
+			if p, ok := idx[dep]; ok && depth[i] == depth[p]+1 {
+				parents[i] = append(parents[i], p)
+			}
+		}
+	}
+
+	// Edges: parent right edge → child left edge, through the gutter.
+	for i := range cv.rows {
+		ps := parents[i]
+		if len(ps) == 0 {
+			continue
+		}
+		cx := left[depth[i]] - 1
+		cy := top[i] + 1
+		if cy >= need {
+			continue
+		}
+		if len(ps) > 1 {
+			// MERGE: one arrival row per parent, a bar joining them in the
+			// gutter, and a single arrow into the child.
+			bar := cx - 1
+			if bar <= 0 {
+				continue
+			}
+			// Arrivals sit on the child's centre row and the rows either side of
+			// it, so the merge is a small fan rather than a bar spanning the
+			// whole box (which bled into the borders).
+			arrivals := make([]int, 0, len(ps))
+			for k := range ps {
+				switch {
+				case k == 0:
+					arrivals = append(arrivals, cy)
+				case k == 1:
+					arrivals = append(arrivals, cy+1)
+				case k == 2:
+					arrivals = append(arrivals, cy-1)
+				default:
+					arrivals = append(arrivals, cy)
+				}
+			}
+			// Horizontals from each parent, with a vertical in the parent's
+			// gutter when the parent does not sit on its arrival row.
+			for k, p := range ps {
+				px := left[depth[p]] + boxW - 1
+				py := top[p] + 1
+				gy := px + 1
+				if gy >= bar {
+					continue
+				}
+				row := arrivals[k]
+				if py != row {
+					lo, hi := py, row
+					if lo > hi {
+						lo, hi = hi, lo
+					}
+					for y := lo; y <= hi; y++ {
+						canvas.set(gy, y, '│', m.theme.border)
+					}
+					canvas.set(gy, (py+row)/2, '│', m.theme.border)
+				}
+				for x := gy; x < bar; x++ {
+					canvas.set(x, row, '─', m.theme.border)
+				}
+			}
+			// The bar joins the arrivals, spanning only their rows.
+			lo, hi := arrivals[0], arrivals[0]
+			for _, row := range arrivals {
+				if row < lo {
+					lo = row
+				}
+				if row > hi {
+					hi = row
+				}
+			}
+			if lo < top[i] {
+				lo = top[i]
+			}
+			if hi > top[i]+boxH-1 {
+				hi = top[i] + boxH - 1
+			}
+			for y := lo; y <= hi; y++ {
+				canvas.set(bar, y, '│', m.theme.border)
+			}
+			for _, row := range arrivals {
+				if row < lo || row > hi {
+					continue
+				}
+				canvas.set(bar, row, '┤', m.theme.border)
+			}
+			canvas.set(cx, cy, '▶', m.theme.border)
+			continue
+		}
+		for _, p := range ps {
+			px := left[depth[p]] + boxW - 1
+			py := top[p] + 1
+			if py >= need {
+				continue
+			}
+			// A parent with ONE child is a straight run: `──▶`. Drawing a
+			// vertical trunk for it produced the odd `├─▶` join and cost the
+			// gutter's whole width for nothing.
+			if kids[p] <= 1 && cy == py {
+				for x := px + 1; x < cx; x++ {
+					canvas.set(x, cy, '─', m.theme.border)
+				}
+				if cx > px {
+					canvas.set(cx, cy, '▶', m.theme.border)
+				}
+				continue
+			}
+			trunk := px + 1
+			lo, hi := py, cy
+			if lo > hi {
+				lo, hi = hi, lo
+			}
+			for y := lo; y <= hi; y++ {
+				canvas.set(trunk, y, '│', m.theme.border)
+			}
+			if cy != py {
+				canvas.set(trunk, py, '├', m.theme.border)
+			}
+			canvas.set(trunk, cy, '├', m.theme.border)
+			for x := trunk + 1; x < cx; x++ {
+				canvas.set(x, cy, '─', m.theme.border)
+			}
+			if cx > trunk {
+				canvas.set(cx, cy, '▶', m.theme.border)
+			}
+		}
+	}
+
+	// Long edges: down the parent's gutter, along a lane, up the child's gutter.
+	for k, e := range longEdges {
+		p, i := e[0], e[1]
+		lane := bodyH + k
+		if lane >= need {
+			continue
+		}
+		px := left[depth[p]] + boxW - 1
+		py := top[p] + 1
+		gx := px + 1             // gutter right of the parent
+		cx := left[depth[i]] - 1 // gutter immediately left of the child
+		cy := top[i] + 1
+		if py >= lane || cy >= lane || cx <= gx {
+			continue
+		}
+		// Down from the parent into the lane.
+		for y := py; y < lane; y++ {
+			canvas.set(gx, y, '│', m.theme.border)
+		}
+		canvas.set(gx, py, '┐', m.theme.border)
+		canvas.set(gx, lane, '└', m.theme.border)
+		// Along the lane.
+		for x := gx + 1; x < cx; x++ {
+			canvas.set(x, lane, '─', m.theme.border)
+		}
+		// Up into the child's gutter, then in.
+		canvas.set(cx, lane, '┘', m.theme.border)
+		for y := cy + 1; y < lane; y++ {
+			canvas.set(cx, y, '│', m.theme.border)
+		}
+		canvas.set(cx, cy, '▶', m.theme.border)
+	}
+
+	// Anything that did not fit is COUNTED, not silently dropped: a diagram that
+	// hides half a chain reads as the whole chain.
+	drawn := 0
+	for i := range cv.rows {
+		if depth[i] < cols && top[i]+boxH <= need {
+			drawn++
+		}
+	}
+	out := make([]string, 0, need+1)
+	for y := 0; y < need; y++ {
+		out = append(out, canvas.line(y))
+	}
+	if missing := len(cv.rows) - drawn; missing > 0 {
+		if len(out) > 0 {
+			out[len(out)-1] = fit(strings.TrimRight(out[len(out)-1], " ")+"  +"+itoa(missing)+" more", w)
+		}
+	}
+	return out
+}
+
+// roleStyle is the style a node's glyph and label are drawn in, by lifecycle.
+func (m *tuiModel) roleStyle(status string) func(string) string {
+	switch status {
+	case "running":
+		return m.theme.Good
+	case "failed", "cancelled":
+		return m.theme.Bad
+	case "paused", "blocked", "preempted":
+		return m.theme.Warn
+	case "complete":
+		return m.theme.Subtle
+	}
+	return m.theme.Subtle
+}

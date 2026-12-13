@@ -51,6 +51,12 @@ type Deps struct {
 	// decision 8). Nil means no connection can be authenticated — a portal
 	// that serves a transport then refuses every attachment (fail closed).
 	Authenticator Authenticator
+	// Name is the navi's own name — `navi.New("bastilli", …)`. A portal shows
+	// it as the identity of the thing the human is attached to (the TUI's
+	// footer), so a client never has to guess or hardcode which navi it is
+	// talking to. Empty means "not stated", and a portal shows nothing rather
+	// than inventing a name.
+	Name string
 }
 
 // Addressed is an OPTIONAL capability a portal may implement: a portal

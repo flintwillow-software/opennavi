@@ -151,8 +151,15 @@ func TestChatToolTurnsStartCollapsedAndExpand(t *testing.T) {
 	if len(block) != 2 {
 		t.Errorf("collapsed tool turn should be band + one line, got %d: %q", len(block), block)
 	}
-	if !strings.Contains(block[0], "├─ tool") {
+	if !strings.Contains(block[0], "tool") {
 		t.Errorf("collapsed tool turn should be labelled by its band: %q", block[0])
+	}
+	// Every line of the block carries the role rail, which is what makes it
+	// read as one block (NAVI-661).
+	for _, l := range block {
+		if !strings.HasPrefix(l, railGlyph) {
+			t.Errorf("tool block line is missing its rail: %q", l)
+		}
 	}
 	if strings.Contains(view, "in:") {
 		t.Errorf("collapsed tool turn should not show its input block:\n%s", view)
@@ -388,5 +395,43 @@ func TestChatTrimsBlankLinesAroundTurns(t *testing.T) {
 	joined := strings.Join(c.lines(th), "\n")
 	if !strings.Contains(joined, "para one") || !strings.Contains(joined, "para two") {
 		t.Errorf("interior blank line handling lost content:\n%s", joined)
+	}
+}
+
+// TestAssistantTurnsWrap: a long assistant message continues onto the next row
+// rather than ending in an ellipsis.
+//
+// It is a regression test with a specific false-green risk: the turn renderer
+// has TWO line helpers, and `labelledLines` truncates while `labelledWrapped`
+// wraps. The assistant case used the truncating one, so a model's prose was cut
+// off at the pane width — which every golden still passed, because the fixtures
+// were short.
+func TestAssistantTurnsWrap(t *testing.T) {
+	const width = 60
+	c := newChat()
+	c.setSize(width, 40)
+	long := "Wet is a sensation, not a property. Anyone who has looked at this question before " +
+		"tends to land on one of two readings, and the difference matters more than the label."
+	c.append(turn{role: TurnAssistant, text: long})
+
+	var body []string
+	for _, l := range c.lines(newThemeFor(false)) {
+		if strings.HasPrefix(l, railGlyph) {
+			body = append(body, strings.TrimSpace(l))
+		}
+		if displayWidth(l) > width {
+			t.Errorf("line is %d columns, want <= %d: %q", displayWidth(l), width, l)
+		}
+		if strings.HasSuffix(l, "…") {
+			t.Errorf("the assistant turn was truncated instead of wrapped: %q", l)
+		}
+	}
+	if len(body) < 2 {
+		t.Fatalf("a %d-column message rendered on %d body line(s); it should wrap",
+			displayWidth(long), len(body))
+	}
+	// Nothing was dropped: the words at the end survive the wrap.
+	if !strings.Contains(strings.Join(body, " "), "matters more than the label") {
+		t.Errorf("the end of the message was lost in wrapping:\n%s", strings.Join(body, "\n"))
 	}
 }

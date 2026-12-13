@@ -301,3 +301,58 @@ func TestHeadlessAttachPrincipalCanConnect(t *testing.T) {
 		t.Fatalf("a principal in group:readers must be able to connect (NAVI-630): %s", d.Reason)
 	}
 }
+
+// TestThoughtSchedulingToolsAreDeclared pins the capability the template is FOR.
+//
+// The queue lets a thought schedule another thought — that is the feature an
+// operator asks for ("research X, then write it up as a separate thought") and
+// it only works if the agent has the thoughts_* tools. They were missing from
+// this template while the reference navi declared them, so a live session
+// correctly refused the request: the agent could see 21 tools and not one of
+// them could enqueue anything.
+func TestThoughtSchedulingToolsAreDeclared(t *testing.T) {
+	baseEnv(t)
+	n, store, err := compose()
+	if err != nil {
+		t.Fatalf("compose: %v", err)
+	}
+	defer store.Close()
+	// Policy is built by Validate; without it Policy() is nil.
+	if err := n.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+
+	// The tool set the thoughts component actually declares: read, search,
+	// create, update, delete. `create` is the one that makes scheduling work.
+	want := []string{
+		"thoughts_create",
+		"thoughts_update",
+		"thoughts_read",
+		"thoughts_search",
+	}
+	have := map[string]bool{}
+	for _, tl := range n.Tools.All() {
+		have[tl.Def.Name] = true
+	}
+	for _, name := range want {
+		if !have[name] {
+			t.Errorf("template does not declare %s: an agent cannot schedule thoughts", name)
+		}
+	}
+
+	// And the operator must be able to CALL them, not merely see them: a
+	// declared-but-ungranted tool fails the same request with a 403.
+	who, err := navi.NewPrincipal(principal.MustParse("user:operator"))
+	if err != nil {
+		t.Fatalf("principal: %v", err)
+	}
+	for _, name := range want {
+		d := n.Policy().Decide(navi.AccessRequest{
+			Principal:  who,
+			Capability: navi.Call(name),
+		})
+		if !d.Allowed {
+			t.Errorf("operator cannot call %s: %s", name, d.Reason)
+		}
+	}
+}

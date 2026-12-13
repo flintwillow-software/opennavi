@@ -1,20 +1,20 @@
- chat · t-run                              live · following 
+ home [1] │ current [2] │ queue [3] │ settings [4]          
+ ────────────────────────────────────────────────────────── 
+ chat · t-run                                               
+▌ assistant                                                 
+▌ Here are the highlights:                                  
+▌ 1. terminal sizing                                        
+▌ 2. rune-correct columns                                   
+                                                            
+▌ tool                                                      
+▌ ⚙ note_write · wrote summary  (enter to expand)           
+                                                            
+▌ turn_end                                                  
+ ────────────────────────────────────────────────────────── 
+  steer › █                                                 
                                                             
                                                             
-├─ assistant ───────────────────────────────────────────    
-  Here are the highlights:                                  
-  1. terminal sizing                                        
-  2. rune-correct columns                                   
                                                             
-├─ tool ────────────────────────────────────────────────    
-  ⚙ note_write · wrote summary  (enter to expand)           
                                                             
-├─ turn_end ────────────────────────────────────────────    
-                                                            
-╭──────────────────────────────────────────────────────────╮
-│ steer › █                                                │
-│                                                          │
-│                                                          │
-╰──────────────────────────────────────────────────────────╯
-                                                            
- transcript t-run: object: unknown detail                   
+ ────────────────────────────────────────────────────────── 
+                                         ? to view keybinds 

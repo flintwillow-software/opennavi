@@ -1,6 +1,5 @@
- home · nothing running                      idle 
-                                                  
-                                                  
+ home [1] │ current [2] │ queue [3] │ settings [4]
+ ──────────────────────────────────────────────── 
                                                   
                                                   
                                                   
@@ -17,4 +16,5 @@
                                                   
  terminal too narrow — need at least 60 columns, …
                                                   
-                              s pause · r resume …
+ ──────────────────────────────────────────────── 
+                               ? to view keybinds 

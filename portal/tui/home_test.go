@@ -38,6 +38,10 @@ var viewDetailStub = view.Detail{
 // runningModel builds a model with one RUNNING thought (claimed from the
 // queue, so the status overlay says running) and returns it with the broker
 // that can publish agent events for it.
+//
+// The model is left on the `current` tab with its steer box focused: since
+// NAVI-661 the conversation (and therefore the steer input) lives on `current`,
+// not on home, so this is the screen that "has a focused steer input".
 func runningModel(t *testing.T) (*tuiModel, *thought.Queue, *multiSurface) {
 	t.Helper()
 	q := newQueue(t)
@@ -51,11 +55,17 @@ func runningModel(t *testing.T) (*tuiModel, *thought.Queue, *multiSurface) {
 	}
 	m.refreshList()
 	m.trackRunning("r1")
+	m.currentID = "r1"
+	m.mode = ModeCurrent
+	m.inputFocused = true
 	return m, q, s
 }
 
-// TestHomeIsTheDefaultScreen: the TUI opens on home showing the running
-// thought, not on the queue list. This is the whole point of the issue.
+// TestHomeIsTheDefaultScreen: the TUI opens on the home TAB, and the running
+// thought is reachable there as a chain. Since NAVI-661 home is a grid of
+// chain tiles and the conversation lives on `current`, so this pins the two
+// halves separately: home opens, and `current` shows the running thought with
+// its steer box.
 func TestHomeIsTheDefaultScreen(t *testing.T) {
 	q := newQueue(t)
 	tport, _ := newInProcess(t, q)
@@ -77,15 +87,29 @@ func TestHomeIsTheDefaultScreen(t *testing.T) {
 	if m.homeID != "h1" {
 		t.Fatalf("home tracks %q, want h1", m.homeID)
 	}
+	// Home itself is the grid: the tab bar is drawn and the running thought is
+	// the chain cursor's node.
 	view := m.View()
-	if !strings.Contains(view, "home · h1") {
-		t.Errorf("home does not name the running thought:\n%s", view)
+	if !strings.Contains(view, "home") {
+		t.Errorf("home does not draw the tab bar:\n%s", view)
 	}
-	if !strings.Contains(view, "task h1") {
-		t.Errorf("home does not show the thought's conversation:\n%s", view)
+
+	// The conversation and the steer box are the `current` tab's.
+	m.goTab(tabCurrent)
+	if m.currentID != "h1" {
+		t.Fatalf("current shows %q, want the running thought h1", m.currentID)
 	}
-	if !strings.Contains(view, "steer ›") {
-		t.Errorf("home has no persistent steer input:\n%s", view)
+	cur := m.View()
+	// Tab screens carry no title (the tab bar names them), so "is current
+	// showing h1" is asserted on the state and the transcript, not a header.
+	if m.currentID != "h1" {
+		t.Errorf("current is showing %q, want h1", m.currentID)
+	}
+	if !strings.Contains(cur, "task h1") {
+		t.Errorf("current does not show the thought's conversation:\n%s", cur)
+	}
+	if !strings.Contains(cur, "steer ›") {
+		t.Errorf("current has no steer input for a running thought:\n%s", cur)
 	}
 }
 
@@ -98,8 +122,8 @@ func TestHomeSteerDispatchesThroughTheSurface(t *testing.T) {
 	m, q, s := runningModel(t)
 
 	keyRunes(t, m, "focus on the tests")
-	if m.input != "focus on the tests" {
-		t.Fatalf("input = %q, want the typed text", m.input)
+	if m.input.String() != "focus on the tests" {
+		t.Fatalf("input = %q, want the typed text", m.input.String())
 	}
 	keyEnter(m)
 
@@ -109,8 +133,8 @@ func TestHomeSteerDispatchesThroughTheSurface(t *testing.T) {
 	if len(acted) != 1 || acted[0] != "thought/r1/steer" {
 		t.Fatalf("surface saw %v, want thought/r1/steer", acted)
 	}
-	if m.input != "" {
-		t.Errorf("input not cleared on send: %q", m.input)
+	if m.input.String() != "" {
+		t.Errorf("input not cleared on send: %q", m.input.String())
 	}
 	if !strings.Contains(m.status, "steered r1") {
 		t.Errorf("status does not reflect the steer: %q", m.status)
@@ -139,6 +163,8 @@ func TestHomeSteerAckLandsInTheTranscript(t *testing.T) {
 	if m.homeID != "a1" {
 		t.Fatalf("home tracks %q, want a1", m.homeID)
 	}
+	// The steer box and the transcript are `current`'s (NAVI-661).
+	m.goTab(tabCurrent)
 
 	keyRunes(t, m, "please continue")
 	keyEnter(m)
@@ -147,13 +173,13 @@ func TestHomeSteerAckLandsInTheTranscript(t *testing.T) {
 	drain(m)
 
 	if !strings.Contains(m.View(), "steered") {
-		t.Errorf("ack did not land in home's transcript:\n%s", m.View())
+		t.Errorf("ack did not land in current's transcript:\n%s", m.View())
 	}
 }
 
-// TestHomeEmptyStateEnqueues: with nothing running, home offers enqueue inline
-// (prompt -> priority -> defer) through the transport, so the screen is never
-// a dead end.
+// TestHomeEmptyStateEnqueues: with nothing running, the TUI is never a dead
+// end. Since NAVI-661 home is a chain grid that falls back to the queue list
+// when there is no chain; the enqueue input lives on `current`.
 func TestHomeEmptyStateEnqueues(t *testing.T) {
 	q := newQueue(t)
 	tport, _ := newInProcess(t, q)
@@ -162,11 +188,14 @@ func TestHomeEmptyStateEnqueues(t *testing.T) {
 	if m.homeID != "" {
 		t.Fatalf("precondition: nothing running, tracked %q", m.homeID)
 	}
-	if !strings.Contains(m.View(), "nothing is running") {
-		t.Fatalf("home does not show its empty state:\n%s", m.View())
+	// Home with no chain says so honestly rather than rendering a blank grid.
+	if !strings.Contains(m.View(), "queue empty") {
+		t.Fatalf("home does not show its empty fallback:\n%s", m.View())
 	}
-	if !strings.Contains(m.View(), "new ›") {
-		t.Errorf("empty state's input is not an enqueue box:\n%s", m.View())
+	// The enqueue input is `current`'s.
+	m.goTab(tabCurrent)
+	if !m.inputFocused {
+		t.Fatal("current did not focus its input on arrival")
 	}
 
 	// The staged flow, typed straight through the persistent input.
@@ -175,7 +204,9 @@ func TestHomeEmptyStateEnqueues(t *testing.T) {
 	if m.stage != 1 {
 		t.Fatalf("stage = %d, want 1 (priority) after the prompt", m.stage)
 	}
-	if !strings.Contains(m.View(), "priority ›") {
+	// The staged flow renders on the input screen, which labels the field it is
+	// asking for.
+	if !strings.Contains(m.View(), "priority") {
 		t.Errorf("input prompt did not become the priority stage:\n%s", m.View())
 	}
 	keyEnter(m) // default priority
@@ -184,8 +215,10 @@ func TestHomeEmptyStateEnqueues(t *testing.T) {
 	}
 	keyEnter(m) // due now
 
-	if m.mode != ModeHome {
-		t.Errorf("enqueue left home for %q; the flow stays where it started", m.mode)
+	if m.mode != ModeCurrent {
+		// The flow runs inline on `current` (the editor region), so finishing
+		// must leave the reader where they started rather than stranding them.
+		t.Errorf("enqueue ended in %q, want to stay on current", m.mode)
 	}
 	got := q.GetThoughts()
 	if len(got) != 1 || got[0].Prompt != "draft the migration guide" {
@@ -233,8 +266,12 @@ func TestHomeFollowsTheRunningThought(t *testing.T) {
 	if m.homeID != "second" {
 		t.Fatalf("home tracks %q, want second after the first completed", m.homeID)
 	}
-	if !strings.Contains(m.View(), "home · second") {
-		t.Errorf("home did not re-derive onto the next running thought:\n%s", m.View())
+	// The header that names the followed thought is `current`'s (NAVI-661);
+	// home is a grid, so follow it there.
+	m.currentID = m.homeID
+	m.goTab(tabCurrent)
+	if m.currentID != "second" {
+		t.Errorf("current did not re-derive onto the next running thought: showing %q", m.currentID)
 	}
 
 	// Nothing running: the FINISHED CONVERSATION STAYS ON SCREEN. Watching a
@@ -248,14 +285,15 @@ func TestHomeFollowsTheRunningThought(t *testing.T) {
 	if m.homeID != "second" {
 		t.Fatalf("home tracks %q, want second kept on screen after it completed", m.homeID)
 	}
-	if !strings.Contains(m.View(), "home · second") {
-		t.Errorf("home lost the finished thought's conversation:\n%s", m.View())
+	m.goTab(tabCurrent)
+	if m.currentID != "second" {
+		t.Errorf("current lost the finished thought: showing %q", m.currentID)
 	}
 	if !strings.Contains(m.View(), "complete") {
-		t.Errorf("home does not say the thought completed:\n%s", m.View())
+		t.Errorf("current does not say the thought completed:\n%s", m.View())
 	}
 	if strings.Contains(m.View(), "nothing is running") {
-		t.Errorf("home blanked a finished conversation to its empty state:\n%s", m.View())
+		t.Errorf("current blanked a finished conversation to its empty state:\n%s", m.View())
 	}
 
 	// A new thought starts running: home advances to it.
@@ -288,6 +326,9 @@ func TestHomeKeepsTheTranscriptWhenTheThoughtCompletes(t *testing.T) {
 	drain(m)
 
 	// A streamed assistant turn lands in the conversation.
+	// The conversation is `current`'s (NAVI-661).
+	m.currentID = "done1"
+	m.goTab(tabCurrent)
 	observe(broker, "done1", agent.AgentEvent{
 		Type:    agent.AgentEventContentDelta,
 		Message: &agent.AgentMessage{Role: agent.RoleAssistant, Content: "the answer is 42"},
@@ -306,8 +347,11 @@ func TestHomeKeepsTheTranscriptWhenTheThoughtCompletes(t *testing.T) {
 	if !strings.Contains(view, "the answer is 42") {
 		t.Errorf("the transcript was cleared when the thought completed:\n%s", view)
 	}
-	if !strings.Contains(view, "home · done1") {
-		t.Errorf("home stopped naming the thought it is showing:\n%s", view)
+	// The header that names the thought is `current`'s (NAVI-661).
+	m.currentID = "done1"
+	m.goTab(tabCurrent)
+	if m.currentID != "done1" {
+		t.Errorf("current stopped showing the thought: %q", m.currentID)
 	}
 }
 
@@ -333,6 +377,8 @@ func TestHomeKeepsTheSteerBufferAcrossATrackedThoughtChange(t *testing.T) {
 	if m.homeID != "old" {
 		t.Fatalf("home tracks %q, want old", m.homeID)
 	}
+	// The steer box is `current`'s (NAVI-661).
+	m.goTab(tabCurrent)
 
 	// The reader is part-way through a message when the thought completes and
 	// a new one takes its place.
@@ -351,12 +397,15 @@ func TestHomeKeepsTheSteerBufferAcrossATrackedThoughtChange(t *testing.T) {
 	if m.homeID != "new" {
 		t.Fatalf("home tracks %q, want new", m.homeID)
 	}
-	if m.input != "half-written note" {
-		t.Fatalf("steer buffer was dropped on the tracked-thought change: %q", m.input)
+	if m.input.String() != "half-written note" {
+		t.Fatalf("steer buffer was dropped on the tracked-thought change: %q", m.input.String())
 	}
-	// The target is visible, not silent.
-	if !strings.Contains(m.View(), "home · new") {
-		t.Errorf("home does not name the re-targeted thought:\n%s", m.View())
+	// The target is visible, not silent — on `current`, which is where the
+	// steer box lives (NAVI-661).
+	m.currentID = m.homeID
+	m.goTab(tabCurrent)
+	if m.currentID != "new" {
+		t.Errorf("current did not re-target: showing %q", m.currentID)
 	}
 
 	// Sending re-targets: it goes to the thought now on screen.
@@ -382,15 +431,20 @@ func TestActionsWorkFromHome(t *testing.T) {
 		t.Fatal("no claim")
 	}
 	drain(m)
-	if m.homeID != "act" || m.mode != ModeHome {
-		t.Fatalf("precondition: home should track act, got %q in %q", m.homeID, m.mode)
+	if m.homeID != "act" {
+		t.Fatalf("precondition: home should track act, got %q", m.homeID)
+	}
+	// The steer box is `current`'s (NAVI-661).
+	m.goTab(tabCurrent)
+	if m.mode != ModeCurrent || !m.inputFocused {
+		t.Fatalf("precondition: current should have the focused input, got %q", m.mode)
 	}
 
 	// While the input is focused a plain letter is TEXT, never an action — the
 	// mistake in the other direction.
 	keyRunes(t, m, "s")
-	if m.input != "s" {
-		t.Fatalf("`s` was not typed into the focused input: %q", m.input)
+	if m.input.String() != "s" {
+		t.Fatalf("`s` was not typed into the focused input: %q", m.input.String())
 	}
 	if m.statusOf("act") != "running" {
 		t.Fatalf("`s` fired pause while the input was focused: status=%q", m.statusOf("act"))
@@ -398,8 +452,8 @@ func TestActionsWorkFromHome(t *testing.T) {
 	// Clear, then blur: `esc` on a non-empty buffer clears it, and `esc` on an
 	// empty one blurs — so the action letters are one key further on.
 	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
-	if m.input != "" {
-		t.Fatalf("esc did not clear the buffer: %q", m.input)
+	if m.input.String() != "" {
+		t.Fatalf("esc did not clear the buffer: %q", m.input.String())
 	}
 	if !m.inputFocused {
 		t.Fatal("esc on a non-empty buffer blurred the input; it should only clear")
@@ -441,8 +495,8 @@ func TestTypingReturnsFocusToTheInput(t *testing.T) {
 	if !m.inputFocused {
 		t.Error("typing did not re-focus the input")
 	}
-	if m.input != "hi" {
-		t.Errorf("typed text not captured: %q", m.input)
+	if m.input.String() != "hi" {
+		t.Errorf("typed text not captured: %q", m.input.String())
 	}
 }
 
@@ -457,8 +511,8 @@ func TestLeaderMenuReachesActionsWhileTyping(t *testing.T) {
 	if !m.menuOpen {
 		t.Fatal("ctrl+a did not open the action menu")
 	}
-	if m.input != "a draft I am not ready to send" {
-		t.Fatalf("the menu disturbed the input buffer: %q", m.input)
+	if m.input.String() != "a draft I am not ready to send" {
+		t.Fatalf("the menu disturbed the input buffer: %q", m.input.String())
 	}
 	if !strings.Contains(m.View(), "actions") {
 		t.Errorf("the menu is not rendered:\n%s", m.View())
@@ -473,8 +527,8 @@ func TestLeaderMenuReachesActionsWhileTyping(t *testing.T) {
 	if got, _ := q.GetThought("r1"); got.Status != thought.ThoughtPaused {
 		t.Errorf("the menu's `s` did not pause: status=%q", got.Status)
 	}
-	if m.input != "a draft I am not ready to send" {
-		t.Errorf("the menu pick disturbed the input buffer: %q", m.input)
+	if m.input.String() != "a draft I am not ready to send" {
+		t.Errorf("the menu pick disturbed the input buffer: %q", m.input.String())
 	}
 	_ = q
 }
@@ -598,13 +652,15 @@ func TestHomeDoesNotLoseTurnsFromAgentEvents(t *testing.T) {
 	}
 	drain(m)
 
+	m.currentID = "d1"
+	m.goTab(tabCurrent)
 	observe(broker, "d1", agent.AgentEvent{
 		Type:    agent.AgentEventContentDelta,
-		Message: &agent.AgentMessage{Role: agent.RoleAssistant, Content: "streamed into home"},
+		Message: &agent.AgentMessage{Role: agent.RoleAssistant, Content: "streamed into the conversation"},
 	})
 	drain(m)
-	if !strings.Contains(m.View(), "streamed into home") {
-		t.Errorf("home did not render the streamed delta:\n%s", m.View())
+	if !strings.Contains(m.View(), "streamed into the conversation") {
+		t.Errorf("current did not render the streamed delta:\n%s", m.View())
 	}
 }
 

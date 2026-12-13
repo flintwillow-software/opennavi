@@ -1,0 +1,684 @@
+package tui
+
+import (
+	"strings"
+
+	tea "github.com/charmbracelet/bubbletea"
+
+	"github.com/flintwillow-software/opennavi/object"
+)
+
+// The chain grid (NAVI-661, superseding ADR 0038 decision 3; the DAG rules
+// themselves came from NAVI-659). Home is a GRID of chain tiles — one tile per
+// active dependency chain, as many tiles as the region fits.
+//
+// A tile's node set is "the chains that are active or up next": the closure of
+// the running thoughts over declared `depends_on` edges, upward (including
+// completed ancestors whose dependents are still in the set — their chains are
+// still active) and downward (the pending work they unblock). Purely historical
+// branches prune off. Each connected component of that set becomes its own
+// tile, so two independent chains are two tiles, not one tree with two roots.
+//
+// The graph is built from the DESCRIPTOR, not from a hardcoded field name: the
+// grid renders whenever the current type declares a self-relation (the thought
+// type declares `depends_on`, Target thought), so a new type with
+// self-relations gets a correct grid with no new code. When the type has no
+// self-relation, or nothing is running, or the set carries no in-set edge, home
+// falls back to the flat queue list — the list remains the honest shape when
+// there is no chain to tell.
+
+// ── the view ────────────────────────────────────────────────────────────
+
+// chainRow is one node in its flattened display position: the connectors
+// carry the tree structure as text, so rendering never has to route edges.
+type chainRow struct {
+	id        string
+	label     string
+	status    string
+	depth     int
+	connector string // prefix drawn before the glyph ("├─ ", "│  ", …)
+	// deps are this node's in-set parents, by id. The block diagram needs the
+	// EDGES, not just a nesting depth: it draws one connector per dependency.
+	deps      []string
+	extraDeps int // dependencies beyond the primary parent, shown as (+n)
+}
+
+// chainView is ONE tile: its rows in display order, the same ids for cursor
+// movement, and the count collapsed by the tile's row budget.
+type chainView struct {
+	rows   []chainRow
+	ids    []string
+	total  int
+	hidden int
+}
+
+// chainGrid is home's whole content: the tiles in display order and the id
+// sequence the cursor walks (the concatenation of the tiles' ids, so the cursor
+// moves across tiles with one key).
+type chainGrid struct {
+	tiles  []*chainView
+	ids    []string
+	total  int
+	hidden int
+}
+
+// terminalStatus reports whether a lifecycle status is finished. It matches
+// isOnBoard's vocabulary: a finished thought is history unless something
+// still waits on it.
+func terminalStatus(status string) bool {
+	switch status {
+	case "complete", "failed", "cancelled":
+		return true
+	}
+	return false
+}
+
+// chainGlyph is the one-column status marker scanned down a tile. The coloured
+// status word carries the state; the glyph makes the column scannable without
+// reading.
+func chainGlyph(status string) string {
+	switch status {
+	case "running":
+		return "●"
+	case "paused":
+		return "◐"
+	case "pending":
+		return "○"
+	case "complete":
+		return "✓"
+	case "failed":
+		return "✗"
+	case "cancelled":
+		return "⊘"
+	}
+	return "·"
+}
+
+// chainStatusRank orders siblings within a parent: what is happening first,
+// then what is up next, then history kept for context.
+func chainStatusRank(status string) int {
+	switch status {
+	case "running":
+		return 0
+	case "paused", "blocked", "preempted":
+		return 1
+	case "pending":
+		return 2
+	}
+	return 3
+}
+
+// selfRelation finds the type's self-relation — the declared relation whose
+// target is the type itself. The thought type's `depends_on` is it; any type
+// declaring one gets the grid for free (ADR 0038 decision 2: descriptors, not
+// special cases).
+func selfRelation(t object.Type) (object.Relation, bool) {
+	for _, rel := range t.Relations {
+		if rel.Target == t.Name && rel.Kind == object.RelationMany {
+			return rel, true
+		}
+	}
+	return object.Relation{}, false
+}
+
+// buildGrid builds home's tiles. capRows is the number of node lines one tile
+// can show; overflow collapses into that tile's hidden count.
+//
+// Returns nil when home should fall back to the flat queue list: no current
+// type, no self-relation, nothing running, or no declared edge inside the
+// active set.
+func (m *tuiModel) buildChainGrid(capRows int) *chainGrid {
+	t, ok := m.currentType()
+	if !ok || m.objects == nil || capRows < 1 {
+		return nil
+	}
+	rel, ok := selfRelation(t)
+	if !ok {
+		return nil
+	}
+	// Index the page in its sorted order; the sort is the tie-break everywhere
+	// the grid needs determinism.
+	var pageIDs []string
+	for _, row := range m.list.Rows {
+		pageIDs = append(pageIDs, row.ID)
+	}
+	pageIdx := make(map[string]int, len(pageIDs))
+	for i, id := range pageIDs {
+		pageIdx[id] = i
+	}
+	// Edges: child depends on parent. Only edges INSIDE the page count — an
+	// edge to an object the page does not carry is not this grid's to draw.
+	deps := make(map[string][]string, len(pageIDs))     // id -> parents present
+	children := make(map[string][]string, len(pageIDs)) // parent -> dependents
+	inSetEdge := false
+	for _, id := range pageIDs {
+		obj, known := m.items[id]
+		if !known {
+			continue
+		}
+		seen := map[string]bool{}
+		for _, dep := range stringListField(obj, rel.Name) {
+			if dep == id || seen[dep] {
+				continue
+			}
+			if _, onPage := m.items[dep]; !onPage {
+				continue
+			}
+			seen[dep] = true
+			deps[id] = append(deps[id], dep)
+			children[dep] = append(children[dep], id)
+			inSetEdge = true
+		}
+	}
+	// Seeds: the running thoughts, in page order. Nothing running means there
+	// is no active chain to draw and the fallback stands.
+	var seeds []string
+	for _, id := range pageIDs {
+		if m.statusOf(id) == "running" {
+			seeds = append(seeds, id)
+		}
+	}
+	if len(seeds) == 0 || !inSetEdge {
+		return nil
+	}
+	// Closure over declared edges: everything the seeds block (ancestors,
+	// including completed ones) plus everything they unblock (descendants).
+	set := map[string]bool{}
+	for _, seed := range seeds {
+		if set[seed] {
+			continue
+		}
+		set[seed] = true
+		stack := []string{seed}
+		for len(stack) > 0 {
+			id := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			for _, dep := range deps[id] {
+				if !set[dep] {
+					set[dep] = true
+					stack = append(stack, dep)
+				}
+			}
+			for _, child := range children[id] {
+				if !set[child] {
+					set[child] = true
+					stack = append(stack, child)
+				}
+			}
+		}
+	}
+	// Prune finished leaves that nothing in the set waits on: pure history
+	// drops off. A completed thought WITH a dependent in the set stays — its
+	// chain is still active, which is exactly the node set the grid wants.
+	for changed := true; changed; {
+		changed = false
+		for id := range set {
+			if !terminalStatus(m.statusOf(id)) || m.statusOf(id) == "" {
+				continue
+			}
+			isSeed := false
+			for _, seed := range seeds {
+				if seed == id {
+					isSeed = true
+					break
+				}
+			}
+			hasChild := false
+			for _, child := range children[id] {
+				if set[child] {
+					hasChild = true
+					break
+				}
+			}
+			if !isSeed && !hasChild {
+				delete(set, id)
+				changed = true
+			}
+		}
+	}
+	// Each node's primary parent is its earliest in-set dependency; extra
+	// dependencies are annotated rather than drawn twice.
+	primary := make(map[string]string, len(set))
+	for id := range set {
+		best := ""
+		for _, dep := range deps[id] {
+			if !set[dep] {
+				continue
+			}
+			if best == "" || pageIdx[dep] < pageIdx[best] {
+				best = dep
+			}
+		}
+		if best != "" {
+			primary[id] = best
+		}
+	}
+	siblingRank := func(a, b string) int {
+		ra, rb := chainStatusRank(m.statusOf(a)), chainStatusRank(m.statusOf(b))
+		if ra != rb {
+			return ra - rb
+		}
+		pa := intField(m.items[a].Fields["priority"])
+		pb := intField(m.items[b].Fields["priority"])
+		if pa != pb {
+			return pa - pb
+		}
+		return pageIdx[a] - pageIdx[b]
+	}
+	kids := make(map[string][]string, len(set))
+	for id := range set {
+		if parent, ok := primary[id]; ok {
+			kids[parent] = append(kids[parent], id)
+		}
+	}
+	for _, list := range kids {
+		sortStrings(list, siblingRank)
+	}
+	var roots []string
+	for id := range set {
+		if _, hasParent := primary[id]; !hasParent {
+			roots = append(roots, id)
+		}
+	}
+	sortStrings(roots, siblingRank)
+
+	// Components: a root and everything reachable from it through the primary
+	// edges is one tile. Two independent chains are two tiles.
+	comp := make(map[string]int, len(set))
+	var comps [][]string
+	for _, root := range roots {
+		idx := len(comps)
+		members := []string{}
+		stack := []string{root}
+		for len(stack) > 0 {
+			id := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			if _, seen := comp[id]; seen {
+				continue
+			}
+			comp[id] = idx
+			members = append(members, id)
+			stack = append(stack, kids[id]...)
+		}
+		comps = append(comps, members)
+	}
+
+	// Flatten each component depth-first into its own tile. A node already
+	// placed is not drawn twice (a diamond shows once under its primary
+	// parent); the cycle guard rides along with `placed`.
+	grid := &chainGrid{}
+	placed := map[string]bool{}
+	for _, root := range roots {
+		tile := &chainView{}
+		var emit func(id string, depth int, prefix string, last bool)
+		emit = func(id string, depth int, prefix string, last bool) {
+			if placed[id] {
+				tile.hidden++
+				return
+			}
+			placed[id] = true
+			conn := ""
+			if depth > 0 {
+				if last {
+					conn = "└─ "
+				} else {
+					conn = "├─ "
+				}
+				conn = prefix + conn
+			}
+			obj := m.items[id]
+			label := stringField(obj, "prompt")
+			if label == "" {
+				label = id
+			}
+			extra := len(deps[id]) - boolInt(primary[id] != "")
+			var inSet []string
+			for _, dep := range deps[id] {
+				if set[dep] {
+					inSet = append(inSet, dep)
+				}
+			}
+			tile.rows = append(tile.rows, chainRow{
+				id: id, label: label, status: m.statusOf(id),
+				depth: depth, connector: conn, deps: inSet, extraDeps: extra,
+			})
+			tile.ids = append(tile.ids, id)
+			for i, child := range kids[id] {
+				childPrefix := prefix
+				if depth > 0 {
+					if last {
+						childPrefix = prefix + "   "
+					} else {
+						childPrefix = prefix + "│  "
+					}
+				}
+				emit(child, depth+1, childPrefix, i == len(kids[id])-1)
+			}
+		}
+		emit(root, 0, "", true)
+		tile.total = len(tile.rows)
+		// Bound the tile: overflow collapses to a count rather than paging.
+		if tile.total > capRows {
+			tile.hidden += tile.total - capRows
+			tile.rows = tile.rows[:capRows]
+			tile.ids = tile.ids[:capRows]
+		}
+		grid.tiles = append(grid.tiles, tile)
+		grid.ids = append(grid.ids, tile.ids...)
+	}
+	// A component that produced no tile (every member already placed) is not
+	// a tile: a chain reached from an earlier root is that tile's content.
+	kept := grid.tiles[:0]
+	for _, t := range grid.tiles {
+		if len(t.rows) > 0 {
+			kept = append(kept, t)
+		}
+	}
+	grid.tiles = kept
+	_ = comps
+	for _, t := range grid.tiles {
+		grid.total += t.total
+		grid.hidden += t.hidden
+	}
+	if grid.total == 0 {
+		return nil
+	}
+	return grid
+}
+
+// boolInt is the local 0/1 helper for counting annotations.
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// sortStrings sorts in place by the given comparator. The slices are bounded
+// by the page, so the simple sort is ample.
+func sortStrings(s []string, less func(a, b string) int) {
+	for i := 1; i < len(s); i++ {
+		for j := i; j > 0 && less(s[j], s[j-1]) < 0; j-- {
+			s[j], s[j-1] = s[j-1], s[j]
+		}
+	}
+}
+
+// gridFor builds the grid against the row budget the last home render gave it.
+// Home rebuilds per render (the set is at most the page bound, so rebuilding is
+// cheap and the grid cannot drift from the feed between frames); key routing
+// reads the same budget the render used.
+func (m *tuiModel) gridFor() *chainGrid {
+	budget := m.chainBudget - 2 // title + rule
+	if budget < 1 {
+		// Before the first home render there is no measured budget. Deriving
+		// one from the terminal keeps `gridFor` usable from the key routing and
+		// from panelLabel on the very first frame, which is where the header
+		// decides whether to say "chains" or "queue".
+		budget = m.height - 8
+		if budget < 1 {
+			budget = 1
+		}
+	}
+	return m.buildChainGrid(budget)
+}
+
+// ── rendering ───────────────────────────────────────────────────────────
+
+// minTileWidth is the narrowest a chain tile may be before the grid drops to a
+// single column: below it the connector gutters and the status column squeeze
+// the prompt to nothing.
+const minTileWidth = 34
+
+// bodyHome draws the chain grid: as many chain tiles as the region fits, in
+// columns, wrapping to as many rows as the height allows. Overflow is counted
+// in the header rather than paged — home is a glance, the queue is the tool.
+func (m *tuiModel) bodyHome(f frame) []string {
+	w, h := f.innerWidth(), f.bodyHeight()
+	grid := m.gridFor()
+	if grid == nil {
+		// No chain to tell: the honest fallback is the flat queue list.
+		return m.bodyHomeFallback(f)
+	}
+	// Column count from the width, row count from the height. Tiles are laid
+	// out row-major so the reading order matches the cursor's order.
+	cols := w / minTileWidth
+	if cols < 1 {
+		cols = 1
+	}
+	if cols > len(grid.tiles) {
+		cols = len(grid.tiles)
+	}
+	colW := (w - (cols - 1)) / cols
+	if colW < 1 {
+		colW = 1
+	}
+	// A tile is title + rule + its rows; keep it compact enough that several
+	// fit vertically, but grow to show the whole chain when the grid is sparse.
+	tileH := h
+	if rowsNeeded := (len(grid.tiles) + cols - 1) / cols; rowsNeeded > 1 {
+		tileH = h / rowsNeeded
+		if tileH < 4 {
+			tileH = 4
+		}
+	}
+
+	out := make([]string, 0, h)
+	for start := 0; start < len(grid.tiles) && len(out) < h; start += cols {
+		end := start + cols
+		if end > len(grid.tiles) {
+			end = len(grid.tiles)
+		}
+		// Build this row's tiles, then join them side by side.
+		row := make([][]string, 0, end-start)
+		for i := start; i < end; i++ {
+			row = append(row, m.tileLines(grid.tiles[i], colW, tileH))
+		}
+		// Pad to the full tile height so the columns line up.
+		for i := range row {
+			for len(row[i]) < tileH {
+				row[i] = append(row[i], "")
+			}
+		}
+		for r := 0; r < tileH && len(out) < h; r++ {
+			parts := make([]string, 0, len(row))
+			for i, tile := range row {
+				line := ""
+				if r < len(tile) {
+					line = tile[r]
+				}
+				wid := colW
+				if i == len(row)-1 {
+					// The last column takes the remainder so no column is
+					// left short of the frame width.
+					wid = w - (colW+1)*(len(row)-1)
+				}
+				parts = append(parts, fit(line, wid))
+			}
+			out = append(out, strings.Join(parts, " "))
+		}
+	}
+	return out
+}
+
+// tileLines renders one chain tile at the given width: its title, a rule, and
+// its rows with the chain cursor marker and lifecycle colour.
+func (m *tuiModel) tileLines(cv *chainView, w, h int) []string {
+	if w < 1 {
+		w = 1
+	}
+	out := make([]string, 0, h)
+	title := " chains · " + itoa(cv.total)
+	if cv.hidden > 0 {
+		title += "  +" + itoa(cv.hidden)
+	}
+	out = append(out, truncate(" "+m.theme.Title(title), w, "…"))
+	if h > 1 {
+		out = append(out, m.theme.Subtle(strings.Repeat("─", maxInt(1, w))))
+	}
+	// The BLOCK DIAGRAM is the preferred form: boxes per node, one column per
+	// dependency level, edges drawn between them. It needs room for boxes, and
+	// when the tile is too small it falls back to the compact row list below —
+	// a diagram squeezed below its minimum is a smear of border pieces.
+	if diagram := m.renderDAG(cv, w, h-len(out)); diagram != nil {
+		return append(out, diagram...)
+	}
+	budget := h - len(out)
+	for i, row := range cv.rows {
+		if i >= budget {
+			break
+		}
+		mark := " "
+		if row.id == m.homeID {
+			mark = m.theme.Marker("▸")
+		}
+		glyph := chainGlyph(row.status)
+		label := row.label
+		if row.extraDeps > 0 {
+			label += " (+" + itoa(row.extraDeps) + ")"
+		}
+		// Budget: gutter+marker, the drawn connector, glyph+space, the status
+		// column, and one separating space. Everything else is the label.
+		room := w - 2 - displayWidth(row.connector) - 2 - statusW - 1
+		if room < 4 {
+			room = 4
+		}
+		line := mark + " " + row.connector + glyph + " " +
+			fit(label, room) + " " +
+			m.theme.Status(row.status, row.status, statusW, alignRight)
+		out = append(out, truncate(line, w, "…"))
+	}
+	return out
+}
+
+// bodyHomeFallback is home with no chain to draw: the flat queue list, exactly
+// as the sidebar used to render it, so home is never blank when there is work.
+func (m *tuiModel) bodyHomeFallback(f frame) []string {
+	w, rows := f.innerWidth(), f.bodyHeight()
+	out := make([]string, 0, rows)
+	if len(m.list.Rows) == 0 {
+		return append(out, "", " "+m.theme.Subtle("queue empty"))
+	}
+	out = append(out, " "+m.theme.Title("queue · "+itoa(len(m.list.Rows))))
+	if rows > 2 {
+		out = append(out, m.theme.Subtle(" "+strings.Repeat("─", maxInt(1, w-1))))
+	}
+	for _, row := range m.list.Rows {
+		if len(out) >= rows {
+			break
+		}
+		mark := " "
+		if row.ID == m.homeID {
+			mark = m.theme.Marker("▸")
+		}
+		prompt := cellValue(row, "prompt")
+		if prompt == "" {
+			prompt = row.ID
+		}
+		status := m.statusOf(row.ID)
+		room := w - 2 - statusW - 1
+		if room < 4 {
+			room = 4
+		}
+		line := mark + " " + fit(prompt, room) + " " +
+			m.theme.Status(status, status, statusW, alignRight)
+		out = append(out, truncate(line, w, "…"))
+	}
+	return out
+}
+
+// ── interaction ─────────────────────────────────────────────────────────
+
+// gridVisible reports whether home is drawing tiles rather than the fallback
+// list. The key routing consults it so the cursor keys only move a chain cursor
+// when there is a grid to move in.
+func (m *tuiModel) gridVisible() bool {
+	return m.mode == ModeHome && m.gridFor() != nil
+}
+
+// chainSelected returns the node the grid cursor rests on: the remembered
+// choice while it is still on the grid, else the tracked thought, else the
+// first row.
+func (m *tuiModel) chainSelected(grid *chainGrid) (string, bool) {
+	if grid == nil || len(grid.ids) == 0 {
+		return "", false
+	}
+	for _, id := range grid.ids {
+		if id == m.dagSelID {
+			return id, true
+		}
+	}
+	for _, id := range grid.ids {
+		if id == m.homeID {
+			return id, true
+		}
+	}
+	return grid.ids[0], true
+}
+
+// moveChain shifts the cursor and follows the selection: moving onto a node
+// tracks it, so `current` previews what the cursor is on (k9s semantics — the
+// selection IS the focus everywhere).
+func (m *tuiModel) moveChain(delta int) {
+	grid := m.gridFor()
+	if grid == nil {
+		return
+	}
+	idx := 0
+	if sel, ok := m.chainSelected(grid); ok {
+		for i, id := range grid.ids {
+			if id == sel {
+				idx = i
+				break
+			}
+		}
+	}
+	idx += delta
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= len(grid.ids) {
+		idx = len(grid.ids) - 1
+	}
+	m.dagSelID = grid.ids[idx]
+	m.selectChain(m.dagSelID)
+}
+
+// selectChain points home's cursor at a chosen node and loads its transcript
+// into the shared chat component, so opening it costs no second read.
+func (m *tuiModel) selectChain(id string) {
+	if id == "" {
+		return
+	}
+	if id == m.homeID {
+		return
+	}
+	m.homeID = id
+	m.loadTranscript(id)
+}
+
+// chainKey routes the keyboard while the chain grid owns it. Up/Down (and their
+// j/k twins) move the cursor; enter opens the node in the `current` tab; `esc`
+// moves to the queue, which is the list-oriented surface. Any printable rune is
+// ignored here rather than typed: home has no text field, so `2` is the way to
+// reach the steer box.
+func (m *tuiModel) chainKey(k tea.KeyMsg) bool {
+	switch {
+	case matchesAny(k, m.keys.Up):
+		m.moveChain(-1)
+	case matchesAny(k, m.keys.Down):
+		m.moveChain(+1)
+	case matchesAny(k, m.keys.Open):
+		// Enter opens the node as a PUSHED page, exactly as a queue row does:
+		// the tab bar keeps `home` marked and esc returns to the grid. Switching
+		// to the `current` tab instead made "open this thought" indistinguishable
+		// from "go look at whatever is running".
+		if id, ok := m.chainSelected(m.gridFor()); ok {
+			m.selectChain(id)
+			m.open(id)
+		}
+	case matchesAny(k, m.keys.Back):
+		m.goTab(tabQueue)
+	}
+	return false
+}

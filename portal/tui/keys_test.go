@@ -12,48 +12,60 @@ import (
 // both the dispatch and the footer read it, so a key cannot be advertised that
 // does not work (ADR 0038 decision 7).
 
-// TestHelpIsGeneratedFromTheKeymap: the footer comes from the bindings, not a
-// hand-kept string, so every advertised key is one the keymap declares.
-func TestHelpIsGeneratedFromTheKeymap(t *testing.T) {
+// TestFooterAdvertisesTheOverlay: the status line no longer lists bindings — it
+// says how to reach them (NAVI-661). A long list clipped and concatenated on a
+// narrow terminal, and it grew with every new binding.
+func TestFooterAdvertisesTheOverlay(t *testing.T) {
 	m, _, _ := runningModel(t)
 	resize(m, 120, 40)
 
 	line := m.helpText(frame{width: 120, height: 40, theme: m.theme})
-	for _, want := range []string{"enter", "ctrl+a", "esc"} {
-		if !strings.Contains(line, want) {
-			t.Errorf("conversation help missing %q:\n%s", want, line)
-		}
+	if !strings.Contains(line, "to view keybinds") {
+		t.Errorf("footer does not advertise the keybind overlay:\n%s", line)
 	}
-	// And it is the SHORT help, not the full one.
-	if strings.Contains(line, "quit") {
-		t.Errorf("the footer rendered the full help:\n%s", line)
+	if strings.Contains(line, "pause") || strings.Contains(line, "cancel") {
+		t.Errorf("footer still lists bindings:\n%s", line)
 	}
 }
 
-// TestHelpFollowsTheInputFocus: while the steer input is focused a printable
-// rune is text, so the footer must NOT advertise the action letters as actions
-// — that is exactly the "advertised but does not work" defect.
-func TestHelpFollowsTheInputFocus(t *testing.T) {
+// TestOverlayListsTheKeysTheFooterUsedTo: the bindings the footer dropped are
+// all in the overlay, generated from the same keymap, so nothing was lost.
+func TestOverlayListsTheKeysTheFooterUsedTo(t *testing.T) {
 	m, _, _ := runningModel(t)
+	m.theme = newThemeFor(false)
 	resize(m, 120, 40)
-	f := frame{width: 120, height: 40, theme: m.theme}
+	m.helpOpen = true
+	view := m.View()
+	for _, want := range []string{"enter", "ctrl+a", "esc", "pause", "help"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("overlay missing %q:\n%s", want, view)
+		}
+	}
+}
 
-	m.inputFocused = true
-	focused := m.helpText(f)
-	if !strings.Contains(focused, "send") {
-		t.Errorf("focused help does not mention send:\n%s", focused)
-	}
-	if strings.Contains(focused, "pause") {
-		t.Errorf("focused help advertises pause, which cannot fire while typing:\n%s", focused)
-	}
+// TestOverlayIsACompleteReference: the overlay is the FULL list, deliberately,
+// including keys that are only reachable in one state. That is the difference
+// between it and the footer it replaced: the footer had to be a short, ambient
+// hint, so a key absent there was a key the reader never saw. The overlay is
+// what `?` is pressed FOR, so an incomplete list would defeat it — the
+// focus-dependent ordering lives in ShortHelp, not here.
+func TestOverlayIsACompleteReference(t *testing.T) {
+	m, _, _ := runningModel(t)
+	m.theme = newThemeFor(false)
+	resize(m, 140, 40)
+	m.helpOpen = true
 
-	m.inputFocused = false
-	blurred := m.helpText(f)
-	if !strings.Contains(blurred, "pause") {
-		t.Errorf("blurred help does not advertise pause, which works when blurred:\n%s", blurred)
-	}
-	if strings.Contains(blurred, "send") {
-		t.Errorf("blurred help still advertises send:\n%s", blurred)
+	for _, focused := range []bool{true, false} {
+		m.inputFocused = focused
+		view := m.View()
+		// Both the typing-side and the action-side keys are listed whatever the
+		// focus is, because the reader may blur the input next.
+		for _, want := range []string{"send", "pause", "actions"} {
+			if !strings.Contains(view, want) {
+				t.Errorf("focused=%v: overlay missing %q (it is a complete reference):\n%s",
+					focused, want, view)
+			}
+		}
 	}
 }
 
@@ -82,7 +94,7 @@ func TestQuestionMarkOpensTheHelpOverlay(t *testing.T) {
 		t.Fatal("? did not open the help overlay")
 	}
 	view := m.View()
-	if !strings.Contains(view, "keys ·") {
+	if !strings.Contains(view, "keybinds ·") {
 		t.Errorf("overlay does not title itself:\n%s", view)
 	}
 	if !strings.Contains(view, "any key closes") {
@@ -107,7 +119,7 @@ func TestHelpOverlayShowsTheScreenUnderneath(t *testing.T) {
 	showList(m)
 	m.helpOpen = true
 	view := m.View()
-	if !strings.Contains(view, "keys · queue") {
+	if !strings.Contains(view, "keybinds · queue") {
 		t.Errorf("overlay did not report the queue context:\n%s", view)
 	}
 	if !strings.Contains(view, "new") || !strings.Contains(view, "attach") {
@@ -217,7 +229,7 @@ func TestQuestionMarkIsTypableWhileTheInputIsFocused(t *testing.T) {
 	m, _, _ := runningModel(t)
 	m.inputFocused = true
 	keyRunes(t, m, "why?")
-	if m.input != "why?" {
+	if m.input.String() != "why?" {
 		t.Errorf("input = %q, want %q — `?` was swallowed as a command", m.input, "why?")
 	}
 	if m.helpOpen {
@@ -242,8 +254,13 @@ func TestInputOwnsKeyboardIsTheOnePredicate(t *testing.T) {
 		want    bool
 	}{
 		{ModeInput, false, true},
-		{ModeHome, true, true},
+		// Home is a chain grid with no text field (NAVI-661): nothing there
+		// owns a keyboard as text, so a printable rune is never input.
+		{ModeHome, true, false},
 		{ModeHome, false, false},
+		// The steer box lives on `current`.
+		{ModeCurrent, true, true},
+		{ModeCurrent, false, false},
 		{ModeLive, true, true},
 		{ModeLive, false, false},
 		{ModeList, true, false},

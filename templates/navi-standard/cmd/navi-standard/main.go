@@ -51,10 +51,12 @@ import (
 	"github.com/flintwillow-software/opennavi/navi/cli"
 	"github.com/flintwillow-software/opennavi/portal"
 	"github.com/flintwillow-software/opennavi/portal/gateway"
+	"github.com/flintwillow-software/opennavi/portal/tui"
 	"github.com/flintwillow-software/opennavi/principal"
 	"github.com/flintwillow-software/opennavi/thought"
 	"github.com/flintwillow-software/opennavi/tool"
 	"github.com/flintwillow-software/opennavi/tool/builtin"
+	"github.com/flintwillow-software/opennavi/tool/thoughts"
 	"github.com/flintwillow-software/opennavi/tool/todo"
 )
 
@@ -437,6 +439,21 @@ func declareTools(n *navi.Navi) error {
 		return err
 	}
 
+	// The thought-management tools: thoughts_create / thoughts_update /
+	// thoughts_list / thoughts_read. Without them a thought cannot schedule
+	// another thought, which is the whole point of the queue — an agent asked
+	// to "schedule one thought to research X and another to write it up" has
+	// to refuse, because the tools that would do it are not on its surface.
+	// The reference navi declares these (cmd/navi/reference.go); this template
+	// is meant to be the COMPLETE navi, so it must too.
+	thoughtTools, err := thoughts.Tools(n.Thoughts)
+	if err != nil {
+		return err
+	}
+	if err := addTools(n, thoughtTools); err != nil {
+		return err
+	}
+
 	// The todo tool is stateful: it reads and writes the bound datastore's
 	// tool-state aggregate, so todos live in the same SQLite file as
 	// everything else.
@@ -771,6 +788,25 @@ func declarePortals(n *navi.Navi) error {
 		Description: "Terminal UI portal",
 	})
 
+	// The IN-PROCESS TUI. Without this the template has no local front-end at
+	// all: `tui` is only a declaration above, so the only way to see a screen
+	// would be the remote-attach flow (gateway + credentials). Registering the
+	// portal is what makes `just run-navi-standard` show the TUI directly, and
+	// it is what the template is FOR — a complete navi you can look at while
+	// developing the SDK's presentation layer.
+	//
+	// It is added only when the run is EXPLICITLY asked for a TUI: hosting is a
+	// service role, so `navi-standard run` starts the daemon and nothing else.
+	// A terminal alone is not consent — starting a full-screen program because
+	// stdout happened to be a TTY made `run` do something different depending on
+	// where it was invoked from. NAVI_STANDARD_TUI=1 opts in; `just
+	// run-navi-standard` sets it.
+	if !headless() && stdoutIsTTY() && tuiRequested() {
+		if err := n.Portals.Add(tui.NewPortal()); err != nil {
+			return err
+		}
+	}
+
 	addr := strings.TrimSpace(os.Getenv("NAVI_PORTAL_ADDR"))
 	if addr != "" {
 		control := portal.NewControl(n)
@@ -847,6 +883,16 @@ func ollamaEndpoint() string {
 // headless reports whether the run is explicitly non-interactive. NAVI_DAEMON
 // mirrors cmd/navi's --daemon: it forces the headless presentation even when a
 // terminal is attached.
+// tuiRequested reports whether the operator asked for the in-process TUI.
+// Hosting defaults to headless, so this is an explicit opt-in.
+func tuiRequested() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("NAVI_STANDARD_TUI"))) {
+	case "1", "true", "yes", "on":
+		return true
+	}
+	return false
+}
+
 func headless() bool {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("NAVI_DAEMON"))) {
 	case "1", "true", "yes", "on":

@@ -1,12 +1,9 @@
- home · nothing running                                                    idle 
-                                                                                
-                                                                                
- nothing is running                                                             
-                                                                                
- type a prompt below and press enter to enqueue a thought                       
-                                                                                
- 2 thoughts in the queue — esc twice for the queue                              
-                                                                                
+ home [1] │ current [2] │ queue [3] │ settings [4]                              
+ ────────────────────────────────────────────────────────────────────────────── 
+ queue · 2                                                                      
+ ─────────────────────────────────────────────────────────────────────────────  
+  summarise the release notes                                         complete  
+  draft the migration guide                                            pending  
                                                                                 
                                                                                 
                                                                                 
@@ -15,10 +12,13 @@
                                                                                 
                                                                                 
                                                                                 
-╭──────────────────────────────────────────────────────────────────────────────╮
-│ new › █                                                                      │
-│                                                                              │
-│                                                                              │
-╰──────────────────────────────────────────────────────────────────────────────╯
                                                                                 
-                                                   enter send · ctrl+a actions …
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+ ────────────────────────────────────────────────────────────────────────────── 
+                                                             ? to view keybinds 

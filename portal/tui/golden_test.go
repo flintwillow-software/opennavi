@@ -27,7 +27,30 @@ import (
 
 // update regenerates the golden files instead of comparing against them.
 // Run: go test ./portal/tui/ -update
-var update = flag.Bool("update", false, "update golden files")
+//
+// The flag is looked up rather than registered. `teatest` (program_test.go)
+// pulls in charmbracelet/x/exp/golden, whose package init claims `-update`, and
+// a second registration panics with "flag redefined: update" — at init time if
+// we register at package level, and after flag.Parse if we register lazily.
+// Asking the flag set for the value keeps the `-update` spelling every existing
+// invocation uses, whichever package claimed the name.
+func updateGolden() bool {
+	f := flag.Lookup("update")
+	if f == nil {
+		return false
+	}
+	return flagValueIsTrue(f.Value.String())
+}
+
+// flagValueIsTrue reports whether a bool flag's textual value is on. The flag
+// package renders a set bool flag as "true" and an unset one as its default.
+func flagValueIsTrue(s string) bool {
+	switch s {
+	case "true", "1", "t", "TRUE", "True":
+		return true
+	}
+	return false
+}
 
 // goldenDir is where the fixed-size renders live.
 const goldenDir = "testdata/golden"
@@ -68,6 +91,10 @@ func newGoldenModel(t *testing.T) *tuiModel {
 	}
 	pending := th("t-pending", 4)
 	pending.Prompt = "draft the migration guide"
+	// A declared dependency, so home renders its CHAIN GRID rather than the
+	// flat fallback (NAVI-661). Without an edge there is no chain to draw and
+	// the golden would pin the fallback instead of the new screen.
+	pending.DependsOn = []string{"t-run"}
 	if err := q.Enqueue(pending); err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +139,7 @@ func checkGolden(t *testing.T, name, got string) {
 	t.Helper()
 	got = normalizeGolden(got)
 	path := filepath.Join(goldenDir, name+".txt")
-	if *update {
+	if updateGolden() {
 		if err := os.MkdirAll(goldenDir, 0o755); err != nil {
 			t.Fatal(err)
 		}
