@@ -330,3 +330,53 @@ func TestHomeRowsAreAsTallAsTheirTiles(t *testing.T) {
 			lastBox, len(lines), strings.Join(lines, "\n"))
 	}
 }
+
+// TestHomeOrdersTilesByUrgency: the grid's HEIGHT carries priority — the work
+// that runs soonest is on the top row.
+//
+// Tiles used to sort by their ROOT's status, which put a pending standalone
+// thought above a chain whose root was complete but which had a thought
+// running right now. Urgency now comes from each tile's most-actionable
+// thought, with queue priority as the tie-break (0 is most urgent, ADR 0035).
+func TestHomeOrdersTilesByUrgency(t *testing.T) {
+	q := newQueue(t)
+	tport, _ := newInProcess(t, q)
+	m := NewModel(tport)
+	m.theme = newThemeFor(false)
+	_ = m.Init()
+	mk := func(id, prompt string, prio int, deps ...string) {
+		x := th(id, prio)
+		x.Prompt = prompt
+		x.DependsOn = deps
+		if err := q.Enqueue(x); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mk("w1", "weather tomorrow", 9)
+	mk("w2", "weather today", 5)
+	mk("t1", "I want to test", 4)
+	mk("t2", "Research root beer", 4, "t1")
+	mk("t3", "Using the research", 4, "t2")
+	drain(m)
+	m.setBadge("t1", func(b *badge) { b.status = "complete" })
+	m.setBadge("t2", func(b *badge) { b.status = "running" })
+	m.setBadge("t3", func(b *badge) { b.status = "pending" })
+	m.refreshList()
+	resize(m, 120, 30)
+
+	grid := m.gridFor()
+	if grid == nil {
+		t.Fatal("no grid")
+	}
+	// The running chain first, then the queued singles by priority.
+	if got := grid.tiles[0].ids; len(got) == 0 || got[0] != "t1" {
+		t.Errorf("first tile starts with %v, want the running chain (t1…)", got)
+	}
+	if len(grid.tiles) < 3 {
+		t.Fatalf("grid has %d tiles, want 3", len(grid.tiles))
+	}
+	if grid.tiles[1].ids[0] != "w2" || grid.tiles[2].ids[0] != "w1" {
+		t.Errorf("queued tiles ordered %q then %q, want w2 (p5) before w1 (p9)",
+			grid.tiles[1].ids, grid.tiles[2].ids)
+	}
+}

@@ -39,7 +39,10 @@ type chainRow struct {
 	connector string // prefix drawn before the glyph ("├─ ", "│  ", …)
 	// deps are this node's in-set parents, by id. The block diagram needs the
 	// EDGES, not just a nesting depth: it draws one connector per dependency.
-	deps      []string
+	deps []string
+	// priority is the thought's queue priority (0 is the most urgent band,
+	// ADR 0035). It breaks ties between tiles that are equally urgent.
+	priority  int
 	extraDeps int // dependencies beyond the primary parent, shown as (+n)
 }
 
@@ -346,6 +349,7 @@ func (m *tuiModel) buildChainGrid(capRows int) *chainGrid {
 			tile.rows = append(tile.rows, chainRow{
 				id: id, label: label, status: m.statusOf(id),
 				depth: depth, connector: conn, deps: inSet, extraDeps: extra,
+				priority: intField(m.items[id].Fields["priority"]),
 			})
 			tile.ids = append(tile.ids, id)
 			for i, child := range kids[id] {
@@ -381,7 +385,29 @@ func (m *tuiModel) buildChainGrid(capRows int) *chainGrid {
 	}
 	grid.tiles = kept
 	_ = comps
+
+	// ORDER BY URGENCY, and let the GRID carry it: tiles fill left to right and
+	// wrap, so the work that runs soonest sits highest on the screen. Sorting
+	// by a tile's ROOT put a pending standalone thought above a chain whose
+	// root is complete but which has a thought running right now — the root
+	// says where the chain started, not how soon it runs, so urgency is taken
+	// from each tile's most-actionable thought.
+	sortStrings2(grid.tiles, func(a, b *chainView) int {
+		ra, rb := tileUrgency(a), tileUrgency(b)
+		if ra != rb {
+			return ra - rb
+		}
+		pa, pb := tilePriority(a), tilePriority(b)
+		if pa != pb {
+			return pa - pb
+		}
+		return 0
+	})
+	// The cursor walks the tiles in DISPLAY order, so it has to be rebuilt after
+	// the sort or it would step through the old arrangement.
+	grid.ids = grid.ids[:0]
 	for _, t := range grid.tiles {
+		grid.ids = append(grid.ids, t.ids...)
 		grid.total += t.total
 		grid.hidden += t.hidden
 	}
@@ -389,6 +415,62 @@ func (m *tuiModel) buildChainGrid(capRows int) *chainGrid {
 		return nil
 	}
 	return grid
+}
+
+// statusUrgency ranks a lifecycle for "how soon does this need attention":
+// lower runs sooner. Blocked and paused sit next to running because they are
+// active work that is stopped, not queued work that has not started.
+func statusUrgency(status string) int {
+	switch status {
+	case "running":
+		return 0
+	case "paused", "blocked", "preempted":
+		return 1
+	case "pending":
+		return 2
+	}
+	return 3 // complete / failed / cancelled: history
+}
+
+// tileUrgency is a tile's most urgent thought — the reason the tile is worth
+// showing at all, and what decides its height among its peers.
+func tileUrgency(t *chainView) int {
+	best := 3
+	for _, r := range t.rows {
+		if u := statusUrgency(r.status); u < best {
+			best = u
+		}
+	}
+	return best
+}
+
+// tilePriority is the most urgent QUEUE priority among a tile's most urgent
+// thoughts. 0 is the most urgent band (ADR 0035), so the lowest number wins.
+func tilePriority(t *chainView) int {
+	best := -1
+	u := tileUrgency(t)
+	for _, r := range t.rows {
+		if statusUrgency(r.status) != u {
+			continue
+		}
+		if best < 0 || r.priority < best {
+			best = r.priority
+		}
+	}
+	if best < 0 {
+		return 0
+	}
+	return best
+}
+
+// sortStrings2 is sortStrings for tiles: a stable insertion sort over a small
+// slice, keeping the runner-up order deterministic when urgency ties.
+func sortStrings2(s []*chainView, less func(a, b *chainView) int) {
+	for i := 1; i < len(s); i++ {
+		for j := i; j > 0 && less(s[j], s[j-1]) < 0; j-- {
+			s[j], s[j-1] = s[j-1], s[j]
+		}
+	}
 }
 
 // boolInt is the local 0/1 helper for counting annotations.
