@@ -379,4 +379,27 @@ func TestHomeOrdersTilesByUrgency(t *testing.T) {
 		t.Errorf("queued tiles ordered %q then %q, want w2 (p5) before w1 (p9)",
 			grid.tiles[1].ids, grid.tiles[2].ids)
 	}
+
+	// And the BANDS are on separate ROWS: height is the signal, so a running
+	// tile and a pending tile must not share a line — otherwise the ordering is
+	// right in the data and invisible on screen.
+	lines := strings.Split(m.View(), "\n")
+	rowOf := map[string]int{}
+	for i, l := range lines {
+		for _, id := range []string{"I want to test", "weather today", "weather tomorrow"} {
+			if strings.Contains(l, id) {
+				if _, ok := rowOf[id]; !ok {
+					rowOf[id] = i
+				}
+			}
+		}
+	}
+	if rowOf["I want to test"] == rowOf["weather today"] {
+		t.Errorf("the running tile shares a row (%d) with a queued tile; height says nothing:\n%s",
+			rowOf["I want to test"], strings.Join(lines, "\n"))
+	}
+	if rowOf["I want to test"] > rowOf["weather today"] {
+		t.Errorf("the running tile is BELOW the queued one (rows %d vs %d)",
+			rowOf["I want to test"], rowOf["weather today"])
+	}
 }

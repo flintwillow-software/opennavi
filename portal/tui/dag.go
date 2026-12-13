@@ -541,8 +541,22 @@ func (m *tuiModel) bodyHome(f frame) []string {
 	used := 0
 	const gap = 3
 
+	band := -1
 	for _, tile := range grid.tiles {
 		nw := m.tileNaturalWidth(tile, w)
+		// A new URGENCY BAND starts a new row. Height is how this screen conveys
+		// priority, and packing three tiles side by side put running, paused and
+		// pending work all on the same line — the ordering was right and the
+		// layout said nothing. Tiles of equal urgency may still share a row;
+		// tiles of different urgency never do.
+		if u := tileUrgency(tile); u != band {
+			if len(cur) > 0 {
+				rows = append(rows, cur)
+			}
+			cur = nil
+			used = 0
+			band = u
+		}
 		if used > 0 && used+gap+nw > w {
 			rows = append(rows, cur)
 			cur = nil
