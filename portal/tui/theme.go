@@ -56,7 +56,7 @@ type theme struct {
 	boxDone    lipgloss.TerminalColor // green
 	boxNow     lipgloss.TerminalColor // blue
 	boxNext    lipgloss.TerminalColor // yellow
-	boxUpNext  lipgloss.TerminalColor // yellow-green: the queue head
+	boxUpNext  lipgloss.TerminalColor // magenta: the queue head
 	boxBlocked lipgloss.TerminalColor // orange
 	boxDead    lipgloss.TerminalColor // red
 }
@@ -98,24 +98,28 @@ func newThemeFor(colored bool) theme {
 	}
 
 	return theme{
-		colored:    true,
-		accent:     adapt(lipgloss.Color("#5A3FC0"), accent),
-		title:      lipgloss.NewStyle().Bold(true).Foreground(adapt(lipgloss.Color("#5A3FC0"), accent)),
-		subtle:     lipgloss.NewStyle().Foreground(adapt(lipgloss.Color("#8A8A8A"), darkSubtle)),
-		marker:     lipgloss.NewStyle().Foreground(adapt(lipgloss.Color("#5A3FC0"), accent)).Bold(true),
-		selected:   lipgloss.NewStyle().Foreground(adapt(lipgloss.Color("#5A3FC0"), accent)).Bold(true),
-		user:       lipgloss.NewStyle().Foreground(adapt(lipgloss.Color("#0A6EBD"), lipgloss.Color("#6CB6FF"))),
-		assist:     lipgloss.NewStyle().Foreground(adapt(lipgloss.Color("#333333"), dark)),
-		tool:       lipgloss.NewStyle().Foreground(adapt(lipgloss.Color("#8A6D00"), amber)),
-		system:     lipgloss.NewStyle().Foreground(adapt(lipgloss.Color("#8A8A8A"), darkSubtle)),
-		good:       lipgloss.NewStyle().Foreground(adapt(lipgloss.Color("#0A7D4F"), green)),
-		bad:        lipgloss.NewStyle().Foreground(adapt(lipgloss.Color("#C0392B"), red)),
-		warn:       lipgloss.NewStyle().Foreground(adapt(lipgloss.Color("#8A6D00"), amber)),
-		confirm:    lipgloss.NewStyle().Foreground(adapt(lipgloss.Color("#C0392B"), red)).Bold(true),
-		boxDone:    adapt(lipgloss.Color("#0A7D4F"), green),
-		boxNow:     adapt(lipgloss.Color("#0A6EBD"), lipgloss.Color("#5AA9F0")),
-		boxNext:    adapt(lipgloss.Color("#8A6D00"), lipgloss.Color("#E8C547")),
-		boxUpNext:  adapt(lipgloss.Color("#3F7D14"), lipgloss.Color("#A8E05F")),
+		colored:  true,
+		accent:   adapt(lipgloss.Color("#5A3FC0"), accent),
+		title:    lipgloss.NewStyle().Bold(true).Foreground(adapt(lipgloss.Color("#5A3FC0"), accent)),
+		subtle:   lipgloss.NewStyle().Foreground(adapt(lipgloss.Color("#8A8A8A"), darkSubtle)),
+		marker:   lipgloss.NewStyle().Foreground(adapt(lipgloss.Color("#5A3FC0"), accent)).Bold(true),
+		selected: lipgloss.NewStyle().Foreground(adapt(lipgloss.Color("#5A3FC0"), accent)).Bold(true),
+		user:     lipgloss.NewStyle().Foreground(adapt(lipgloss.Color("#0A6EBD"), lipgloss.Color("#6CB6FF"))),
+		assist:   lipgloss.NewStyle().Foreground(adapt(lipgloss.Color("#333333"), dark)),
+		tool:     lipgloss.NewStyle().Foreground(adapt(lipgloss.Color("#8A6D00"), amber)),
+		system:   lipgloss.NewStyle().Foreground(adapt(lipgloss.Color("#8A8A8A"), darkSubtle)),
+		good:     lipgloss.NewStyle().Foreground(adapt(lipgloss.Color("#0A7D4F"), green)),
+		bad:      lipgloss.NewStyle().Foreground(adapt(lipgloss.Color("#C0392B"), red)),
+		warn:     lipgloss.NewStyle().Foreground(adapt(lipgloss.Color("#8A6D00"), amber)),
+		confirm:  lipgloss.NewStyle().Foreground(adapt(lipgloss.Color("#C0392B"), red)).Bold(true),
+		boxDone:  adapt(lipgloss.Color("#0A7D4F"), green),
+		boxNow:   adapt(lipgloss.Color("#0A6EBD"), lipgloss.Color("#5AA9F0")),
+		boxNext:  adapt(lipgloss.Color("#8A6D00"), lipgloss.Color("#E8C547")),
+		// Magenta, deliberately NOT a greenish yellow: the queue head sat too
+		// close to both the queued yellow and the completed green, so at a glance
+		// "runs next" and "already done" were confusable. Magenta is the one hue
+		// the lifecycle ramp leaves free.
+		boxUpNext:  adapt(lipgloss.Color("#A63A86"), lipgloss.Color("#E06CC8")),
 		boxBlocked: adapt(lipgloss.Color("#A8541B"), lipgloss.Color("#E8873A")),
 		boxDead:    adapt(lipgloss.Color("#C0392B"), red),
 	}
