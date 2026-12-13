@@ -50,6 +50,14 @@ type theme struct {
 	bad      lipgloss.Style
 	warn     lipgloss.Style
 	confirm  lipgloss.Style
+	// The block diagram's node colours. A box's OUTLINE carries the lifecycle
+	// and its text stays uniform, so a grid of boxes reads as a colour map you
+	// can scan without reading any of it.
+	boxDone    lipgloss.TerminalColor // green
+	boxNow     lipgloss.TerminalColor // blue
+	boxNext    lipgloss.TerminalColor // yellow
+	boxBlocked lipgloss.TerminalColor // orange
+	boxDead    lipgloss.TerminalColor // red
 }
 
 // newTheme builds the theme for the current environment. Colour is disabled
@@ -89,20 +97,25 @@ func newThemeFor(colored bool) theme {
 	}
 
 	return theme{
-		colored:  true,
-		accent:   adapt(lipgloss.Color("#5A3FC0"), accent),
-		title:    lipgloss.NewStyle().Bold(true).Foreground(adapt(lipgloss.Color("#5A3FC0"), accent)),
-		subtle:   lipgloss.NewStyle().Foreground(adapt(lipgloss.Color("#8A8A8A"), darkSubtle)),
-		marker:   lipgloss.NewStyle().Foreground(adapt(lipgloss.Color("#5A3FC0"), accent)).Bold(true),
-		selected: lipgloss.NewStyle().Foreground(adapt(lipgloss.Color("#5A3FC0"), accent)).Bold(true),
-		user:     lipgloss.NewStyle().Foreground(adapt(lipgloss.Color("#0A6EBD"), lipgloss.Color("#6CB6FF"))),
-		assist:   lipgloss.NewStyle().Foreground(adapt(lipgloss.Color("#333333"), dark)),
-		tool:     lipgloss.NewStyle().Foreground(adapt(lipgloss.Color("#8A6D00"), amber)),
-		system:   lipgloss.NewStyle().Foreground(adapt(lipgloss.Color("#8A8A8A"), darkSubtle)),
-		good:     lipgloss.NewStyle().Foreground(adapt(lipgloss.Color("#0A7D4F"), green)),
-		bad:      lipgloss.NewStyle().Foreground(adapt(lipgloss.Color("#C0392B"), red)),
-		warn:     lipgloss.NewStyle().Foreground(adapt(lipgloss.Color("#8A6D00"), amber)),
-		confirm:  lipgloss.NewStyle().Foreground(adapt(lipgloss.Color("#C0392B"), red)).Bold(true),
+		colored:    true,
+		accent:     adapt(lipgloss.Color("#5A3FC0"), accent),
+		title:      lipgloss.NewStyle().Bold(true).Foreground(adapt(lipgloss.Color("#5A3FC0"), accent)),
+		subtle:     lipgloss.NewStyle().Foreground(adapt(lipgloss.Color("#8A8A8A"), darkSubtle)),
+		marker:     lipgloss.NewStyle().Foreground(adapt(lipgloss.Color("#5A3FC0"), accent)).Bold(true),
+		selected:   lipgloss.NewStyle().Foreground(adapt(lipgloss.Color("#5A3FC0"), accent)).Bold(true),
+		user:       lipgloss.NewStyle().Foreground(adapt(lipgloss.Color("#0A6EBD"), lipgloss.Color("#6CB6FF"))),
+		assist:     lipgloss.NewStyle().Foreground(adapt(lipgloss.Color("#333333"), dark)),
+		tool:       lipgloss.NewStyle().Foreground(adapt(lipgloss.Color("#8A6D00"), amber)),
+		system:     lipgloss.NewStyle().Foreground(adapt(lipgloss.Color("#8A8A8A"), darkSubtle)),
+		good:       lipgloss.NewStyle().Foreground(adapt(lipgloss.Color("#0A7D4F"), green)),
+		bad:        lipgloss.NewStyle().Foreground(adapt(lipgloss.Color("#C0392B"), red)),
+		warn:       lipgloss.NewStyle().Foreground(adapt(lipgloss.Color("#8A6D00"), amber)),
+		confirm:    lipgloss.NewStyle().Foreground(adapt(lipgloss.Color("#C0392B"), red)).Bold(true),
+		boxDone:    adapt(lipgloss.Color("#0A7D4F"), green),
+		boxNow:     adapt(lipgloss.Color("#0A6EBD"), lipgloss.Color("#5AA9F0")),
+		boxNext:    adapt(lipgloss.Color("#8A6D00"), lipgloss.Color("#E8C547")),
+		boxBlocked: adapt(lipgloss.Color("#A8541B"), lipgloss.Color("#E8873A")),
+		boxDead:    adapt(lipgloss.Color("#C0392B"), red),
 	}
 }
 
@@ -305,3 +318,35 @@ func truncateLeft(s string, width int, marker string) string {
 	}
 	return marker + ansi.TruncateLeft(s, displayWidth(s)-(width-mw), "")
 }
+
+// boxBorderFor is the OUTLINE colour for a thought's box in the block diagram.
+// The lifecycle lives on the border rather than in the label: text stays
+// uniform so a grid is scannable as colour alone, and the label never changes
+// weight or hue as a thought progresses.
+// boxColorFor is the lifecycle→colour map, kept separate from the styling so it
+// can be asserted directly (two statuses sharing a colour is a bug the eye
+// catches and a rendering test cannot, because lipgloss downgrades colour to the
+// terminal's profile).
+func (t theme) boxColorFor(status string) lipgloss.TerminalColor {
+	switch status {
+	case "complete":
+		return t.boxDone
+	case "running":
+		return t.boxNow
+	case "paused", "blocked", "preempted":
+		return t.boxBlocked
+	case "failed", "cancelled":
+		return t.boxDead
+	}
+	// Pending, and anything unknown: "up next" rather than shouting.
+	return t.boxNext
+}
+
+// boxBorderFor is the outlined-box style for a lifecycle.
+func (t theme) boxBorderFor(status string) func(string) string {
+	st := lipgloss.NewStyle().Foreground(t.boxColorFor(status))
+	return func(s string) string { return t.apply(st, s) }
+}
+
+// boxText is the uniform style for a node's label and glyph.
+func (t theme) boxText(s string) string { return t.apply(t.assist, s) }

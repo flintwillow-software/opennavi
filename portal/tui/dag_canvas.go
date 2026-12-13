@@ -249,8 +249,10 @@ func (m *tuiModel) renderDAG(cv *chainView, w, h int) []string {
 			continue
 		}
 		x, y := left[d], top[i]
-		st := m.roleStyle(r.status)
-		border := m.theme.border
+		// The OUTLINE carries the lifecycle; the interior text is uniform, so a
+		// grid of boxes can be read as colour before any label is read.
+		st := m.theme.boxText
+		border := m.theme.boxBorderFor(r.status)
 
 		canvas.text(x, y, "┌"+strings.Repeat("─", boxW-2)+"┐", border)
 		canvas.text(x, y+2, "└"+strings.Repeat("─", boxW-2)+"┘", border)
@@ -477,19 +479,4 @@ func (m *tuiModel) renderDAG(cv *chainView, w, h int) []string {
 		}
 	}
 	return out
-}
-
-// roleStyle is the style a node's glyph and label are drawn in, by lifecycle.
-func (m *tuiModel) roleStyle(status string) func(string) string {
-	switch status {
-	case "running":
-		return m.theme.Good
-	case "failed", "cancelled":
-		return m.theme.Bad
-	case "paused", "blocked", "preempted":
-		return m.theme.Warn
-	case "complete":
-		return m.theme.Subtle
-	}
-	return m.theme.Subtle
 }

@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -401,5 +402,44 @@ func TestHomeOrdersTilesByUrgency(t *testing.T) {
 	if rowOf["I want to test"] > rowOf["weather today"] {
 		t.Errorf("the running tile is BELOW the queued one (rows %d vs %d)",
 			rowOf["I want to test"], rowOf["weather today"])
+	}
+}
+
+// TestBoxOutlineCarriesTheLifecycle pins the colour map of the block diagram.
+//
+// The lifecycle lives on the box OUTLINE and the text stays uniform, so a grid
+// can be scanned as colour alone. The assertion is on the STYLE chosen rather
+// than on rendered escape codes, because lipgloss downgrades colour to the
+// terminal's profile — in a test process the codes may be plain or 16-colour,
+// but the mapping must still be one style per lifecycle and never two states
+// sharing one.
+func TestBoxOutlineCarriesTheLifecycle(t *testing.T) {
+	th := newThemeFor(true)
+	colour := func(s string) string { return fmt.Sprintf("%v", th.boxColorFor(s)) }
+	want := map[string]string{
+		"complete":  colour("complete"),
+		"running":   colour("running"),
+		"pending":   colour("pending"),
+		"blocked":   colour("blocked"),
+		"cancelled": colour("cancelled"),
+	}
+	// Distinct: five lifecycles, five colours.
+	seen := map[string]string{}
+	for status, c := range want {
+		if prev, dup := seen[c]; dup {
+			t.Errorf("%q and %q share a colour (%s)", status, prev, c)
+		}
+		seen[c] = status
+	}
+	// Paused is blocked-in-progress, and failed is as dead as cancelled.
+	if colour("paused") != want["blocked"] {
+		t.Error("paused does not use the blocked colour")
+	}
+	if colour("failed") != want["cancelled"] {
+		t.Error("failed does not use the cancelled colour")
+	}
+	// An unknown status reads as "up next" rather than shouting.
+	if colour("whatever") != want["pending"] {
+		t.Error("an unknown status does not fall back to the pending colour")
 	}
 }
