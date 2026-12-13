@@ -150,7 +150,6 @@ func (m *tuiModel) buildChainGrid(capRows int) *chainGrid {
 	// edge to an object the page does not carry is not this grid's to draw.
 	deps := make(map[string][]string, len(pageIDs))     // id -> parents present
 	children := make(map[string][]string, len(pageIDs)) // parent -> dependents
-	inSetEdge := false
 	for _, id := range pageIDs {
 		obj, known := m.items[id]
 		if !known {
@@ -167,18 +166,24 @@ func (m *tuiModel) buildChainGrid(capRows int) *chainGrid {
 			seen[dep] = true
 			deps[id] = append(deps[id], dep)
 			children[dep] = append(children[dep], id)
-			inSetEdge = true
 		}
 	}
-	// Seeds: the running thoughts, in page order. Nothing running means there
-	// is no active chain to draw and the fallback stands.
+	// Seeds: everything ACTIVE OR UP NEXT, in page order. Seeding only the
+	// running thoughts hid work that was queued but unrelated to them — a
+	// pending thought with no dependencies was in the queue (4 thoughts) and
+	// absent from home (3), because it sat outside the running thought's
+	// closure. Pending and paused thoughts are exactly "up next": they run as
+	// soon as a slot frees, and their own ancestry explains what they wait on.
 	var seeds []string
 	for _, id := range pageIDs {
-		if m.statusOf(id) == "running" {
+		switch m.statusOf(id) {
+		case "running", "pending", "paused", "blocked", "preempted":
 			seeds = append(seeds, id)
 		}
 	}
-	if len(seeds) == 0 || !inSetEdge {
+	// Nothing active and nothing queued: there is no chain to draw, and the
+	// flat list is the honest fallback.
+	if len(seeds) == 0 {
 		return nil
 	}
 	// Closure over declared edges: everything the seeds block (ancestors,
@@ -440,65 +445,89 @@ func (m *tuiModel) bodyHome(f frame) []string {
 		// No chain to tell: the honest fallback is the flat queue list.
 		return m.bodyHomeFallback(f)
 	}
-	// Column count from the width, row count from the height. Tiles are laid
-	// out row-major so the reading order matches the cursor's order.
-	cols := w / minTileWidth
-	if cols < 1 {
-		cols = 1
+
+	// Tiles FLOW at their NATURAL width rather than sharing the row equally.
+	// Equal columns gave a one-thought chain the same slot as a four-level one,
+	// so a single box sat in a wide empty cell and its neighbour was squeezed
+	// into a diagram too narrow for its depth.
+	type placed struct {
+		lines []string
+		w     int
 	}
-	if cols > len(grid.tiles) {
-		cols = len(grid.tiles)
-	}
-	colW := (w - (cols - 1)) / cols
-	if colW < 1 {
-		colW = 1
-	}
-	// A tile is title + rule + its rows; keep it compact enough that several
-	// fit vertically, but grow to show the whole chain when the grid is sparse.
-	tileH := h
-	if rowsNeeded := (len(grid.tiles) + cols - 1) / cols; rowsNeeded > 1 {
-		tileH = h / rowsNeeded
-		if tileH < 4 {
-			tileH = 4
+	var rows [][]placed
+	var cur []placed
+	used := 0
+	const gap = 3
+
+	for _, tile := range grid.tiles {
+		nw := m.tileNaturalWidth(tile, w)
+		if used > 0 && used+gap+nw > w {
+			rows = append(rows, cur)
+			cur = nil
+			used = 0
 		}
+		if used > 0 {
+			used += gap
+		}
+		cur = append(cur, placed{lines: m.tileLines(tile, nw, h), w: nw})
+		used += nw
+	}
+	if len(cur) > 0 {
+		rows = append(rows, cur)
+	}
+
+	// Height is shared between the rows the tiles needed.
+	rowH := h
+	if len(rows) > 1 {
+		rowH = h / len(rows)
 	}
 
 	out := make([]string, 0, h)
-	for start := 0; start < len(grid.tiles) && len(out) < h; start += cols {
-		end := start + cols
-		if end > len(grid.tiles) {
-			end = len(grid.tiles)
-		}
-		// Build this row's tiles, then join them side by side.
-		row := make([][]string, 0, end-start)
-		for i := start; i < end; i++ {
-			row = append(row, m.tileLines(grid.tiles[i], colW, tileH))
-		}
-		// Pad to the full tile height so the columns line up.
-		for i := range row {
-			for len(row[i]) < tileH {
-				row[i] = append(row[i], "")
+	for _, row := range rows {
+		height := rowH
+		for _, p := range row {
+			for len(p.lines) < height {
+				p.lines = append(p.lines, "")
 			}
 		}
-		for r := 0; r < tileH && len(out) < h; r++ {
+		for r := 0; r < height && len(out) < h; r++ {
 			parts := make([]string, 0, len(row))
-			for i, tile := range row {
+			for i, p := range row {
 				line := ""
-				if r < len(tile) {
-					line = tile[r]
+				if r < len(p.lines) {
+					line = p.lines[r]
 				}
-				wid := colW
-				if i == len(row)-1 {
-					// The last column takes the remainder so no column is
-					// left short of the frame width.
-					wid = w - (colW+1)*(len(row)-1)
+				parts = append(parts, fit(line, p.w))
+				if i < len(row)-1 {
+					parts = append(parts, strings.Repeat(" ", gap))
 				}
-				parts = append(parts, fit(line, wid))
 			}
-			out = append(out, strings.Join(parts, " "))
+			out = append(out, strings.Join(parts, ""))
 		}
 	}
 	return out
+}
+
+// tileNaturalWidth is the width a tile wants: its box columns plus the gutters
+// between them, capped at the region so a deep chain still fits.
+func (m *tuiModel) tileNaturalWidth(cv *chainView, max int) int {
+	depth := 0
+	for _, r := range cv.rows {
+		if r.depth+1 > depth {
+			depth = r.depth + 1
+		}
+	}
+	if depth < 1 {
+		depth = 1
+	}
+	want := depth*dagBoxMax + 3*(depth-1)
+	if want > max {
+		want = max
+	}
+	if want < dagBoxMin {
+		want = dagBoxMin
+	}
+	return want
 }
 
 // tileLines renders one chain tile at the given width: its title, a rule, and
@@ -660,6 +689,12 @@ func (m *tuiModel) selectChain(id string) {
 // ignored here rather than typed: home has no text field, so `2` is the way to
 // reach the steer box.
 func (m *tuiModel) chainKey(k tea.KeyMsg) bool {
+	// Quit is checked HERE because home dispatches to this handler before the
+	// shared keymap switch, so `q` was swallowed by the grid and the program
+	// could not be exited from the screen it opens on.
+	if matchesAny(k, m.keys.Quit) {
+		return true
+	}
 	switch {
 	case matchesAny(k, m.keys.Up):
 		m.moveChain(-1)

@@ -3,6 +3,8 @@ package tui
 import (
 	"strings"
 	"testing"
+
+	tea "github.com/charmbracelet/bubbletea"
 )
 
 // TestBlockDiagramOfAMultiLevelChain pins the block-diagram layout: nodes are
@@ -183,5 +185,100 @@ func TestBlockDiagramDrawsAMerge(t *testing.T) {
 		if !strings.Contains(m.View(), id) {
 			t.Errorf("node %q missing:\n%s", id, m.View())
 		}
+	}
+}
+
+// TestSingleThoughtIsStillABox: a running thought with NO dependencies is a
+// chain of one and gets a tile, not the flat fallback list.
+//
+// The grid used to require at least one in-set EDGE, so a lone running thought
+// fell through to the queue list — the fallback that exists for "there is no
+// active work" — which made a busy navi look idle.
+func TestSingleThoughtIsStillABox(t *testing.T) {
+	q := newQueue(t)
+	tport, _ := newInProcess(t, q)
+	m := NewModel(tport)
+	m.theme = newThemeFor(false)
+	_ = m.Init()
+	x := th("solo", 4)
+	x.Prompt = "I want to test your multi-thought queuing capability"
+	if err := q.Enqueue(x); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := q.Dequeue(); !ok {
+		t.Fatal("no claim")
+	}
+	drain(m)
+	m.refreshList()
+	resize(m, 100, 20)
+
+	view := m.View()
+	if !strings.Contains(view, "┌") || !strings.Contains(view, "│") {
+		t.Errorf("a lone running thought is not drawn as a box:\n%s", view)
+	}
+	if strings.Contains(view, "queue ·") {
+		t.Errorf("a lone running thought fell back to the queue list:\n%s", view)
+	}
+	if !strings.Contains(m.homeSummary(), "1 chain") {
+		t.Errorf("home summary = %q, want it to report one chain", m.homeSummary())
+	}
+}
+
+// TestQueuedWorkOutsideTheRunningChainAppears: a pending thought with no
+// relationship to the running one is still "up next" and gets its own tile.
+//
+// Seeding only the RUNNING thoughts hid it: the queue showed four thoughts and
+// home showed three, because the unrelated pending thought sat outside the
+// running thought's closure.
+func TestQueuedWorkOutsideTheRunningChainAppears(t *testing.T) {
+	q := newQueue(t)
+	tport, _ := newInProcess(t, q)
+	m := NewModel(tport)
+	m.theme = newThemeFor(false)
+	_ = m.Init()
+	mk := func(id, prompt string, deps ...string) {
+		x := th(id, 4)
+		x.Prompt = prompt
+		x.DependsOn = deps
+		if err := q.Enqueue(x); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mk("weather", "What's the weather like in San Bruno") // unrelated, pending
+	mk("t1", "test multi-thought queuing")
+	mk("t2", "Look into how to make root beer", "t1")
+	mk("t3", "Create a step-by-step guide", "t2")
+	drain(m)
+	m.setBadge("t1", func(b *badge) { b.status = "complete" })
+	m.setBadge("t2", func(b *badge) { b.status = "running" })
+	m.setBadge("t3", func(b *badge) { b.status = "pending" })
+	m.refreshList()
+	resize(m, 120, 30)
+
+	grid := m.gridFor()
+	if grid == nil {
+		t.Fatal("no grid: home fell back to the list")
+	}
+	// Two tiles: the running chain and the lone pending thought.
+	if len(grid.tiles) != 2 {
+		t.Fatalf("home shows %d tiles, want 2 (the chain and the queued thought)", len(grid.tiles))
+	}
+	view := m.View()
+	if !strings.Contains(view, "weather") {
+		t.Errorf("the queued thought is missing from home:\n%s", view)
+	}
+	if got := m.homeSummary(); !strings.Contains(got, "2 chains") {
+		t.Errorf("home summary = %q, want 2 chains", got)
+	}
+}
+
+// TestQuitWorksFromHome: `q` exits from the screen the TUI opens on. Home
+// dispatches to the grid's key handler before the shared keymap, so quit has to
+// be handled there too.
+func TestQuitWorksFromHome(t *testing.T) {
+	m := currentFixture(t)
+	m.goTab(tabHome)
+	if quit := m.key(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}}); !quit {
+		t.Error("`q` did not quit from the home grid")
 	}
 }

@@ -17,4 +17,4 @@
  terminal too narrow — need at least 60 columns, …
                                                   
  ──────────────────────────────────────────────── 
-                               ? to view keybinds 
+     1 chain · 2 thoughts      ? to view keybinds 
