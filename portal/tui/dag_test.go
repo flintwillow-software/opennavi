@@ -608,3 +608,47 @@ func TestNextHeadIncludesABlockedChild(t *testing.T) {
 		t.Errorf("next = %q, want the p3 child (it runs before the p5 thought)", got)
 	}
 }
+
+// TestNextHeadBreaksTiesByArrival: within one priority band the EARLIER thought
+// is the head, because that is the order the queue claims in (ADR 0035).
+//
+// The comparison had its arguments the wrong way round, so among equal
+// priorities the NEWEST won: with three children queued c1, c2, c3 the
+// highlight jumped to c3 before c1 or c2 had ever been marked.
+func TestNextHeadBreaksTiesByArrival(t *testing.T) {
+	q := newQueue(t)
+	tport, _ := newInProcess(t, q)
+	m := NewModel(tport)
+	m.theme = newThemeFor(false)
+	_ = m.Init()
+
+	enqueue := func(id string, prio int, deps ...string) {
+		x := th(id, prio)
+		x.Prompt = id
+		x.DependsOn = deps
+		if err := q.Enqueue(x); err != nil {
+			t.Fatal(err)
+		}
+	}
+	enqueue("root", 4)
+	enqueue("c1", 4, "root")
+	enqueue("c2", 4, "root")
+	enqueue("c3", 4, "root")
+	drain(m)
+	m.setBadge("root", func(b *badge) { b.status = "running" })
+	for _, id := range []string{"c1", "c2", "c3"} {
+		m.setBadge(id, func(b *badge) { b.status = "blocked" })
+	}
+	m.refreshList()
+
+	if got := m.nextThought(); got != "c1" {
+		t.Fatalf("next = %q, want c1 (earliest arrival in the band)", got)
+	}
+	// As the head is superseded the marker moves forward in ARRIVAL order, not
+	// backwards to the newest.
+	m.setBadge("c1", func(b *badge) { b.status = "complete" })
+	m.refreshList()
+	if got := m.nextThought(); got != "c2" {
+		t.Errorf("next = %q after c1 completed, want c2", got)
+	}
+}

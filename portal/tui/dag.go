@@ -883,30 +883,27 @@ func (m *tuiModel) homeSummary() string {
 // thought is pending in the status field but will never be claimed by priority.
 func (m *tuiModel) nextClaimable(pageIDs []string) string {
 	best := ""
-	bestPrio := 1 << 30
+	bestPrio := 0
 	for _, id := range pageIDs {
-		// "blocked" is a pending thought that is waiting on a dependency, so it
-		// is still queued work and still eligible to be the head.
+		// "blocked" is a pending thought waiting on a dependency: still queued
+		// work, still eligible to be the head.
 		switch m.statusOf(id) {
 		case "pending", "blocked":
 		default:
 			continue
 		}
-		// Blocked thoughts DO count. "Runs next" means the best-priority work
-		// waiting in the queue, not "claimable this instant": a child at p3
-		// waiting on its p4 parent runs the moment that parent finishes, and
-		// excluding it highlighted a p5 thought that will run after it instead.
-		// (Blockedness still governs the box's own colour and the queue's
-		// claim order; this is the highlight's question, not the scheduler's.)
 		p := intField(m.items[id].Fields["priority"])
-		if p < bestPrio {
+		switch {
+		case best == "":
 			best, bestPrio = id, p
-			continue
-		}
-		if p == bestPrio && best != "" && !m.createdBefore(best, id) {
-			continue
-		}
-		if p == bestPrio {
+		case p < bestPrio:
+			best, bestPrio = id, p
+		case p == bestPrio && m.createdBefore(id, best):
+			// The queue's own tie-break within a band is ARRIVAL: the earlier
+			// thought is claimed first (ADR 0035). This comparison had its
+			// arguments the wrong way round, so among equal priorities the
+			// NEWEST won and the highlight skipped ahead of children queued
+			// before it.
 			best = id
 		}
 	}
