@@ -54,7 +54,10 @@ func resolvePerTurnHooks(hooks []PerTurnHook) PerTurnHook {
 	return func(tc TurnCounter) string {
 		var b strings.Builder
 		for _, h := range live {
-			text := strings.TrimRight(h(tc), "\n")
+			// TrimSpace, not TrimRight("\n"): a hook that returns only
+			// whitespace has said nothing, and appending it would put a blank
+			// user message on the wire.
+			text := strings.TrimSpace(h(tc))
 			if text == "" {
 				continue
 			}

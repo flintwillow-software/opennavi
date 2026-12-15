@@ -249,6 +249,22 @@ func TestNoHooksMeansUnchangedTransform(t *testing.T) {
 	}
 }
 
+// TestWhitespaceOnlyHookSaysNothing guards the compose step: a hook that
+// returns only whitespace has contributed nothing, and must not put an empty
+// block (or a blank user message) on the wire. The doc comment promises ""
+// means silence; whitespace is silence spelled differently.
+func TestWhitespaceOnlyHookSaysNothing(t *testing.T) {
+	for _, blank := range []string{"", "   ", "\n", " \t\n  "} {
+		h := resolvePerTurnHooks([]PerTurnHook{func(TurnCounter) string { return blank }})
+		if h == nil {
+			t.Fatalf("resolvePerTurnHooks(%q) returned nil; the hook is declared", blank)
+		}
+		if got := h(TurnCounter{Turn: 1, MaxTurns: 1, TurnsLeft: 1}); got != "" {
+			t.Errorf("hook returning %q contributed %q; whitespace-only text should say nothing", blank, got)
+		}
+	}
+}
+
 func containsNotice(msgs []Message) bool {
 	for _, m := range msgs {
 		if strings.HasPrefix(FlattenContent(m.Content), "[turn ") {
