@@ -111,6 +111,12 @@ type Navi struct {
 	// (WithThoughtBudget); <= 0 disables truncation and the deferral notice.
 	thoughtBudget int
 
+	// maxTurns caps provider round-trips per thought (WithMaxTurns); <= 0 means
+	// the agent default. A running thought is told how many round trips are left
+	// during its last quarter, so the cap is a handoff cue rather than a wall
+	// (NAVI-662).
+	maxTurns int
+
 	// tokenizer is the declared token counter (WithTokenizer), shared by
 	// memory budgets, assembly truncation, and the agent's deferral notice so
 	// the three agree (ADR 0039 decision 3). Nil means the heuristic.
@@ -293,6 +299,22 @@ func WithShortTermMemory() Option {
 // both; the default is DefaultThoughtBudget.
 func WithThoughtBudget(tokens int) Option {
 	return func(n *Navi) { n.thoughtBudget = tokens }
+}
+
+// WithMaxTurns caps the provider round trips one thought may spend
+// (NAVI-662). A turn is a model response, not a tool call: one response may
+// carry several calls that run concurrently, so batching independent work buys
+// turns directly. Zero or negative selects the agent's own default (32).
+//
+// The cap guards against a model issuing tool calls forever, and on its own it
+// fails badly — the run stops mid-step with no signal that it was coming. A
+// thought inside the last quarter of its budget is therefore told how many
+// round trips remain and asked to finish its unit and hand off, which is the
+// same vocabulary core_thoughts uses for a steer. The notice is advisory: a
+// model that ignores it still hits the cap, and the resulting error names the
+// tool it kept reaching for.
+func WithMaxTurns(turns int) Option {
+	return func(n *Navi) { n.maxTurns = turns }
 }
 
 // WithTokenizer declares the token counter the runtime uses everywhere it

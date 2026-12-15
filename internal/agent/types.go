@@ -159,6 +159,14 @@ type AgentConfig struct {
 	// deferral notice agrees with assembly truncation and the memory budgets
 	// (ADR 0039 decision 3). Nil means the heuristic fallback.
 	CountText func(string) int `json:"-"`
+	// PerTurnHooks contribute advisory text to every provider round trip in a
+	// run (NAVI-662). The loop appends whatever they return after context
+	// transformation; a hook that returns "" contributes nothing. This is the
+	// seam for anything true only at request time — remaining turns, today; a
+	// date or cwd later — because the assembled system prompt is frozen at
+	// Enqueue and would be stale by the second turn. Not serialized: hooks are
+	// Go closures, not wire values.
+	PerTurnHooks []PerTurnHook `json:"-"`
 }
 
 // DefaultMaxTurns is the effective MaxTurns when unset.

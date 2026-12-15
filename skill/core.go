@@ -51,7 +51,7 @@ func CoreThoughts() Skill {
 		Name:        "core_thoughts",
 		Description: "The thought queue is the context mechanism; defer work by queueing follow-ups; yield when preempted.",
 		AutoLoad:    true,
-		Version:     "0.2.0",
+		Version:     "0.3.0",
 		Content: `You run one bounded thought at a time, and you have no context compaction. When
 a task is larger than one thought, do not try to hold it all: finish a coherent
 unit of work, write what the next unit needs into short-term memory
@@ -73,6 +73,15 @@ When you do stop — because you parked, or because a steer arrived — leave a
 handoff the next run can act on, not just a description of what you did. State
 what is finished, what is not, and the next concrete step. A successor that has
 to rediscover your state has paid for the whole thought twice.
+
+## Reaching for tools is information
+
+A run has a finite number of round trips, and the runtime says how many are left
+when it gets short. Still reaching for tools means the thought is too large to
+finish. Then do not widen it: finish the unit in hand, note what its successor
+needs with stm_write, and queue a CHILD with thoughts_create and depends_on here.
+A giant thought gets cut off mid-step; small ones finish. Handing over early
+costs almost nothing beside being stopped mid-edit.
 
 ## If you are picking up where another thought stopped
 

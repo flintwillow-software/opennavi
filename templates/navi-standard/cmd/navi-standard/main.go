@@ -241,6 +241,13 @@ func declareIdentity() (*navi.Navi, error) {
 		// it and a running thought is told as it approaches it so it can
 		// defer. Zero or negative disables both.
 		navi.WithThoughtBudget(envInt("NAVI_THOUGHT_BUDGET", navi.DefaultThoughtBudget)),
+		// The cap on provider round trips per thought. A turn is a model
+		// response, not a tool call — one response may carry several calls that
+		// run concurrently — so this bounds handoffs, not work. Inside the last
+		// quarter of the budget the thought is told how many round trips remain
+		// and asked to finish its unit and hand off (NAVI-662). Zero or negative
+		// selects the agent default.
+		navi.WithMaxTurns(envInt("NAVI_MAX_TURNS", 0)),
 		// One token counter, shared by the memory budgets, assembly
 		// truncation, and the deferral notice, so the three agree on how full
 		// a thought is (ADR 0039 decision 3). NAVI_TOKENIZER selects the
