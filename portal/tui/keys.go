@@ -27,9 +27,11 @@ import (
 // cannot be advertised in one place and handled differently in another.
 type keyMap struct {
 	// Global: available on every screen.
-	Quit    key.Binding
-	Help    key.Binding
-	Home    key.Binding
+	Quit key.Binding
+	Help key.Binding
+	Home key.Binding
+	// Tabs advertises the tab bar's number keys (NAVI-661): 1-4 select a tab.
+	Tabs    key.Binding
 	Actions key.Binding
 	Back    key.Binding
 	Debug   key.Binding
@@ -83,6 +85,7 @@ func defaultKeyMap() keyMap {
 		Quit:    key.NewBinding(key.WithKeys("q", "ctrl+c"), key.WithHelp("q", "quit")),
 		Help:    key.NewBinding(key.WithKeys("?"), key.WithHelp("?", "help")),
 		Home:    key.NewBinding(key.WithKeys("1"), key.WithHelp("1", "home")),
+		Tabs:    key.NewBinding(key.WithKeys("1", "2", "3", "4"), key.WithHelp("1-4", "tabs")),
 		Actions: key.NewBinding(key.WithKeys("ctrl+a"), key.WithHelp("ctrl+a", "actions")),
 		Back:    key.NewBinding(key.WithKeys("esc", "escape", "l"), key.WithHelp("esc", "back")),
 		Debug:   key.NewBinding(key.WithKeys("D"), key.WithHelp("D", "diagnostics")),
@@ -169,6 +172,36 @@ func (c conversationKeys) FullHelp() [][]key.Binding {
 		{c.km.ScrollUp, c.km.PageUp, c.km.Top, c.km.Blur, c.km.Focus},
 		{c.km.Home, c.km.Back, c.km.Help, c.km.Quit},
 	}
+}
+
+// chainKeys is the keymap while home's chain grid owns the keyboard
+// (NAVI-661): the cursor walks chains and `enter` opens the selected thought
+// on `current`. Home has no text field, so it advertises no send/steer keys.
+type chainKeys struct{ km keyMap }
+
+func (c chainKeys) ShortHelp() []key.Binding {
+	return []key.Binding{
+		c.km.Up, c.km.Open, c.km.Tabs, c.km.Help,
+	}
+}
+
+func (c chainKeys) FullHelp() [][]key.Binding {
+	return [][]key.Binding{
+		{c.km.Up, c.km.Down, c.km.Open},
+		{c.km.Tabs, c.km.Actions, c.km.Help, c.km.Quit},
+	}
+}
+
+// settingsKeys is the keymap on the settings tab, which has no surface of its
+// own yet: the tabs are the only thing to advertise.
+type settingsKeys struct{ km keyMap }
+
+func (s settingsKeys) ShortHelp() []key.Binding {
+	return []key.Binding{s.km.Tabs, s.km.Help}
+}
+
+func (s settingsKeys) FullHelp() [][]key.Binding {
+	return [][]key.Binding{{s.km.Tabs, s.km.Help, s.km.Quit}}
 }
 
 // listKeys is the keymap on the queue list.
@@ -276,8 +309,16 @@ func (m *tuiModel) keyMapFor() help.KeyMap {
 		return filterKeys{m.keys}
 	}
 	switch m.mode {
-	case ModeHome, ModeLive:
+	case ModeCurrent, ModeLive:
+		// The conversational surfaces: the steer box is the visible, focused
+		// field, so the footer advertises what works there (NAVI-661 moved
+		// this off home, which is a chain grid now).
 		return conversationKeys{km: m.keys, focused: m.inputFocused}
+	case ModeHome:
+		// Home is a grid with no text field: its cursor moves and opens.
+		return chainKeys{m.keys}
+	case ModeSettings:
+		return settingsKeys{m.keys}
 	case ModeDetail:
 		return detailKeys{m.keys}
 	case ModeInput:

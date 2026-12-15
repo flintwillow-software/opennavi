@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **The MaxTurns error names what repeated** — a run that exhausts its round-trip cap now reports which tools it kept calling, with counts, plus how many results came back. "The model kept issuing tool calls" is true and useless: a model that will not stop and a tool that fails and invites a retry need different fixes, and the counts distinguish them. — `Semver: minor`
+- **`NAVI_DEFAULT_PROVIDER` selects which provider carries the default** — renaming the OpenRouter model with `NAVI_OPENROUTER_MODEL` was not enough: the default marker was compiled onto Ollama, so a thought still ran on the local model (and failed outright when no Ollama was listening). Set `NAVI_DEFAULT_PROVIDER=openrouter` to run thoughts on the cloud model. — `Semver: minor`
+
+### Fixed
+- **Tool results carry their `tool_call_id` to cloud providers** — the id was dropped in the agent's `AgentMessage`→`Message` conversion, so every tool-role message reached the OpenAI-compatible wire format with an empty `tool_call_id` and OpenRouter rejected the round trip with `400: tool messages must include a non-empty string tool_call_id`. A navi could not use a single tool on a cloud provider; Ollama hid it because its adapter rebuilds the message from the result's own fields. — `Semver: patch`
+
+### Changed
+- **`core_thoughts` teaches handoff discipline** — a queued child depends on its creator (NAVI-657), so queueing urgent follow-up work does not let a thought stop sooner: the guidance now says so and tells the model to finish the unit in hand and complete promptly rather than widen the task. It also tells a successor to read the handoff a parked or steered parent left in short-term memory and continue from the stated next step instead of redoing finished work to re-derive trust in it. — `Semver: minor`
+- **`core_tools` teaches batching independent tool calls** — the executor has always run a turn's tool calls concurrently (parallel mode, bounded at 4), but nothing told the model it could emit more than one per turn, so a thought that needed three independent reads paid three round trips. The core skill now says to emit independent calls together in one turn and to keep dependent ones sequential, with the dependency rule stated (a call depends on another when it needs that call's result to write its arguments) and a caution against batching speculatively. Advisory only: whether several calls arrive in one turn is the model's choice. — `Semver: minor`
+
 ## [0.8.1] - 2026-12-12
 
 ### Fixed

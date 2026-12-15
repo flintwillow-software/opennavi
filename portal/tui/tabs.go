@@ -1,0 +1,252 @@
+package tui
+
+import (
+	tea "github.com/charmbracelet/bubbletea"
+)
+
+// The tabs (NAVI-661, ADR 0050): the four surfaces this client offers, in a
+// fixed order so the number keys are stable. Home is index 0, so the existing
+// `1` binding keeps meaning "go home".
+//
+// The labels are a package constant rather than a model field because they do
+// not depend on the navi: a remote client and an in-process one show the same
+// four tabs. What varies per navi is the NAME in the footer, not the tabs.
+var tabLabels = []string{"home", "current", "queue", "settings"}
+
+// Tab indices, named so the dispatch does not count positions.
+const (
+	tabHome = iota
+	tabCurrent
+	tabQueue
+	tabSettings
+)
+
+// activeTab reports which tab the current screen belongs to. Pushed screens
+// (detail, live, input) do not have a tab of their own — they retain the tab
+// they were opened from, so the bar does not flicker to an unrelated tab while
+// the reader is looking at something else.
+func (m *tuiModel) activeTab() int {
+	switch m.mode {
+	case ModeCurrent:
+		return tabCurrent
+	case ModeLive:
+		// A conversation opened from a row is a PUSHED page, not the `current`
+		// tab: it keeps the tab it came from highlighted, so "open this thought"
+		// does not read as "go to current".
+		if m.tabFrom >= 0 {
+			return m.tabFrom
+		}
+		return tabCurrent
+	case ModeSettings:
+		return tabSettings
+	case ModeDetail, ModeInput:
+		// A pushed screen keeps the tab it came from. `tabFrom` is set on
+		// open; the queue is the honest default when it is unknown, because
+		// both pushed screens are reached from a row there (and the staged
+		// enqueue flow starts on the queue when `n` is pressed there).
+		if m.tabFrom >= 0 {
+			return m.tabFrom
+		}
+		return tabQueue
+	}
+	if m.mode == ModeHome {
+		return tabHome
+	}
+	return tabQueue
+}
+
+// naviName is the footer's identity text. It prefers the name the transport
+// supplied (in-process: the composition root's own name) and falls back to the
+// locally configured label. It never invents a name: an unknown navi renders no
+// name rather than a placeholder that reads like one.
+func (m *tuiModel) naviName() string {
+	if m.naviLabel != "" {
+		return m.naviLabel
+	}
+	return ""
+}
+
+// goTab switches to a tab by index. Selecting the tab you are already on is a
+// no-op rather than a reset, so `1` never discards a pushed screen the reader
+// did not ask to leave... except that pressing the tab DOES mean "take me
+// there", so an on-tab press leaves the pushed screen and returns to the tab's
+// own surface. That is the behaviour a tab bar promises.
+func (m *tuiModel) goTab(i int) {
+	if i < 0 || i >= len(tabLabels) {
+		return
+	}
+	// Leaving a pushed screen: clear the transient state the tabs do not own.
+	m.menuOpen = false
+	m.actionMenu = nil
+	m.helpOpen = false
+	m.filtering = false
+	m.detail = nil
+	m.tabFrom = -1
+
+	switch i {
+	case tabHome:
+		m.mode = ModeHome
+		m.inputFocused = false
+		m.dagFocus = true
+		// Re-derive the chain cursor: the queue may have moved.
+		m.trackRunning("")
+	case tabCurrent:
+		m.mode = ModeCurrent
+		m.inputFocused = true
+		m.dagFocus = false
+		m.selectCurrent(m.currentTarget())
+	case tabQueue:
+		m.mode = ModeList
+		m.inputFocused = false
+		m.dagFocus = false
+	case tabSettings:
+		m.mode = ModeSettings
+		m.inputFocused = false
+		m.dagFocus = false
+	}
+}
+
+// currentTarget decides what the `current` tab should show when it is entered
+// with nothing explicitly chosen: the thought it was last showing if that is
+// still known, else the running thought, else nothing.
+func (m *tuiModel) currentTarget() string {
+	// `current` means THE THOUGHT THAT IS RUNNING, so a running one always wins.
+	// Preferring the remembered id first pinned the tab to whatever it had shown
+	// before — a completed thought — while newer work ran unattended.
+	if running, ok := m.firstRunning(); ok {
+		return running
+	}
+	// Nothing is running: keep the last thought on screen so its result stays
+	// readable (the finished conversation is what the reader was waiting for).
+	if m.currentID != "" && m.isOnPage(m.currentID) {
+		return m.currentID
+	}
+	return ""
+}
+
+// selectCurrent points the `current` tab at a thought and loads its
+// conversation into the shared chat component — the same renderer a pushed
+// `live` screen uses (ADR 0038 decision 5: one chat, two contexts).
+func (m *tuiModel) selectCurrent(id string) {
+	if id == "" {
+		m.currentID = ""
+		m.chat.reset(nil)
+		return
+	}
+	m.currentID = id
+	m.loadTranscript(id)
+}
+
+// currentIsSteerable reports whether `current`'s thought takes a steer box.
+// A finished thought is readable but not steerable: the box is present only for
+// a thought that is still pending, running, or paused (NAVI-661), so there is
+// never a steer field with no live target.
+func (m *tuiModel) currentIsSteerable() bool {
+	if m.currentID == "" {
+		return false
+	}
+	switch m.statusOf(m.currentID) {
+	case "pending", "running", "paused", "preempted", "blocked":
+		return true
+	}
+	return false
+}
+
+// tabKey handles the number keys that select a tab. It is checked before the
+// per-screen dispatch so a tab is always one keystroke away on the browsing
+// screens.
+//
+// It YIELDS to a focused text field, because a digit is data there: the staged
+// enqueue flow asks for a priority number, and stealing `2` for the `current`
+// tab made that flow silently enqueue at the default priority. The rule is the
+// package's standing one — while a field has focus, a printable rune is a
+// character — and the way to reach a tab from a text field is `esc` first.
+// Home itself has no text field (`current` is where typing happens), so on the
+// grid the digits are always tabs.
+func (m *tuiModel) tabKey(k tea.KeyMsg) bool {
+	// A digit is a TAB on every browsing screen. It is yielded to a text field
+	// only where the digit is genuinely data: the staged enqueue flow, whose
+	// priority step asks for a number ("2" must mean priority 2, not the current
+	// tab). The steer box is prose, so it does NOT keep the digits — otherwise
+	// the tab bar is unreachable from `current`, which is where a reader spends
+	// most of their time.
+	if m.mode == ModeInput {
+		return false
+	}
+	if len(k.Runes) != 1 {
+		return false
+	}
+	switch k.Runes[0] {
+	case '1':
+		m.goTab(tabHome)
+	case '2':
+		m.goTab(tabCurrent)
+	case '3':
+		m.goTab(tabQueue)
+	case '4':
+		m.goTab(tabSettings)
+	default:
+		return false
+	}
+	return true
+}
+
+// bodySettings is the `settings` tab. It is deliberately a stub (NAVI-661): the
+// page exists so the tab bar is honest, and it says so rather than rendering a
+// blank panel the reader has to interpret. It names what will live here once
+// there is anything to configure.
+func (m *tuiModel) bodySettings(f frame) []string {
+	out := []string{
+		"",
+		" " + m.theme.Title("settings"),
+		"",
+		" " + m.theme.Subtle("nothing to configure yet."),
+		"",
+		" " + m.theme.Subtle("this page is a stub — it exists so the tab bar does not"),
+		" " + m.theme.Subtle("promise a screen that is not there."),
+	}
+	if name := m.naviName(); name != "" {
+		out = append(out,
+			"",
+			" "+m.theme.Subtle("attached to: ")+m.theme.Title(name),
+		)
+	}
+	for len(out) < f.bodyHeight() {
+		out = append(out, "")
+	}
+	return out
+}
+
+// bodyCurrent is the `current` tab: one thought's conversation, plus the steer
+// box when the thought is not finished. The chat viewport and turn renderer are
+// the same component every conversation uses (ADR 0038 decision 5).
+func (m *tuiModel) bodyCurrent(f frame) []string {
+	if m.currentID == "" {
+		return []string{
+			"",
+			" " + m.theme.Title("no thought selected"),
+			"",
+			" " + m.theme.Subtle("pick a thought from home (1) or the queue (3)"),
+		}
+	}
+	// The transcript sits at the content margin like every other region: the
+	// frame is borderless now, so a screen with no left pad would start text at
+	// the terminal's first column while the tab bar and footer start at the
+	// second — the misalignment is what made the old layout read as stray text.
+	m.chat.setSize(f.innerWidth(), f.bodyHeight())
+	out := make([]string, 0, f.bodyHeight())
+	for _, l := range m.chat.view(m.theme) {
+		out = append(out, " "+truncate(l, f.innerWidth(), "…"))
+	}
+	return out
+}
+
+// currentStatusLine is the footer's status text for the `current` tab: the
+// thought's lifecycle, which is the fact a reader checks without reading the
+// transcript.
+func (m *tuiModel) currentStatusLine() string {
+	if m.currentID == "" {
+		return ""
+	}
+	return m.statusOf(m.currentID)
+}

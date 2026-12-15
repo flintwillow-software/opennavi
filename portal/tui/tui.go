@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/charmbracelet/bubbles/help"
+	"github.com/charmbracelet/bubbles/key"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
@@ -219,11 +220,23 @@ func notifyChan(feed portal.Subscription) <-chan struct{} {
 type ModeKind string
 
 const (
-	// ModeHome is the default screen (ADR 0038 decision 3): the running
-	// thought as a conversation, with a persistent steer input focused on
-	// arrival — or, when nothing is running, an empty state that enqueues.
-	ModeHome   ModeKind = "home"
-	ModeList   ModeKind = "list"
+	// ModeHome is the TAB of the same name: a grid of chain tiles, as many as
+	// fit (ADR 0050, superseding ADR 0038 decision 3). It is the default screen
+	// because it answers the first question — what is running and what follows.
+	ModeHome ModeKind = "home"
+	// ModeCurrent is the `current` tab: one thought's conversation, with the
+	// steer box for a thought that is not finished. This is where the single
+	// thought lives now; the transcript left home.
+	ModeCurrent ModeKind = "current"
+	// ModeList is the `queue` tab: the thought table, enter opening a row in
+	// current.
+	ModeList ModeKind = "list"
+	// ModeSettings is the `settings` tab: declared and honest about being empty
+	// until there is something to configure.
+	ModeSettings ModeKind = "settings"
+	// ModeDetail and ModeLive are pushed screens reached from a tab (a
+	// non-chat object's detail, and a thought opened from an outer tile or the
+	// queue). They are not tabs themselves.
 	ModeDetail ModeKind = "detail"
 	ModeLive   ModeKind = "live"
 	ModeInput  ModeKind = "input"
@@ -292,12 +305,35 @@ type tuiModel struct {
 	sel    int
 	mode   ModeKind
 	liveID string
-	// homeID is the thought the HOME screen tracks: the running thought, or
-	// the one the reader picked from the running-thoughts overview. It is the
-	// focused object on home, and it follows the queue (see trackRunning).
-	// It is deliberately separate from liveID: live is a pushed screen you
-	// leave, home is where you land.
+	// homeID is the thought the HOME tab tracks — the CHAIN CURSOR's node. On
+	// home it is what the tile grid's selection rests on; it follows the queue
+	// (see trackRunning) so the cursor is never stranded on a gone thought.
+	// It is deliberately separate from liveID (a pushed conversation you
+	// leave) and from currentID (the thought the `current` tab is showing).
 	homeID string
+	// currentID is the thought the `current` tab is showing: set by choosing a
+	// tile, a queue row, or the running thought. It outlives the queue page
+	// moving on, so `current` does not blank itself mid-run.
+	currentID string
+	// naviLabel is the name this navi declares, when the transport can supply
+	// it (local in-process: the composition root's name). It is empty when the
+	// name is not known, and the footer then omits the name rather than
+	// inventing one.
+	naviLabel string
+	// tabFrom is the tab a PUSHED screen was opened from (-1 when none), so the
+	// tab bar keeps marking that tab instead of jumping to an unrelated one
+	// while the reader is looking at a detail or a live conversation.
+	tabFrom int
+	// dagFocus is whether home's chain grid owns the keyboard while the
+	// `current`-style steer input does not: the arrows move the chain cursor.
+	// Like inputFocused it is a focus state within a tab, not a screen mode.
+	dagFocus bool
+	// dagSelID is the chain node the grid cursor rests on, remembered by id so
+	// a feed event that reorders the tiles cannot strand the cursor.
+	dagSelID string
+	// chainBudget is the row budget the last chain tile was given; the key
+	// routing reads the same budget the render used.
+	chainBudget int
 	// inputFocused is whether the persistent steer/enqueue input owns the
 	// keyboard. It is true on arrival (steering is the default gesture, ADR
 	// 0038 decision 3) and `esc` on an empty buffer blurs it, so the plain
@@ -323,7 +359,10 @@ type tuiModel struct {
 	// from the list still shows its response when opened after it ran.
 	// In-session only; durable restore is NAVI-353.
 	transcripts map[string][]turn
-	input       string
+	// input is the editable buffer WITH its cursor (NAVI-661): the arrow keys
+	// move the caret so a typo mid-sentence can be fixed, and edit operations
+	// live in input's methods so both input paths agree.
+	input input
 	// active reports the running thought's inference activity in the
 	// home view status line (NAVI-335).
 	active   string
@@ -391,9 +430,15 @@ func NewModel(tr Transport) *tuiModel {
 		theme:       newTheme(),
 		keys:        defaultKeyMap(),
 		help:        newHelp(),
-		// The input is focused on arrival: steering the running thought is the
-		// default gesture (ADR 0038 decision 3).
-		inputFocused: true,
+		// No pushed screen yet, so no origin tab. -1 rather than 0 so an
+		// unknown origin is distinguishable from "opened from home".
+		tabFrom: -1,
+		// Home is a chain GRID, so the grid owns the keyboard on arrival
+		// (NAVI-661): the first gesture on home is walking chains, not typing.
+		// `2` reaches the steer box on `current`, and `enter` on a chain opens
+		// the thought.
+		inputFocused: false,
+		dagFocus:     true,
 		// A model built before the first tea.WindowSizeMsg (a unit test, or
 		// the instant before Bubble Tea delivers the real size) renders at a
 		// standard terminal rather than at 0×0. The real size arrives as a
@@ -477,7 +522,7 @@ func (m *tuiModel) refreshList() {
 		return
 	}
 	objs = m.applyClientFilters(objs)
-	objs = sortRows(objs, m.sortBy)
+	objs = sortRows(objs, m.sortBy, m.statusOf)
 	m.list = view.ListOf(t, objs, next)
 	m.items = make(map[string]object.Object, len(objs))
 	for _, o := range objs {
@@ -554,8 +599,32 @@ func (m *tuiModel) Init() tea.Cmd {
 }
 
 // Update is the Elm update: keys and feed batches mutate the model.
+// statusExpiredMsg clears the transient status line after it has been on screen
+// long enough to read. It is a message rather than a timer library so the model
+// stays pure: the Update below hands back a tea.Tick, and the tick arrives as a
+// message like any other.
+type statusExpiredMsg struct{ shown string }
+
+// statusTTL is how long a status message stays up. Long enough to read a
+// delivery ack or an error, short enough that the footer returns to the navi's
+// name on its own.
+const statusTTL = 4 * time.Second
+
+func expireStatus(shown string) tea.Cmd {
+	return tea.Tick(statusTTL, func(time.Time) tea.Msg {
+		return statusExpiredMsg{shown: shown}
+	})
+}
+
 func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case statusExpiredMsg:
+		// Only clear if nothing newer replaced it: a second message landing
+		// during the window owns the line, and its own tick will clear it.
+		if m.status == msg.shown {
+			m.status = ""
+		}
+		return m, nil
 	case tea.WindowSizeMsg:
 		// The TUI is sized by the terminal, not by an assumed 80 columns
 		// (NAVI-588). Bubble Tea delivers this once on start and again on
@@ -564,8 +633,15 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.height = msg.Height
 		return m, nil
 	case tea.KeyMsg:
+		before := m.status
 		if m.key(msg) {
 			return m, tea.Quit
+		}
+		// A key that set a new status arms its expiry. Diffing around the
+		// dispatch is what lets the 32 assignment sites stay plain
+		// `m.status = …` instead of each remembering to schedule a tick.
+		if m.status != "" && m.status != before {
+			return m, expireStatus(m.status)
 		}
 		return m, nil
 	case feedMsg:
@@ -580,7 +656,11 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.next > m.cursor {
 			m.cursor = msg.next
 		}
+		before := m.status
 		m.applyFeed(msg)
+		if m.status != "" && m.status != before {
+			return m, expireStatus(m.status)
+		}
 		return m, nil
 	}
 	return m, nil
@@ -699,7 +779,7 @@ func (m *tuiModel) queueEvent(ev portal.Event) {
 	if ev.Kind != "enqueued" {
 		if m.mode == ModeLive && ev.ThoughtID == m.liveID {
 			m.addTurn(turn{role: TurnSystem, text: displayStatus(ev.Kind)})
-		} else if m.mode == ModeHome && ev.ThoughtID == m.homeID {
+		} else if m.mode == ModeCurrent && ev.ThoughtID == m.currentID {
 			m.addTurn(turn{role: TurnSystem, text: displayStatus(ev.Kind)})
 		}
 	}
@@ -733,6 +813,21 @@ func (m *tuiModel) queueEvent(ev portal.Event) {
 // key that does nothing. It re-targets on send instead, and the panel title
 // names the current target so the re-target is visible.
 func (m *tuiModel) trackRunning(changed string) {
+	// The `current` tab follows the RUNNING thought, and that is decided here
+	// rather than by the home-tracking rules below: those key on homeID, which
+	// is empty on `current`, so their early guard ("a change to a non-running
+	// thought cannot matter") skipped the exact case that matters — the thought
+	// being watched finishing while the next one starts.
+	//
+	// An explicitly opened thought is a PUSHED page (ModeLive), not this tab, so
+	// following the runner here never yanks a reader away from something they
+	// chose.
+	if m.mode == ModeCurrent {
+		if want := m.currentTarget(); want != "" && want != m.currentID {
+			m.selectCurrent(want)
+		}
+	}
+
 	// A lifecycle change to some OTHER thought cannot move the tracked one
 	// unless that thought is now running (it may become the next target) —
 	// otherwise there is nothing to re-derive.
@@ -837,7 +932,7 @@ func (m *tuiModel) ackEvent(ev portal.Event) {
 		// context-append and resume-with-message land a user turn; a
 		// rejected delivery stays a status/rejection line.
 		if ev.Delivery != "" && ((m.mode == ModeLive && ev.ThoughtID == m.liveID) ||
-			(m.mode == ModeHome && ev.ThoughtID == m.homeID)) {
+			(m.mode == ModeCurrent && ev.ThoughtID == m.currentID)) {
 			m.addTurn(turn{role: TurnUser, text: "(steered — " + ev.Delivery + ")"})
 		}
 		if ev.Delivery == "" {
@@ -914,7 +1009,7 @@ func (m *tuiModel) chatAgentEvent(ev portal.Event) {
 	// The shared chat renders whichever thought is on screen: the open one in
 	// live, the tracked one on home (ADR 0038 decision 5, one renderer).
 	if (m.mode == ModeLive && m.liveID == ev.ThoughtID) ||
-		(m.mode == ModeHome && m.homeID == ev.ThoughtID) {
+		(m.mode == ModeCurrent && m.currentID == ev.ThoughtID) {
 		m.chat.reset(tr)
 	}
 }
@@ -950,8 +1045,17 @@ func (m *tuiModel) homeAgentEvent(ev portal.Event) {
 // component owns the scrollback bound.
 func (m *tuiModel) addTurn(t turn) {
 	m.chat.append(t)
-	if m.liveID != "" && m.transcripts != nil {
-		m.transcripts[m.liveID] = m.chat.turns
+	// Mirror into the conversation's transcript so a later re-attach renders
+	// the same turns this screen is showing. It keys on the id of the thought
+	// the chat is actually rendering — `current`'s or a pushed live one's —
+	// rather than only liveID: on `current` liveID is empty, so the turn was
+	// appended to the chat but never recorded, and the next loadTranscript
+	// re-seeded from the stale transcript and showed the turn twice.
+	if m.transcripts == nil {
+		return
+	}
+	if id := m.conversationID(); id != "" {
+		m.transcripts[id] = m.chat.turns
 	}
 }
 
@@ -1131,6 +1235,13 @@ func (m *tuiModel) key(k tea.KeyMsg) bool {
 		}
 		return false
 	}
+	// The tab bar is one keystroke away on EVERY screen (NAVI-661), including
+	// while a text field has focus: a digit typed into the steer box would
+	// otherwise make the tabs unreachable. This is checked before the input
+	// rules below for exactly that reason.
+	if m.tabKey(k) {
+		return false
+	}
 	// `?` opens the overlay — but NOT while the steer input has focus, because
 	// `?` is a character people type ("does this work?"), and swallowing it
 	// would make the input unable to express a question. This is the same rule
@@ -1151,21 +1262,34 @@ func (m *tuiModel) key(k tea.KeyMsg) bool {
 			return true
 		case "esc", "escape":
 			m.mode = ModeList
-			m.input = ""
+			m.input = m.input.Reset()
 			m.inputID = ""
 			m.enqueue = false
 			m.stage = 0
 		case "enter":
 			m.submitInput()
 		case "backspace":
-			if r := []rune(m.input); len(r) > 0 {
-				m.input = string(r[:len(r)-1])
-			}
-		case "up", "down", "left", "right", "tab":
-			// No cursor movement / completion yet.
+			m.input = m.input.Backspace()
+		case "delete", "ctrl+d":
+			m.input = m.input.Delete()
+		case "left":
+			m.input = m.input.Left()
+		case "right":
+			m.input = m.input.Right()
+		case "home", "ctrl+a":
+			m.input = m.input.Home()
+		case "end", "ctrl+e":
+			m.input = m.input.End()
+		case "ctrl+u":
+			m.input = m.input.KillToStart()
+		case "ctrl+k":
+			m.input = m.input.KillToEnd()
+		case "up", "down", "tab":
+			// Vertical movement has no meaning in a one-line field, and `tab`
+			// is the focus key, so neither edits the buffer.
 		default:
 			if len(k.Runes) > 0 {
-				m.input += string(k.Runes)
+				m.input = m.input.Insert(string(k.Runes))
 			}
 		}
 		return false
@@ -1187,13 +1311,21 @@ func (m *tuiModel) key(k tea.KeyMsg) bool {
 		return false
 	}
 
-	// The conversation screens (home, live) carry a persistent input. While it
+	// Home is the chain grid (NAVI-661): its cursor owns the keyboard, so the
+	// arrows walk chains and `enter` opens the selected thought on `current`.
+	// There is no text field here, which is why this is checked before the
+	// conversation path — home has no steer box to protect.
+	if m.mode == ModeHome && m.gridVisible() {
+		return m.chainKey(k)
+	}
+
+	// The conversation screens (current, live) carry a persistent input. While it
 	// has focus every printable rune is text: a reader steering a thought
 	// writes prose, and swallowing `s` to pause would make the input unusable —
 	// the same defect as an advertised key that does nothing, in the other
 	// direction. Actions are reached with the leader above, or by blurring the
 	// input with `esc` (below) and using the plain letters.
-	if m.mode == ModeHome || m.mode == ModeLive {
+	if m.mode == ModeCurrent || m.mode == ModeLive {
 		return m.conversationKey(k)
 	}
 
@@ -1251,13 +1383,13 @@ func (m *tuiModel) key(k tea.KeyMsg) bool {
 		m.enqueue = true
 		m.inputID = ""
 		m.stage = 0
-		m.input = ""
+		m.input = m.input.Reset()
 		m.mode = ModeInput
 	case matchesAny(k, m.keys.Attach) && m.mode == ModeList && len(m.list.Rows) > 0:
 		m.enqueue = false
 		m.inputID = m.list.Rows[m.sel].ID
 		m.stage = 0
-		m.input = ""
+		m.input = m.input.Reset()
 		m.mode = ModeInput
 	default:
 		// The action letters are bound to the FOCUSED OBJECT in every mode,
@@ -1336,13 +1468,6 @@ func (m *tuiModel) conversationKey(k tea.KeyMsg) bool {
 		m.inputFocused = !m.inputFocused
 		return false
 	}
-	// `1` is the tab bar's home key (ADR 0038 decision 4). It is not a
-	// printable rune, so it works with the input focused, and it is a no-op on
-	// home itself.
-	if matchesAny(k, m.keys.Home) {
-		m.goHome()
-		return false
-	}
 
 	if !m.inputFocused {
 		// Blurred: the scroll/fold keys stay the chat's, the ACTION LETTERS act
@@ -1367,7 +1492,7 @@ func (m *tuiModel) conversationKey(k tea.KeyMsg) bool {
 		}
 		if len(k.Runes) > 0 {
 			m.inputFocused = true
-			m.input += string(k.Runes)
+			m.input = m.input.Insert(string(k.Runes))
 			return false
 		}
 		return false
@@ -1380,8 +1505,8 @@ func (m *tuiModel) conversationKey(k tea.KeyMsg) bool {
 		// Clear a non-empty buffer first; on an empty buffer `esc` BLURS the
 		// input (staying on the screen) rather than leaving, so the action
 		// letters are one key away. A second `esc` leaves the conversation.
-		if m.input != "" {
-			m.input = ""
+		if m.input.String() != "" {
+			m.input = m.input.Reset()
 			return false
 		}
 		m.inputFocused = false
@@ -1393,13 +1518,32 @@ func (m *tuiModel) conversationKey(k tea.KeyMsg) bool {
 		m.submitConversation()
 		return false
 	case matchesAny(k, m.keys.ClearIn):
-		m.input = ""
+		m.input = m.input.KillToStart()
 		return false
 	}
-	if k.String() == "backspace" {
-		if r := []rune(m.input); len(r) > 0 {
-			m.input = string(r[:len(r)-1])
-		}
+	// Editing keys, in their cursor-aware form: backspace deletes BEFORE the
+	// caret and delete after it, so a typo mid-sentence is fixable.
+	switch k.String() {
+	case "backspace":
+		m.input = m.input.Backspace()
+		return false
+	case "delete", "ctrl+d":
+		m.input = m.input.Delete()
+		return false
+	case "left":
+		m.input = m.input.Left()
+		return false
+	case "right":
+		m.input = m.input.Right()
+		return false
+	case "home", "ctrl+a":
+		m.input = m.input.Home()
+		return false
+	case "end", "ctrl+e":
+		m.input = m.input.End()
+		return false
+	case "ctrl+k":
+		m.input = m.input.KillToEnd()
 		return false
 	}
 	if chatHandles(k) {
@@ -1407,7 +1551,7 @@ func (m *tuiModel) conversationKey(k tea.KeyMsg) bool {
 		return false
 	}
 	if len(k.Runes) > 0 {
-		m.input += string(k.Runes)
+		m.input = m.input.Insert(string(k.Runes))
 		return false
 	}
 	return false
@@ -1427,7 +1571,12 @@ func (m *tuiModel) inputOwnsKeyboard() bool {
 	if m.mode == ModeInput {
 		return true
 	}
-	if m.mode == ModeHome || m.mode == ModeLive {
+	// The steer box lives on `current` (and on a pushed live conversation);
+	// home is a grid with no text field. NAVI-661 moved the conversation off
+	// home, and this predicate had to move with it — it is the ONE place the
+	// "a printable rune is text" rule is decided, so leaving home out here
+	// would have made `?` open help over a focused steer box.
+	if m.mode == ModeCurrent || m.mode == ModeLive {
 		return m.inputFocused
 	}
 	return false
@@ -1623,13 +1772,15 @@ func menuLetter(name string) string {
 // keeps a buffer written against one thought from silently steering another
 // (see trackRunning).
 func (m *tuiModel) sendSteer() {
-	msg := strings.TrimSpace(m.input)
+	msg := strings.TrimSpace(m.input.String())
 	if msg == "" {
 		return
 	}
 	target := m.liveID
-	if m.mode == ModeHome {
-		target = m.homeID
+	if m.mode == ModeCurrent {
+		// The steer box belongs to the `current` tab's thought (NAVI-661);
+		// home is a chain grid and has no steer target of its own.
+		target = m.currentID
 	}
 	if target == "" {
 		return
@@ -1642,7 +1793,7 @@ func (m *tuiModel) sendSteer() {
 	// and lands as a turn, and holding the text until then would let a slow
 	// round trip block the next message.
 	m.status = "steered " + target
-	m.input = ""
+	m.input = m.input.Reset()
 }
 
 // submitInput handles enter in input mode: an attach-message flow steers
@@ -1650,15 +1801,15 @@ func (m *tuiModel) sendSteer() {
 // (prompt -> priority -> defer).
 func (m *tuiModel) submitInput() {
 	if m.inputID != "" {
-		if strings.TrimSpace(m.input) != "" {
-			if err := m.act(m.inputID, "steer", map[string]any{"message": m.input}); err != nil {
+		if strings.TrimSpace(m.input.String()) != "" {
+			if err := m.act(m.inputID, "steer", map[string]any{"message": m.input.String()}); err != nil {
 				m.status = "steer failed: " + err.Error()
 			} else {
 				m.status = fmt.Sprintf("steered %s", m.inputID)
 			}
 		}
 		m.mode = ModeList
-		m.input = ""
+		m.input = m.input.Reset()
 		m.inputID = ""
 		return
 	}
@@ -1692,19 +1843,17 @@ func parseMinutes(s string) int {
 // -> defer minutes) and enqueues through the transport; the enqueued
 // event comes back on the stream and lands the row in the queue view.
 //
-// It is shared by the list's staged `n` flow and home's INLINE empty state
-// (ADR 0038 decision 3: "an input box to enqueue"), so there is one enqueue
-// path rather than two. It returns to the screen it started on: from home it
-// stays on home, where the stream then delivers the new thought and the screen
-// becomes the steer page.
+// It is shared by the list's staged `n` flow and `current`'s input, so there is
+// one enqueue path rather than two. It returns to the screen it started on; the
+// stream then delivers the new thought and the chain grid picks it up.
 func (m *tuiModel) enqueueStep() {
-	fromHome := m.mode == ModeHome
+	fromCurrent := m.mode == ModeCurrent
 	finish := func() {
 		m.enqueue = false
 		m.stage = 0
-		m.input = ""
-		if fromHome {
-			m.mode = ModeHome
+		m.input = m.input.Reset()
+		if fromCurrent {
+			m.mode = ModeCurrent
 			m.inputFocused = true
 			return
 		}
@@ -1712,8 +1861,8 @@ func (m *tuiModel) enqueueStep() {
 	}
 	switch m.stage {
 	case 0:
-		m.enqPrompt = m.input
-		m.input = ""
+		m.enqPrompt = m.input.String()
+		m.input = m.input.Reset()
 		if strings.TrimSpace(m.enqPrompt) == "" {
 			m.status = "enqueue cancelled: prompt is required"
 			finish()
@@ -1725,12 +1874,12 @@ func (m *tuiModel) enqueueStep() {
 		// a mode.
 		m.inputFocused = true
 	case 1:
-		m.enqPrio = parsePrio(m.input)
-		m.input = ""
+		m.enqPrio = parsePrio(m.input.String())
+		m.input = m.input.Reset()
 		m.stage = 2
 		m.inputFocused = true
 	case 2:
-		m.enqMin = parseMinutes(m.input)
+		m.enqMin = parseMinutes(m.input.String())
 		var notBefore time.Time
 		if m.enqMin > 0 {
 			notBefore = time.Now().UTC().Add(time.Duration(float64(m.enqMin) * float64(time.Minute)))
@@ -1822,6 +1971,10 @@ func (m *tuiModel) open(id string) {
 	if !ok {
 		return
 	}
+	// Opening something pushes a page ON TOP of the tab you were on, so the tab
+	// bar keeps marking that tab rather than jumping to `current`. Without this
+	// a queue row's enter looked like a navigation to the current-thought tab.
+	m.tabFrom = m.activeTab()
 	if _, isChat := view.Hint(t, object.ViewChat); isChat {
 		m.enterLive(id)
 		return
@@ -1871,30 +2024,68 @@ func (m *tuiModel) doAction(action, id string, prio int) {
 func (m *tuiModel) render() string {
 	f := newFrame(m.width, m.height, m.theme)
 
+	// The TAB BAR and FOOTER are the outermost chrome (NAVI-661): the tabs say
+	// what this client can show, the footer says which navi you are attached
+	// to. A pushed screen still belongs to a tab, so the bar stays put while
+	// ModeDetail/ModeLive/ModeInput are open — losing the tabs on `enter` would
+	// make leaving a pushed screen a guess.
+	f.tabs = tabLabels
+	f.activeTab = m.activeTab()
+	f.naviName = m.naviName()
+
 	// The HEADER region: where you are on the left, the secondary facts on the
 	// right. The facts are the thought's lifecycle and the view's own state
 	// (following, trimmed) — the things worth a glance that are not identity.
 	f.title = m.panelLabel()
 	f.subtitle = m.headerSubtitle()
 	f.subtitleStyle = m.conversationStatusStyle()
-	f.hasHeader = true
+	// The header is drawn when it has EITHER half. A tab screen has no title
+	// (the tab bar names it) but often has a subtitle worth keeping — a
+	// lifecycle, a count, the queue's active filter — so keying this on the
+	// title alone silently dropped that information.
+	f.hasHeader = f.title != "" || f.subtitle != ""
 
 	// The EDITOR region: present only on screens that take typing. The input
 	// is CONTEXTUAL (ADR 0038 decision 3) — a steer box when a thought is
 	// running, an enqueue box when none is — so there is never a steer field
 	// with no target.
-	if m.mode == ModeLive || m.mode == ModeHome {
-		if m.mode == ModeHome && m.homeID == "" {
-			f.inputPrompt = m.enqueuePrompt()
-		} else {
-			f.inputPrompt = "steer ›"
-		}
+	// The editor is the `current` tab's (and a pushed live conversation's).
+	// Home is a chain grid with no text field (NAVI-661), and the box appears
+	// only for a thought that can still be steered — pending, running, or
+	// paused — so there is never a steer field with no live target.
+	switch {
+	case m.mode == ModeLive || (m.mode == ModeCurrent && m.currentIsSteerable()):
+		f.inputPrompt = "steer ›"
+	case m.mode == ModeCurrent && m.stage > 0:
+		// The staged enqueue flow is running (prompt -> priority -> defer), so
+		// the label names the field it is asking for. It is keyed on `stage`
+		// rather than the `enqueue` flag because the flow can be reached from
+		// `current` without setting it.
+		f.inputPrompt = m.enqueuePrompt()
+	case m.mode == ModeCurrent && !m.currentIsSteerable():
+		// A finished thought is readable, not steerable: no box at all, which
+		// is the honest render rather than a field that would do nothing.
+		f.inputPrompt = ""
+	}
+	// The overlay takes the whole screen: no editor region under it. The box is
+	// not reachable while help is open (any key closes it), so reserving five
+	// rows for it cost the overlay the room it needed and pushed its closing
+	// hint off the bottom.
+	if m.helpOpen {
+		f.inputPrompt = ""
+	}
+	if f.inputPrompt != "" {
 		if m.inputFocused {
-			f.input = m.input + m.theme.Marker("█")
+			// The caret is drawn AT the cursor, not appended to the text: the
+			// reader can move it, so drawing it at the end would show them a
+			// position that is not where their next keystroke lands.
+			f.input = m.input.String()
+			f.inputCaret = m.input.cur
 		} else {
-			// Blurred: the cursor is gone, so a reader is never guessing which
-			// widget owns the keyboard.
-			f.input = m.input
+			// Blurred: no caret, so a reader is never guessing which widget owns
+			// the keyboard.
+			f.input = m.input.String()
+			f.inputCaret = -1
 		}
 	}
 
@@ -1919,6 +2110,25 @@ func (m *tuiModel) render() string {
 	// one, so the thing a thought is DOING right now is visible without
 	// opening it (NAVI-335).
 	f.status = m.status
+	// On a conversation screen the footer carries the LIFECYCLE (`live ·
+	// following`), which used to sit in the header. A transient message still
+	// wins while it is showing, since it expires on its own and the lifecycle
+	// does not.
+	if f.status == "" && (m.mode == ModeCurrent || m.mode == ModeLive) {
+		f.status = m.chatStatus()
+	}
+	// The queue's filter/sort rides the footer, immediately left of the keybind
+	// hint: both are things the reader consults about the CONTROLS rather than
+	// about the content.
+	if m.mode == ModeList {
+		f.notes = m.listNotes()
+	}
+	// Home reports how much work the grid is showing: the number of CHAINS (tiles)
+	// and the number of thoughts in them. A per-tile label cannot say this — it
+	// counts nodes, which reads as a chain count.
+	if f.status == "" && m.mode == ModeHome {
+		f.status = m.homeSummary()
+	}
 	if m.mode == ModeList && m.active != "" {
 		f.status = m.activeID + " · " + m.active
 		if m.status != "" {
@@ -1945,9 +2155,18 @@ func (m *tuiModel) render() string {
 // activity, which is the thing a reader glancing at the list wants to know
 // (NAVI-335).
 func (m *tuiModel) headerSubtitle() string {
-	if m.mode == ModeHome || m.mode == ModeLive {
-		return m.chatStatus()
+	if m.mode == ModeCurrent || m.mode == ModeLive {
+		// The conversation's lifecycle (`live · following`) moved to the STATUS
+		// BAR at the bottom: it is a running state, not a title, and the header
+		// row it occupied was the gap between the chrome and the transcript.
+		return ""
 	}
+	if m.mode == ModeHome {
+		return ""
+	}
+	// The queue's filter/sort moved to the STATUS BAR (left of the keybind
+	// hint): it is a property of the screen's controls, not a title, and the
+	// header row it occupied was a gap between the chrome and the table.
 	if m.active != "" {
 		return m.activeID + " · " + m.active
 	}
@@ -1958,11 +2177,12 @@ func (m *tuiModel) headerSubtitle() string {
 // it is showing, so the frame says where you are without a separate header.
 func (m *tuiModel) panelLabel() string {
 	switch m.mode {
-	case ModeHome:
-		if m.homeID == "" {
-			return "home · nothing running"
-		}
-		return "home · " + m.homeID
+	case ModeHome, ModeCurrent, ModeSettings:
+		// No title. These are the TAB SCREENS: the tab bar above already names
+		// them, and repeating it in a header put a second label between the tabs
+		// and the rule. What is left is the subtitle (a count, a lifecycle, the
+		// view's state), which is information rather than a name.
+		return ""
 	case ModeLive:
 		return "chat · " + m.liveID
 	case ModeDetail:
@@ -1971,13 +2191,26 @@ func (m *tuiModel) panelLabel() string {
 		}
 		return "detail"
 	case ModeInput:
-		return "input"
+		// No header: the tab bar above already says where you are and the
+		// staged flow names itself at the bottom. A bare "input" title was
+		// saying it a third time.
+		return ""
 	}
-	// The list screen's title carries the queue page's own state (NAVI-592):
-	// an active filter and the sort key are visible where the reader is
-	// looking, so a filter that hides rows is never silent. This is the
-	// visible half of the "an active filter must be visible" contract.
-	label := m.typeLabel(m.typeIdx)
+	// The queue is a TAB SCREEN, so it carries no title: the tab bar says
+	// `queue`. Its STATE — an active filter and the sort key — moves to the
+	// subtitle, which is the header's right half. That keeps the NAVI-592
+	// contract (a filter that hides rows is never silent) without giving the
+	// page a name it already has.
+	return ""
+}
+
+// listNotes is the queue page's own state as a subtitle: the type being shown,
+// an active filter, and a non-default sort. Empty when there is nothing to say.
+func (m *tuiModel) listNotes() string {
+	// No type name here. The table's own columns say what it is showing, and
+	// the label cost a whole row between the chrome and the table — which is
+	// what "there is still a gap" turned out to be. Only the STATE that is not
+	// visible in the rows themselves belongs here: an active filter, a sort.
 	var notes []string
 	if m.filter.active() {
 		notes = append(notes, "filter: "+m.filter.describe())
@@ -1985,10 +2218,7 @@ func (m *tuiModel) panelLabel() string {
 	if m.sortBy != sortDefault {
 		notes = append(notes, "sort: "+sortLabel(m.sortBy))
 	}
-	if len(notes) > 0 {
-		label += " — " + strings.Join(notes, " · ")
-	}
-	return label
+	return strings.Join(notes, " · ")
 }
 
 // typeLabel is a type's name for a LIST context. The descriptor's own Label
@@ -2054,6 +2284,10 @@ func (m *tuiModel) bodyLines(f frame) []string {
 		return m.bodyDetail(f)
 	case ModeHome:
 		return m.bodyHome(f)
+	case ModeCurrent:
+		return m.bodyCurrent(f)
+	case ModeSettings:
+		return m.bodySettings(f)
 	case ModeLive:
 		return m.bodyLive(f)
 	case ModeInput:
@@ -2069,31 +2303,117 @@ func (m *tuiModel) bodyLines(f frame) []string {
 // decision 7).
 func (m *tuiModel) bodyHelp(f frame) []string {
 	km := m.keyMapFor()
-	// The overlay shows the FULL help, not the short form: a reader who asked
-	// for help wants everything available here, not the footer again. It calls
-	// FullHelpView explicitly rather than setting help.ShowAll, because the
-	// footer is rendered from the same help.Model in the same frame — a
-	// ShowAll flag would still be set when the footer rendered and would turn
-	// the footer into the full help too.
-	m.help.Width = maxInt(1, f.innerWidth())
-
-	title := "keys"
-	switch m.mode {
-	case ModeHome, ModeLive:
-		title = "keys · conversation"
-	case ModeDetail:
-		title = "keys · detail"
-	case ModeInput:
-		title = "keys · input"
-	default:
-		title = "keys · queue"
-	}
+	title := "keybinds · " + m.tabName()
 	out := []string{"", " " + m.theme.Title(title), ""}
-	for _, l := range strings.Split(m.help.FullHelpView(km.FullHelp()), "\n") {
-		out = append(out, " "+l)
+
+	// The bindings are rendered HERE rather than through bubbles/help's
+	// FullHelpView, for two reasons: that view right-aligns each column inside
+	// its share of the width (which pushed the list away from the left edge),
+	// and it pads to the frame rather than to the content. Laying the columns
+	// out directly is a dozen lines and gives the left-justified list this
+	// screen is for (NAVI-661).
+	groups := km.FullHelp()
+	// One column per group, sized to that group's widest binding.
+	colW := 0
+	for _, g := range groups {
+		for _, b := range g {
+			if w := bindingWidth(b); w > colW {
+				colW = w
+			}
+		}
 	}
-	out = append(out, "", " "+m.theme.Subtle("any key closes this"))
-	return out
+	colW += 2 // gutter between columns (one column of air on each side)
+	// Wrap the groups into as many columns as the width allows.
+	perRow := f.innerWidth() / maxInt(1, colW)
+	if perRow < 1 {
+		perRow = 1
+	}
+	for start := 0; start < len(groups); start += perRow {
+		end := start + perRow
+		if end > len(groups) {
+			end = len(groups)
+		}
+		row := groups[start:end]
+		height := 0
+		for _, g := range row {
+			if len(g) > height {
+				height = len(g)
+			}
+		}
+		for i := 0; i < height; i++ {
+			var line string
+			for c, g := range row {
+				if i < len(g) {
+					line += fit(bindingCell(g[i], m.theme), colW)
+				} else if c < len(row)-1 {
+					line += strings.Repeat(" ", colW)
+				}
+			}
+			out = append(out, " "+line)
+		}
+		if end < len(groups) {
+			out = append(out, "")
+		}
+	}
+	// The closing hint is PINNED to the bottom of the region. Appending it to a
+	// list that already fills the frame let the renderer clip it away, so the
+	// one line telling the reader how to get out was the line that vanished on
+	// a small terminal.
+	hint := " " + m.theme.Subtle("any key closes this")
+	limit := f.bodyHeight() - 2 // a blank row and the hint
+	if limit < 1 {
+		limit = 1
+	}
+	if len(out) > limit {
+		// Reserve the LAST body row for the "cut" notice, so adding it cannot
+		// push the closing hint out of the frame (which is how the hint
+		// disappeared on a short terminal).
+		out = out[:limit-1]
+		out = append(out, " "+m.theme.Subtle("… (terminal too short for every binding)"))
+	}
+	for len(out) < limit {
+		out = append(out, "")
+	}
+	return append(out, "", hint)
+}
+
+// tabName is the active tab's label, used in the help overlay's title so the
+// reader knows which context's bindings they are looking at.
+func (m *tuiModel) tabName() string {
+	i := m.activeTab()
+	if i >= 0 && i < len(tabLabels) {
+		return tabLabels[i]
+	}
+	return "keys"
+}
+
+// bindingKeyW is the width every key column is padded to, so the descriptions
+// line up down a group regardless of how long each key string is ("?" vs
+// "pgup/pgdn").
+const bindingKeyW = 10
+
+// bindingWidth is the display width of a binding as bindingCell renders it
+// without colour. It MUST agree with bindingCell: the column width is the
+// maximum of this, and a cell that renders wider than its measured width gets
+// clipped to a couple of characters by the caller's fit. That is exactly what
+// happened when the key was padded inside the cell and not counted here.
+func bindingWidth(b key.Binding) int {
+	h := b.Help()
+	if h.Key == "" {
+		return 0
+	}
+	keyW := maxInt(displayWidth(h.Key), bindingKeyW)
+	return keyW + 1 + displayWidth(h.Desc)
+}
+
+// bindingCell renders one binding as `key  description`, left-aligned and
+// width-correct (the key is styled, the description muted).
+func bindingCell(b key.Binding, th theme) string {
+	h := b.Help()
+	if h.Key == "" {
+		return ""
+	}
+	return th.Marker(fit(h.Key, bindingKeyW)) + " " + th.Subtle(h.Desc)
 }
 
 // bodyActionMenu draws the leader menu: the focused object and the actions its
@@ -2118,70 +2438,6 @@ func (m *tuiModel) bodyActionMenu(f frame) []string {
 		out = append(out, line)
 	}
 	out = append(out, "", " "+m.theme.Subtle("esc to close"))
-	return out
-}
-
-// bodyHome draws the home screen (ADR 0038 decision 3): the running thought
-// as a conversation, or an empty state that enqueues when nothing is running.
-// The chat viewport and the turn renderer are the SAME component the pushed
-// detail screen uses (decision 5) — home is a context, not a second
-// implementation.
-func (m *tuiModel) bodyHome(f frame) []string {
-	// The wide form factor splits home (ADR 0038 decision 3, decision 6):
-	// the conversation on the left, the queue as a sidebar on the right. The
-	// sidebar is a CONTENT pane, not the persistent navigation sidebar
-	// decision 4 rejected — it shows what is queued while you watch what is
-	// running, and below the wide floor it collapses because the queue is
-	// reachable as its own page.
-	if f.form() == formWide {
-		return m.bodyHomeSplit(f)
-	}
-	if m.homeID == "" {
-		return m.bodyHomeEmpty(f)
-	}
-	// The viewport gets the whole body, exactly as in live: the header already
-	// names the thought (`home · <id>`).
-	m.chat.setSize(f.innerWidth(), f.bodyHeight())
-	out := make([]string, 0, f.bodyHeight())
-	for _, l := range m.chat.view(m.theme) {
-		out = append(out, truncate(l, f.innerWidth(), "…"))
-	}
-	return out
-}
-
-// bodyHomeSplit composes home's two panes on a wide terminal: the
-// conversation on the left at 66%, the queue sidebar on the right at 33%
-// (ADR 0038 decision 3). The left pane keeps the same three states it has
-// single-pane — the steer page, the empty state — and the right pane is always
-// the queue, so what is running and what is waiting are visible together.
-func (m *tuiModel) bodyHomeSplit(f frame) []string {
-	rows := f.bodyHeight()
-	// A one-column gap between the panes, so they read as separate columns
-	// rather than one wide run of text.
-	leftW, rightW := splitColumns(f.innerWidth(), splitLeftFrac)
-	if rightW < minSidebarWidth {
-		// Too narrow to be useful: fall back to the single pane rather than
-		// render a sidebar of ellipses. The left pane then takes the full
-		// width, which is what the single-pane path already renders.
-		left := m.homeLeftPane(f.innerWidth(), rows)
-		return left
-	}
-	left := m.homeLeftPane(leftW, rows)
-	right := m.queuePane(rightW, rows)
-	return f.joinColumns(left, leftW, right, rightW, rows)
-}
-
-// homeLeftPane renders home's conversation pane at the given width.
-func (m *tuiModel) homeLeftPane(w, rows int) []string {
-	if m.homeID == "" {
-		// The empty state, sized to the pane.
-		return m.bodyHomeEmpty(frame{width: w, height: rows, theme: m.theme})
-	}
-	m.chat.setSize(w, rows)
-	out := make([]string, 0, rows)
-	for _, l := range m.chat.view(m.theme) {
-		out = append(out, truncate(l, w, "…"))
-	}
 	return out
 }
 
@@ -2308,27 +2564,26 @@ func plural(n int) string {
 	return "s"
 }
 
-// helpText is the STATUS region's right-hand text: the generated help for the
-// current context (NAVI-593, ADR 0038 decision 7). It reads the same keymap
-// the dispatch does, so a key that renders here is one that works.
+// helpText is the STATUS region's right-hand text.
 //
-// The menu's own letters are not in the keymap — they are the focused object's
-// DECLARED actions, unknown until the menu is built — so the menu advertises
-// itself instead.
+// It does NOT render the key list any more (NAVI-661). A long footer clipped
+// and concatenated on a narrow screen, and it grew every time a binding was
+// added — the list is now in the `?` overlay, which has the room to show it
+// left-justified in columns. The footer advertises only how to reach it.
+//
+// The action menu is the exception: while it is open its letters ARE the
+// interaction, so they stay on the line. They are not in the keymap — they are
+// the focused object's DECLARED actions, unknown until the menu is built — so
+// the menu advertises itself instead.
 func (m *tuiModel) helpText(f frame) string {
 	if m.menuOpen {
 		line := "actions:"
 		for _, a := range m.actionMenu {
 			line += " " + m.theme.Marker(menuLetter(a.Name)) + " " + m.theme.Subtle(actionName(a))
 		}
-		return m.theme.Subtle(line)
+		return m.theme.Subtle(truncate(line, maxInt(1, f.width/2), "…"))
 	}
-	m.help.Width = maxInt(1, f.width/2)
-	line := m.help.View(m.keyMapFor())
-	// help truncates ITEMS but can still emit a line wider than Width (its
-	// shouldAddItem adds the item when there is no room for the ellipsis), so
-	// the final width is enforced here.
-	return truncate(line, f.width/2, "…")
+	return m.theme.Subtle(m.keys.Help.Help().Key + " to view keybinds")
 }
 
 // actionName is a declared action's label for the menu, falling back to the
@@ -2904,25 +3159,76 @@ func (m *tuiModel) bodyDetail(f frame) []string {
 
 // bodyInput draws the enqueue / attach input stage.
 func (m *tuiModel) bodyInput(f frame) []string {
-	prompt := ""
-	switch {
-	case m.inputID != "":
-		prompt = " attach to " + sanitizeLine(m.inputID) + " > "
-	case m.stage == 1:
-		prompt = " priority 1-10 (default 4) > "
-	case m.stage == 2:
-		prompt = " defer minutes (0 = now) > "
-	default:
-		prompt = " new thought prompt > "
+	// The staged flow is a HORIZONTAL breadcrumb at the BOTTOM of the screen,
+	// under the field it describes: prompt → priority → defer, with the current
+	// step marked and completed values shown. A vertical list at the top made
+	// the reader look away from where they were typing, and a form's progress
+	// belongs next to its input, not above it.
+	steps := []string{"prompt", "priority", "defer"}
+	crumb := " "
+	for i, name := range steps {
+		if i > 0 {
+			crumb += m.theme.Subtle("  ›  ")
+		}
+		switch {
+		case i == m.stage:
+			crumb += m.theme.Marker("▸ ") + m.theme.Title(name)
+		case i < m.stage:
+			val := ""
+			switch i {
+			case 0:
+				if m.enqPrompt != "" {
+					val = " (" + truncate(m.enqPrompt, 24, "…") + ")"
+				}
+			case 1:
+				val = " (" + itoa(m.enqPrio) + ")"
+			case 2:
+				val = " (" + itoa(m.enqMin) + " min)"
+			}
+			crumb += m.theme.Good("✓ ") + m.theme.Subtle(name+val)
+		default:
+			crumb += m.theme.Subtle(name)
+		}
 	}
-	// The cursor sits after the text; the line is truncated so a long input
-	// does not overflow the frame.
-	text := sanitizeLine(m.input)
-	room := f.innerWidth() - displayWidth(prompt) - 1
-	if room < 0 {
-		room = 0
+
+	// The field sits low on the screen — just above the breadcrumb — so the
+	// reader's eye lands near the bottom edge where they are typing rather than
+	// on an empty region above it.
+	label := "prompt"
+	if m.inputID != "" {
+		label = "attach to " + sanitizeLine(m.inputID)
 	}
-	return []string{"", prompt + truncate(text, room, "…") + m.theme.Marker("█")}
+	label += " ›"
+
+	innerW := f.innerWidth() - 2
+	if innerW < 1 {
+		innerW = 1
+	}
+	text := sanitizeLine(m.input.String())
+	segs := wrapRunes(text, innerW)
+	field := make([]string, 0, len(segs))
+	for i, seg := range segs {
+		if i == len(segs)-1 {
+			seg += m.theme.Marker("█")
+		}
+		field = append(field, "  "+seg)
+	}
+	if len(field) == 0 {
+		field = append(field, "  "+m.theme.Marker("█"))
+	}
+
+	// Blank rows push the block to the bottom of the region.
+	block := make([]string, 0, len(field)+4)
+	block = append(block, " "+m.theme.Subtle(label))
+	block = append(block, field...)
+	block = append(block, " "+m.theme.border(strings.Repeat("─", f.innerWidth())))
+	block = append(block, crumb)
+
+	if pad := f.bodyHeight() - len(block); pad > 0 {
+		lead := make([]string, pad)
+		return append(lead, block...)
+	}
+	return block
 }
 
 // bodyLive draws the conversation through the shared chat component: the
@@ -2960,7 +3266,7 @@ func (m *tuiModel) bodyLive(f frame) []string {
 // After the status comes the view's own state: whether the viewport follows the
 // tail, and whether the scrollback window has dropped turns.
 func (m *tuiModel) chatStatus() string {
-	if m.mode != ModeLive && m.mode != ModeHome {
+	if m.mode != ModeLive && m.mode != ModeCurrent {
 		return ""
 	}
 	id := m.conversationID()
@@ -2988,8 +3294,8 @@ func (m *tuiModel) conversationID() string {
 	if m.mode == ModeLive {
 		return m.liveID
 	}
-	if m.mode == ModeHome {
-		return m.homeID
+	if m.mode == ModeCurrent {
+		return m.currentID
 	}
 	return ""
 }
@@ -3024,7 +3330,7 @@ func (m *tuiModel) conversationStatus(id string) string {
 // in, chosen from the thought's lifecycle so the state is legible at a glance.
 // Nil on a screen with no conversation, which renders the suffix plain.
 func (m *tuiModel) conversationStatusStyle() func(string) string {
-	if m.mode != ModeLive && m.mode != ModeHome {
+	if m.mode != ModeLive && m.mode != ModeCurrent {
 		return nil
 	}
 	id := m.conversationID()

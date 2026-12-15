@@ -50,6 +50,15 @@ type theme struct {
 	bad      lipgloss.Style
 	warn     lipgloss.Style
 	confirm  lipgloss.Style
+	// The block diagram's node colours. A box's OUTLINE carries the lifecycle
+	// and its text stays uniform, so a grid of boxes reads as a colour map you
+	// can scan without reading any of it.
+	boxDone    lipgloss.TerminalColor // green
+	boxNow     lipgloss.TerminalColor // blue
+	boxNext    lipgloss.TerminalColor // yellow
+	boxUpNext  lipgloss.TerminalColor // purple: the queue head
+	boxBlocked lipgloss.TerminalColor // orange
+	boxDead    lipgloss.TerminalColor // red
 }
 
 // newTheme builds the theme for the current environment. Colour is disabled
@@ -103,6 +112,17 @@ func newThemeFor(colored bool) theme {
 		bad:      lipgloss.NewStyle().Foreground(adapt(lipgloss.Color("#C0392B"), red)),
 		warn:     lipgloss.NewStyle().Foreground(adapt(lipgloss.Color("#8A6D00"), amber)),
 		confirm:  lipgloss.NewStyle().Foreground(adapt(lipgloss.Color("#C0392B"), red)).Bold(true),
+		boxDone:  adapt(lipgloss.Color("#0A7D4F"), green),
+		boxNow:   adapt(lipgloss.Color("#0A6EBD"), lipgloss.Color("#5AA9F0")),
+		boxNext:  adapt(lipgloss.Color("#8A6D00"), lipgloss.Color("#E8C547")),
+		// Purple, deliberately NOT a greenish yellow: the queue head sat too
+		// close to both the queued yellow and the completed green, so at a glance
+		// "runs next" and "already done" were confusable. Purple is the hue the
+		// lifecycle ramp leaves free, and it reads as a distinct STATE rather
+		// than as a brighter version of pending.
+		boxUpNext:  adapt(lipgloss.Color("#6B3FA0"), lipgloss.Color("#B183F0")),
+		boxBlocked: adapt(lipgloss.Color("#A8541B"), lipgloss.Color("#E8873A")),
+		boxDead:    adapt(lipgloss.Color("#C0392B"), red),
 	}
 }
 
@@ -202,17 +222,12 @@ func (t theme) panelStatus(s string, style func(string) string) string {
 // The vocabulary covers both the queue's event kinds and the thought statuses
 // they map to (see displayStatus), so a caller can pass either.
 func (t theme) statusStyle(status string) lipgloss.Style {
-	switch status {
-	case "running", "started", "active", "live":
-		return t.good
-	case "failed", "error", "cancelled":
-		return t.bad
-	case "paused", "preempted", "blocked":
-		return t.warn
-	}
-	// complete/completed/done and anything unknown: quiet. A finished thought
-	// is not an alarm, and an unrecognised status should not shout.
-	return t.subtle
+	// ONE palette for the whole app: the queue table's Status column, a footer
+	// message, and a box outline in the block diagram all say "running" in the
+	// same blue. Two mappings drifted before — the table coloured running green
+	// while the diagram coloured it blue — and the same state read as two
+	// different things.
+	return lipgloss.NewStyle().Foreground(t.boxColorFor(status))
 }
 
 // Status colours an enum cell (a thought's state, a memory scope) so the eye
@@ -304,4 +319,52 @@ func truncateLeft(s string, width int, marker string) string {
 		return truncate(s, width, "")
 	}
 	return marker + ansi.TruncateLeft(s, displayWidth(s)-(width-mw), "")
+}
+
+// boxBorderFor is the OUTLINE colour for a thought's box in the block diagram.
+// The lifecycle lives on the border rather than in the label: text stays
+// uniform so a grid is scannable as colour alone, and the label never changes
+// weight or hue as a thought progresses.
+// boxColorFor is the lifecycle→colour map, kept separate from the styling so it
+// can be asserted directly (two statuses sharing a colour is a bug the eye
+// catches and a rendering test cannot, because lipgloss downgrades colour to the
+// terminal's profile).
+func (t theme) boxColorFor(status string) lipgloss.TerminalColor {
+	return t.boxColorForNext(status, false)
+}
+
+// boxColorForNext is boxColorFor with the queue head distinguished: the thought
+// the queue will claim next is not merely "pending", it is what happens NEXT, so
+// it gets its own colour rather than sharing the queued yellow.
+func (t theme) boxColorForNext(status string, next bool) lipgloss.TerminalColor {
+	if next && status == "pending" {
+		return t.boxUpNext
+	}
+	switch status {
+	case "complete":
+		return t.boxDone
+	case "running":
+		return t.boxNow
+	case "paused", "blocked", "preempted":
+		return t.boxBlocked
+	case "failed", "cancelled":
+		return t.boxDead
+	}
+	// Pending, and anything unknown: "up next" rather than shouting.
+	return t.boxNext
+}
+
+// boxBorderFor is the outlined-box style for a lifecycle.
+func (t theme) boxBorderFor(status string) func(string) string {
+	st := lipgloss.NewStyle().Foreground(t.boxColorFor(status))
+	return func(s string) string { return t.apply(st, s) }
+}
+
+// boxText is the uniform style for a node's label and glyph.
+func (t theme) boxText(s string) string { return t.apply(t.assist, s) }
+
+// boxBorderForNext is boxBorderFor with the queue head coloured distinctly.
+func (t theme) boxBorderForNext(status string, next bool) func(string) string {
+	st := lipgloss.NewStyle().Foreground(t.boxColorForNext(status, next))
+	return func(s string) string { return t.apply(st, s) }
 }

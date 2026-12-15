@@ -852,6 +852,8 @@ func (n *Navi) serve(ctx context.Context) error {
 		Log:           n.log,
 		Observation:   n.observation,
 		Authenticator: auth,
+		// The navi names itself; a portal shows it rather than guessing.
+		Name: n.name,
 	}
 	if n.objects != nil {
 		pdeps.Objects = n.objects

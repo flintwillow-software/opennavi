@@ -1,6 +1,5 @@
- home · t-run                    live · following 
-                                                  
-                                                  
+ home [1] │ current [2] │ queue [3] │ settings [4]
+ ──────────────────────────────────────────────── 
                                                   
                                                   
                                                   
@@ -17,4 +16,5 @@
                                                   
  terminal too narrow — need at least 60 columns, …
                                                   
-                                      enter send …
+ ──────────────────────────────────────────────── 
+     1 chain · 2 thoughts      ? to view keybinds 

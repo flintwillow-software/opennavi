@@ -133,12 +133,15 @@ run-navi-standard: build-navi-standard
     set -euo pipefail
     mkdir -p var/data
     rm -f var/data/navi-standard.db var/data/navi-standard.db-wal var/data/navi-standard.db-shm
-    echo "navi-standard: ollama at ${OLLAMA_HOST:-http://localhost:11434}"
+    echo "navi-standard: default provider ${NAVI_DEFAULT_PROVIDER:-ollama} · ollama at ${OLLAMA_HOST:-http://localhost:11434}"
     echo "navi-standard: database var/data/navi-standard.db (fresh)"
-    echo "navi-standard: starting the TUI in-process — press 'n' to queue a thought, 'q' to quit"
+    echo "navi-standard: starting the TUI in-process — 1-4 switch tabs, n queues a thought, q quits"
     export OLLAMA_HOST="${OLLAMA_HOST:-http://localhost:11434}"
     export NAVI_DB="$PWD/var/data/navi-standard.db"
-    exec ./var/bin/navi-standard
+    # Opt IN to the in-process TUI: `navi-standard run` is a hosting role and
+    # starts headless by default, so the playground asks for the screen.
+    export NAVI_STANDARD_TUI=1
+    exec ./var/bin/navi-standard run
 
 # Start navi-standard headless, detached, and print the TUI connect command
 run-navi-standard-headless: build-navi-standard

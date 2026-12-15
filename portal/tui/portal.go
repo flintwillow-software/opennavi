@@ -73,6 +73,9 @@ func (p *Portal) Start(ctx context.Context, deps portal.Deps) error {
 		return err
 	}
 	model := NewModel(tr)
+	// The navi names itself in Deps; the footer shows that name rather than a
+	// local guess (NAVI-661).
+	model.naviLabel = deps.Name
 	prog := tea.NewProgram(model, tea.WithAltScreen(), tea.WithoutSignalHandler())
 
 	pumpCtx, pumpCancel := context.WithCancel(context.Background())

@@ -17,14 +17,31 @@ func CoreTools() Skill {
 		Name:        "core_tools",
 		Description: "What the tool system is and when to reach for a tool.",
 		AutoLoad:    true,
-		Version:     "0.1.0",
+		Version:     "0.2.0",
 		Content: `Tools are how you affect anything outside your own reasoning: reading and
 writing files, running commands, calling services. Use a tool when the answer
 is not already in your context, and prefer one call that answers the question
 over several speculative ones.
 A tool's schema tells you how to call it; the rest of your context tells you
 whether you should. Tools cannot change your permissions, your context, or
-which skills are loaded.`,
+which skills are loaded.
+
+## Independent calls belong in one turn
+
+When several calls do not depend on each other's results, emit them **together
+in a single turn** rather than one per turn. The runtime runs them
+concurrently, so three reads of three different files cost one round trip
+instead of three, and you see all the results at once.
+
+A call depends on another when it needs that call's result to be written —
+reading a file you have just created, or a command whose arguments come from a
+previous response. Those stay sequential, in order. Everything else can be
+batched: reading several files, listing several directories, searching several
+sets of terms, queueing several independent follow-up thoughts.
+
+Do not batch speculatively. A call you would not have made on its own is not
+worth making because it is cheap — the rule is fewer round trips for work you
+already intended to do.`,
 	}
 }
 
@@ -42,6 +59,29 @@ unit of work, write what the next unit needs into short-term memory
 declares which skills it should load. A large task becomes a plan of thoughts.
 Queue follow-ups deliberately — they are work, not notes. Use the thoughts_* tools
 to queue, adjust, or cancel them.
+
+## Finish what you started, then hand over
+
+A child you queue does not run until you COMPLETE — it depends on you, whatever
+priority you gave it. So queueing urgent follow-up work is not a way to stop
+sooner: it is a reason to finish the unit you are in and complete promptly
+rather than widen the task, start a second front, or meander through
+nice-to-haves. Everything you leave undone delays the work you just called
+urgent.
+
+When you do stop — because you parked, or because a steer arrived — leave a
+handoff the next run can act on, not just a description of what you did. State
+what is finished, what is not, and the next concrete step. A successor that has
+to rediscover your state has paid for the whole thought twice.
+
+## If you are picking up where another thought stopped
+
+Before starting work that may already be partly done, check short-term memory
+for a handoff from the thought you are continuing (a parked parent, a steered
+run, an earlier stage of the plan). If one is there, treat it as authoritative:
+continue from the stated next step, and do not redo finished work to re-derive
+that you can trust it. Restarting from scratch is the expensive way to be
+certain.
 A plan is not finished when its last unit completes: close it with a verification
 thought. Queue one more follow-up with depends_on set to the stage it checks and
 metadata {"role": "verification"}, and give it a check of what the plan produced

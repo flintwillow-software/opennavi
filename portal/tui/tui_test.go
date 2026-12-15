@@ -118,6 +118,12 @@ func (s queueSurface) Types() ([]object.Type, error) {
 			{Name: "verification", Kind: object.KindBool, Section: "run"},
 			{Name: "updated_at", Kind: object.KindTime, Section: "timestamps"},
 		},
+		// The real navi declares the dependency relation (navi/objecttypes.go);
+		// the stand-in must carry it too, or descriptor-driven readers (the chain
+		// grid, NAVI-661) see a type with no relations and fall back.
+		Relations: []object.Relation{
+			{Name: "depends_on", Label: "Depends on", Target: "thought", Kind: object.RelationMany},
+		},
 		Details: []object.Detail{{Name: "transcript", Label: "Transcript", Type: "entry", Key: "thought_id"}},
 		Actions: []object.Action{
 			{Name: "pause"}, {Name: "resume"}, {Name: "cancel"}, {Name: "retry"},
@@ -405,9 +411,9 @@ func TestModelLiveView(t *testing.T) {
 		Message: &agent.AgentMessage{Role: agent.RoleAssistant, Content: "!"},
 	})
 	drain(m)
-	// The assistant turn is identified by its role band, not a glyph: the band
-	// is what marks a turn now.
-	if !strings.Contains(m.View(), "hello world!") || !strings.Contains(m.View(), "├─ assistant") {
+	// The assistant turn is identified by its role band and the rail that runs
+	// down the block (NAVI-661) — a labelled divider was the old marker.
+	if !strings.Contains(m.View(), "hello world!") || !strings.Contains(m.View(), "assistant") {
 		t.Errorf("deltas did not accumulate into one assistant turn:\n%s", m.View())
 	}
 	// Tool calls render as indented blocks.
@@ -428,9 +434,9 @@ func TestModelLiveView(t *testing.T) {
 		t.Fatal(err)
 	}
 	drain(m)
-	// A lifecycle transition renders as a system turn, whose band is labelled
-	// with the event itself.
-	if !strings.Contains(m.View(), "├─ complete") {
+	// A lifecycle transition renders as a system turn: the event text rides the
+	// dim system rail.
+	if !strings.Contains(m.View(), "complete") {
 		t.Errorf("lifecycle system line missing:\n%s", m.View())
 	}
 	// Events for OTHER thoughts do not pollute the live window.
@@ -942,8 +948,14 @@ func TestLiveViewHeaderMarksLive(t *testing.T) {
 	drain(m)
 	m.sel = 0
 	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	if !strings.Contains(m.View(), "live") || strings.Contains(m.View(), "replay") {
-		t.Errorf("running view should be chat (live):\n%s", m.View())
+	// The lifecycle marker moved from the header to the STATUS BAR (NAVI-661):
+	// it is a running state, not a title. The transient message slot wins while
+	// it is showing (a read error from this fixture's bare surface), so clear it
+	// before asking what the bar reports.
+	m.status = ""
+	view := m.View()
+	if !strings.Contains(view, "live") || strings.Contains(view, "replay") {
+		t.Errorf("running view should be chat (live):\n%s", view)
 	}
 }
 
@@ -1157,16 +1169,16 @@ func TestEnqueueInputAcceptsCommandLetters(t *testing.T) {
 
 	const prompt = "please cancel my paused quick run"
 	keyRunes(t, m, prompt)
-	if m.input != prompt {
+	if m.input.String() != prompt {
 		t.Fatalf("input = %q, want %q (keys dropped)", m.input, prompt)
 	}
 	if m.key(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}}) {
 		t.Fatal("q while typing must not quit")
 	}
-	if m.input != prompt+"q" {
-		t.Fatalf("q was not inserted: %q", m.input)
+	if m.input.String() != prompt+"q" {
+		t.Fatalf("q was not inserted: %q", m.input.String())
 	}
-	m.input = prompt
+	m.input = newInput(prompt)
 
 	keyEnter(m) // prompt
 	keyEnter(m) // default priority
@@ -1488,6 +1500,10 @@ func TestModelOpensChatFromTheTranscript(t *testing.T) {
 	if m.mode != ModeLive || m.liveID != "late" {
 		t.Fatalf("mode = %q id = %q, want the chat view", m.mode, m.liveID)
 	}
+	// A full transcript needs vertical room: the chrome (tabs, header, two
+	// hairlines, composer, footer) leaves little body on the 80x24 default, and
+	// a following viewport scrolls the first turn away.
+	resize(m, 100, 40)
 	view := m.View()
 	for _, want := range []string{"what is the answer", "the answer is 42", "calc", `{"expr":"6*7"}`, "42"} {
 		if !strings.Contains(view, want) {

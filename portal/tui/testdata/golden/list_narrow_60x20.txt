@@ -1,12 +1,10 @@
- Thoughts                                                   
-                                                            
-  Id         │ Prompt             │   Status                
-─────────────┼────────────────────┼───────────────          
-▸ t-run      │ summarise the rel… │  running                
-·············┼····················┼···············          
-  t-pending  │ draft the migrati… │  pending                
-                                                            
-                                                            
+ home [1] │ current [2] │ queue [3] │ settings [4]          
+ ────────────────────────────────────────────────────────── 
+  Id         │ Prompt               │   Status              
+─────────────┼──────────────────────┼───────────────        
+▸ t-run      │ summarise the relea… │  running              
+·············┼······················┼···············        
+  t-pending  │ draft the migration… │  blocked              
                                                             
                                                             
                                                             
@@ -17,4 +15,6 @@
                                                             
                                                             
                                                             
-                                     j/k move · enter open …
+                                                            
+ ────────────────────────────────────────────────────────── 
+                                         ? to view keybinds 

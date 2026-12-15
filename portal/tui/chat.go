@@ -255,43 +255,43 @@ func (c *chat) lines(th theme) []string {
 	return out
 }
 
-// band renders a turn's opening line: a role label, then a rule filling the
-// remaining width. It is the turn's boundary marker and its label in one row,
-// so four turns cost four rows rather than the eight a full box would.
+// railGlyph is the turn's left rail. Every line of a turn carries it, so a
+// multi-line turn reads as one block the way it does in opencode: the rail's
+// COLOUR identifies the role and its continuity identifies the block, which is
+// information a horizontal rule per turn cannot carry.
+const railGlyph = "\u258c"
+
+// rail draws one line of a turn: the role rail, a space, then the content.
+// Turning the rail off is not an option — it IS the block's boundary.
+func rail(th theme, role TurnRole, line string) string {
+	_, style := roleBand(role, th)
+	// A blank line keeps its rail (the block stays continuous) but loses the
+	// separator space, so no line carries trailing whitespace: it is invisible
+	// on screen and it makes a diff or a copy of the transcript noisy.
+	if strings.TrimSpace(line) == "" {
+		return style(railGlyph)
+	}
+	return style(railGlyph) + " " + line
+}
+
+// band is a turn's opening row: the rail, then the role label. No rule: the
+// label plus the rail's colour says everything a full-width divider said,
+// without painting a line across the screen for every event.
 func (c *chat) band(th theme, role TurnRole) string {
 	label, style := roleBand(role, th)
 	if label == "" {
 		return ""
 	}
-	stub := "├─ "
-	close_ := " ─"
-	used := displayWidth(stub) + displayWidth(label) + displayWidth(close_)
-	// The band stops one column short of the viewport so it does not touch the
-	// panel's right rail — a band that meets the frame reads as a second
-	// border rather than as a divider inside one.
-	// The frame supplies the gutter on both sides, so the band fills exactly
-	// the inner width — reserving a column here would leave a gap before the
-	// rail.
-	fill := c.width - used
-	if fill < 0 {
-		fill = 0
-	}
-	return style(stub) + style(label) + style(close_+strings.Repeat("─", fill))
+	return style(railGlyph) + " " + style(label)
 }
 
 // systemBand is a turn's band with the system text set into it: a labelled
 // divider whose label is the event itself.
 func (c *chat) systemBand(th theme, text string) string {
-	stub := "├─ "
-	close_ := " ─"
-	used := displayWidth(stub) + displayWidth(text) + displayWidth(close_)
-	fill := c.width - used
-	if fill < 0 {
-		// Too long for the band: fall back to the text on its own line under a
-		// plain band, so nothing is silently dropped.
-		return c.band(th, TurnSystem) + " " + th.System(truncate(text, c.width-4, "…"))
-	}
-	return th.System(stub) + th.System(text) + th.System(close_+strings.Repeat("─", fill))
+	// A system note rides the rail like every other turn, but dimmed and
+	// unlabelled: it is the app talking, not a role. No rule — a divider per
+	// event was most of the visual noise on a busy run.
+	return th.System(railGlyph) + " " + th.Subtle(truncate(text, maxInt(1, c.width-3), "…"))
 }
 
 // roleBand is a role's label and the style it is drawn in. The label is what
@@ -335,7 +335,9 @@ func (c *chat) view(th theme) []string {
 // assistant and thinking content legitimately wraps multi-line and is left
 // intact.
 func (c *chat) renderTurn(t turn, th theme) []string {
-	w := c.width
+	// The rail and the band consume two columns; the text lays out in what is
+	// left, so a wrapped line never pushes the rail off the frame.
+	w := c.width - 2
 	band := c.band(th, t.role)
 
 	// A turn's text is trimmed of leading and trailing blank lines before it
@@ -345,12 +347,31 @@ func (c *chat) renderTurn(t turn, th theme) []string {
 	// is why a gap appeared after some turns and not others.
 	text := trimBlankLines(t.text)
 
+	// Every body line goes through rail(), so the block is continuous.
+	bodied := func(lines []string) []string {
+		out := make([]string, 0, len(lines)+1)
+		out = append(out, band)
+		for _, l := range lines {
+			// labelledWrapped/labelledLines already indent by the prefix width,
+			// so the rail replaces that indent rather than adding to it.
+			out = append(out, rail(th, t.role, strings.TrimPrefix(l, "  ")))
+		}
+		return out
+	}
+
 	switch t.role {
 	case TurnUser:
-		return append([]string{band}, labelledLines("  ", sanitizeLine(text), th.User, w)...)
+		// A user turn wraps too. It used to truncate because the simulated
+		// user was usually one line, but a thought's prompt, a quoted error, or
+		// a pasted command is exactly the content that overruns a pane — and
+		// cutting it off with an ellipsis hides the part that was wrong. The
+		// text is sanitized (single-line data by contract), then wrapped.
+		return bodied(labelledWrapped("", sanitizeLine(text), th.User, w))
 	case TurnAssistant:
-		// Assistant content wraps: split on newlines, no sanitization.
-		return append([]string{band}, labelledLines("  ", text, th.Assistant, w)...)
+		// Assistant content WRAPS — that is what a model's prose is for, and it
+		// is the case this renderer exists to serve. No sanitization: assistant
+		// text legitimately spans lines.
+		return bodied(labelledWrapped("", text, th.Assistant, w))
 	case TurnThinking:
 		// Reasoning: dimmed and collapsible. Renders nothing when there is no
 		// reasoning content, which is the state until NAVI-590 lands the
@@ -361,7 +382,7 @@ func (c *chat) renderTurn(t turn, th theme) []string {
 		if t.collapsed {
 			return []string{band + th.Subtle("  (enter to expand)")}
 		}
-		return append([]string{band}, labelledWrapped("  ", sanitizeLine(text), th.Subtle, w)...)
+		return bodied(labelledWrapped("", sanitizeLine(text), th.Subtle, w))
 	case TurnTool:
 		return c.renderToolTurn(t, th, band)
 	case TurnSystem:
@@ -384,21 +405,26 @@ func (c *chat) renderToolTurn(t turn, th theme, band string) []string {
 	if t.collapsed {
 		// The band already says `tool`, so the summary carries the call
 		// itself: what was run, and a preview of what came back.
-		summary := "  " + th.Tool("⚙ "+name)
+		summary := th.Tool("⚙ " + name)
 		if t.toolOut != "" {
 			summary += th.Subtle(" · " + truncate(firstLine(sanitizeLine(t.toolOut)), 60, "…"))
 		} else if t.toolIn != "" {
 			summary += th.Subtle(" · " + truncate(firstLine(sanitizeLine(t.toolIn)), 60, "…"))
 		}
 		summary += th.Subtle("  (enter to expand)")
-		return []string{band, summary}
+		return []string{band, rail(th, TurnTool, summary)}
 	}
-	lines := []string{band, "  " + th.Tool("⚙ "+name)}
+	lines := []string{band, rail(th, TurnTool, th.Tool("⚙ "+name))}
+	add := func(prefix, text string) {
+		for _, l := range labelledWrapped(prefix, sanitizeLine(text), th.Tool, c.width-2) {
+			lines = append(lines, rail(th, TurnTool, strings.TrimPrefix(l, "  ")))
+		}
+	}
 	if t.toolIn != "" {
-		lines = append(lines, labelledWrapped("  in: ", sanitizeLine(t.toolIn), th.Tool, c.width)...)
+		add("in: ", t.toolIn)
 	}
 	if t.toolOut != "" {
-		lines = append(lines, labelledWrapped("  out: ", sanitizeLine(t.toolOut), th.Tool, c.width)...)
+		add("out: ", t.toolOut)
 	}
 	return lines
 }

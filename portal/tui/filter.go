@@ -330,15 +330,54 @@ func nextSort(k sortKey) sortKey {
 // first and has no sort parameter, so this is a stable client-side sort with
 // the surface's order preserved as the tiebreak (ADR 0038 decision 4 says
 // server-side where supported, otherwise stable client-side).
-func sortRows(objs []object.Object, key sortKey) []object.Object {
+func sortRows(objs []object.Object, key sortKey, statusOf func(string) string) []object.Object {
 	if key == sortDefault || len(objs) < 2 {
 		return objs
 	}
+	if statusOf == nil {
+		statusOf = func(id string) string { return "" }
+	}
 	out := append([]object.Object(nil), objs...)
 	sort.SliceStable(out, func(i, j int) bool {
+		// A STATUS GROUP leads every key, before the chosen one:
+		//
+		//	running  — the work happening now
+		//	pending  — runnable
+		//	blocked  — queued but waiting on a dependency
+		//	terminal — complete / failed / cancelled
+		//
+		// Blocked sorts BELOW pending even under the priority sort: a blocked
+		// thought at p1 cannot be claimed, so ranking it above runnable work
+		// reads as "this runs first" when it cannot run at all. Running leads
+		// for the same reason — it is already past the queue, so its priority
+		// no longer describes anything.
+		gi := statusGroup(statusOf(out[i].ID), stringField(out[i], "status"))
+		gj := statusGroup(statusOf(out[j].ID), stringField(out[j], "status"))
+		if gi != gj {
+			return gi < gj
+		}
 		return lessBy(out[i], out[j], key)
 	})
 	return out
+}
+
+// statusGroup ranks a row's lifecycle for sorting. The display status wins when
+// the overlay has one (a "blocked" row is pending in the data but blocked on
+// screen), so the table's order matches what the reader sees.
+func statusGroup(display, declared string) int {
+	s := declared
+	if display != "" {
+		s = display
+	}
+	switch s {
+	case "running":
+		return 0
+	case "pending":
+		return 1
+	case "blocked", "paused", "preempted":
+		return 2
+	}
+	return 3
 }
 
 // lessBy is the per-key comparison. Priority is ascending (0 is highest per

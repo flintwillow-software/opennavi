@@ -1,24 +1,24 @@
- home · nothing running                                                    idle 
+ home [1] │ current [2] │ queue [3] │ settings [4]                              
+ ────────────────────────────────────────────────────────────────────────────── 
+                                                                                
+ keybinds · home                                                                
+                                                                                
+ j/k        move     1-4        tabs                                            
+ j/k        move     ctrl+a     actions                                         
+ enter      open     ?          help                                            
+                     q          quit                                            
                                                                                 
                                                                                 
- keys · conversation                                                            
                                                                                 
- enter  send      s   pause      ↑/↓       scroll       1   home                
- ctrl+a actions   r   resume     pgup/pgdn page         esc back                
- ctrl+o fold      c   cancel     home/end  jump         ?   help                
- ctrl+f follow    R   retry      esc       clear/blur   q   quit                
-                  p/P priority   tab       blur                                 
-                  P   priority                                                  
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
                                                                                 
  any key closes this                                                            
                                                                                 
-                                                                                
-                                                                                
-                                                                                
-╭──────────────────────────────────────────────────────────────────────────────╮
-│ new ›                                                                        │
-│                                                                              │
-│                                                                              │
-╰──────────────────────────────────────────────────────────────────────────────╯
-                                                                                
-                                                 s pause · r resume · c cancel …
+ ────────────────────────────────────────────────────────────────────────────── 
+                    1 chain · 2 thoughts                     ? to view keybinds 

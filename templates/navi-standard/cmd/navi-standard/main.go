@@ -32,6 +32,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -51,10 +52,12 @@ import (
 	"github.com/flintwillow-software/opennavi/navi/cli"
 	"github.com/flintwillow-software/opennavi/portal"
 	"github.com/flintwillow-software/opennavi/portal/gateway"
+	"github.com/flintwillow-software/opennavi/portal/tui"
 	"github.com/flintwillow-software/opennavi/principal"
 	"github.com/flintwillow-software/opennavi/thought"
 	"github.com/flintwillow-software/opennavi/tool"
 	"github.com/flintwillow-software/opennavi/tool/builtin"
+	"github.com/flintwillow-software/opennavi/tool/thoughts"
 	"github.com/flintwillow-software/opennavi/tool/todo"
 )
 
@@ -215,9 +218,12 @@ func declareIdentity() (*navi.Navi, error) {
 		// A structured logger handed to every component through Deps. The
 		// default is slog.Default(); we set a text handler so a local run is
 		// readable in a terminal.
-		navi.WithLogger(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
-			Level: logLevel(),
-		}))),
+		//
+		// When the in-process TUI is running, the log goes to a FILE instead:
+		// the TUI owns the terminal (alt screen), so a single log line written
+		// to stderr paints over the frame — it appeared as a raw slog line
+		// across the status bar and pushed the real footer off the screen.
+		navi.WithLogger(newLogger()),
 		// The datastore is RAM-first: writes land in memory and flush on a
 		// cadence. This tunes that cadence; 0 selects the default (~250ms),
 		// negative is synchronous write-through.
@@ -392,12 +398,26 @@ func openDatastore() (*sqlite.Store, string, error) {
 // reportProviders makes visible at startup.
 //
 // Model names are env-overridable so a deployment retargets without a rebuild.
+//
+// NAVI_DEFAULT_PROVIDER chooses which declared provider CARRIES the default
+// marker, and therefore which one a thought runs on when it names no provider.
+// Renaming the OpenRouter model was not enough: a thought still went to the
+// default, which was always Ollama — so `NAVI_OPENROUTER_MODEL=…` alone left
+// the work on the local model (and failed outright when no Ollama was running).
 func declareModels(n *navi.Navi) error {
-	// Primary: local Ollama, marked default. No credential.
+	localDefault := providerIsDefault("ollama")
+
+	// Primary: local Ollama. No credential.
+	// qwen4:35b-a3b is the open-weight model the workspace standardised on: it
+	// is the default because a navi on a playground must not need a cloud key,
+	// and NAVI_OLLAMA_MODEL still retargets it without a rebuild.
+	ollamaOpts := []model.Option{model.WithEndpoint(ollamaEndpoint())}
+	if localDefault {
+		ollamaOpts = append(ollamaOpts, model.Default())
+	}
 	if err := n.Models.Add(model.Ollama(
-		envOr("NAVI_OLLAMA_MODEL", "qwen3.8:27b"),
-		model.Default(),
-		model.WithEndpoint(ollamaEndpoint()),
+		envOr("NAVI_OLLAMA_MODEL", "qwen4:35b-a3b"),
+		ollamaOpts...,
 	)); err != nil {
 		return err
 	}
@@ -405,14 +425,24 @@ func declareModels(n *navi.Navi) error {
 	// Secondary: OpenRouter (cloud). Requires OPENROUTER_API_KEY — a
 	// reference, resolved at the call site and never stored (ADR 0008). With
 	// no key it is declared but unusable, and reportProviders says so.
+	cloudOpts := []model.Option{model.WithCredential(model.DefaultOpenRouterCredential)}
+	if !localDefault {
+		cloudOpts = append(cloudOpts, model.Default())
+	}
 	if err := n.Models.Add(model.OpenRouter(
 		envOr("NAVI_OPENROUTER_MODEL", "anthropic/claude-sonnet-4"),
-		model.WithCredential(model.DefaultOpenRouterCredential),
+		cloudOpts...,
 	)); err != nil {
 		return err
 	}
 
 	return nil
+}
+
+// providerIsDefault reports whether a provider name is the one the operator
+// chose to carry the default marker (NAVI_DEFAULT_PROVIDER, default "ollama").
+func providerIsDefault(name string) bool {
+	return strings.EqualFold(strings.TrimSpace(envOr("NAVI_DEFAULT_PROVIDER", "ollama")), name)
 }
 
 // ── tools ────────────────────────────────────────────────────────────────
@@ -434,6 +464,21 @@ func declareTools(n *navi.Navi) error {
 		return err
 	}
 	if err := addTools(n, builtins); err != nil {
+		return err
+	}
+
+	// The thought-management tools: thoughts_create / thoughts_update /
+	// thoughts_list / thoughts_read. Without them a thought cannot schedule
+	// another thought, which is the whole point of the queue — an agent asked
+	// to "schedule one thought to research X and another to write it up" has
+	// to refuse, because the tools that would do it are not on its surface.
+	// The reference navi declares these (cmd/navi/reference.go); this template
+	// is meant to be the COMPLETE navi, so it must too.
+	thoughtTools, err := thoughts.Tools(n.Thoughts)
+	if err != nil {
+		return err
+	}
+	if err := addTools(n, thoughtTools); err != nil {
 		return err
 	}
 
@@ -771,6 +816,25 @@ func declarePortals(n *navi.Navi) error {
 		Description: "Terminal UI portal",
 	})
 
+	// The IN-PROCESS TUI. Without this the template has no local front-end at
+	// all: `tui` is only a declaration above, so the only way to see a screen
+	// would be the remote-attach flow (gateway + credentials). Registering the
+	// portal is what makes `just run-navi-standard` show the TUI directly, and
+	// it is what the template is FOR — a complete navi you can look at while
+	// developing the SDK's presentation layer.
+	//
+	// It is added only when the run is EXPLICITLY asked for a TUI: hosting is a
+	// service role, so `navi-standard run` starts the daemon and nothing else.
+	// A terminal alone is not consent — starting a full-screen program because
+	// stdout happened to be a TTY made `run` do something different depending on
+	// where it was invoked from. NAVI_STANDARD_TUI=1 opts in; `just
+	// run-navi-standard` sets it.
+	if !headless() && stdoutIsTTY() && tuiRequested() {
+		if err := n.Portals.Add(tui.NewPortal()); err != nil {
+			return err
+		}
+	}
+
 	addr := strings.TrimSpace(os.Getenv("NAVI_PORTAL_ADDR"))
 	if addr != "" {
 		control := portal.NewControl(n)
@@ -847,6 +911,46 @@ func ollamaEndpoint() string {
 // headless reports whether the run is explicitly non-interactive. NAVI_DAEMON
 // mirrors cmd/navi's --daemon: it forces the headless presentation even when a
 // terminal is attached.
+// newLogger builds the navi's logger AND installs it as the process default.
+// Components that reach for slog.Default() rather than the injected logger
+// (start-up diagnostics, provider probes) would otherwise still write to the
+// terminal and paint over a TUI frame.
+func newLogger() *slog.Logger {
+	lg := slog.New(slog.NewTextHandler(logWriter(), &slog.HandlerOptions{
+		Level: logLevel(),
+	}))
+	slog.SetDefault(lg)
+	return lg
+}
+
+// logWriter is where the structured log goes. A TUI run writes to a file
+// because anything on the terminal corrupts the screen; a headless run keeps the
+// terminal, where the log IS the output.
+func logWriter() io.Writer {
+	if headless() || !stdoutIsTTY() || !tuiRequested() {
+		return os.Stderr
+	}
+	path := envOr("NAVI_LOG_FILE", filepath.Join("var", "navi-standard.log"))
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return os.Stderr
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return os.Stderr
+	}
+	return f
+}
+
+// tuiRequested reports whether the operator asked for the in-process TUI.
+// Hosting defaults to headless, so this is an explicit opt-in.
+func tuiRequested() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("NAVI_STANDARD_TUI"))) {
+	case "1", "true", "yes", "on":
+		return true
+	}
+	return false
+}
+
 func headless() bool {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("NAVI_DAEMON"))) {
 	case "1", "true", "yes", "on":

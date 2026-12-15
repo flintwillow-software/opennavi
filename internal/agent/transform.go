@@ -48,6 +48,11 @@ func convertToLLM(messages []AgentMessage) []Message {
 			Role:    m.Role.String(),
 			Content: []Content{TextContent(text)},
 		}
+		if m.Role == RoleTool {
+			// The result must stay paired with the call it answers; losing this
+			// made every cloud tool round trip a 400.
+			lm.ToolCallID = m.ToolCallID
+		}
 		if m.Role == RoleAssistant && len(m.ToolCalls) > 0 {
 			lm.ToolCalls = append(lm.ToolCalls, m.ToolCalls...)
 		}
