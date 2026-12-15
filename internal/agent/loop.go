@@ -3,6 +3,8 @@ package agent
 import (
 	"context"
 	"fmt"
+	"sort"
+	"strings"
 )
 
 // runLoop is the core execution loop.
@@ -54,7 +56,12 @@ loop:
 		// 4. Send to provider (counts as a turn: one provider round-trip)
 		turns++
 		if turns > maxTurns {
-			err := fmt.Errorf("run exceeded MaxTurns (%d): the model kept issuing tool calls", maxTurns)
+			// Say WHAT repeated. "The model kept issuing tool calls" is true and
+			// useless: the reader needs to know which tool it kept reaching for,
+			// because that is the difference between a model that will not stop
+			// and a tool that keeps failing and inviting a retry.
+			err := fmt.Errorf("run exceeded MaxTurns (%d): the model kept issuing tool calls%s",
+				maxTurns, toolCallSummary(a.state.Messages))
 			a.setState(a.state.SetStatus(StatusError).SetError(err))
 			a.FireEvent(AgentEvent{Type: AgentEventError, Error: err})
 			a.FireEvent(AgentEvent{Type: AgentEventTurnEnd})
@@ -220,4 +227,53 @@ func indexToolCall(calls []ToolCall, id string) int {
 		}
 	}
 	return -1
+}
+
+// toolCallSummary describes what the run kept calling, for the MaxTurns error.
+// It lists the most-called tools with their counts, and says how many of the
+// results came back as errors — a tool that fails every time is a different
+// problem from a model that will not stop, and the counts distinguish them.
+func toolCallSummary(messages []AgentMessage) string {
+	counts := map[string]int{}
+	var order []string
+	results := 0
+	for _, m := range messages {
+		for _, tc := range m.ToolCalls {
+			name := tc.Name
+			if name == "" {
+				name = "(unnamed)"
+			}
+			if counts[name] == 0 {
+				order = append(order, name)
+			}
+			counts[name]++
+		}
+		if m.Role == RoleTool {
+			results++
+		}
+	}
+	if len(order) == 0 {
+		return ""
+	}
+	sort.SliceStable(order, func(i, j int) bool { return counts[order[i]] > counts[order[j]] })
+	const show = 4
+	parts := make([]string, 0, show)
+	for i, name := range order {
+		if i == show {
+			parts = append(parts, fmt.Sprintf("…+%d more", len(order)-show))
+			break
+		}
+		parts = append(parts, fmt.Sprintf("%s×%d", name, counts[name]))
+	}
+	return fmt.Sprintf(" — %d calls, %d results: %s", lenMessagesWithCalls(messages), results,
+		strings.Join(parts, ", "))
+}
+
+// lenMessagesWithCalls counts the tool calls in a conversation.
+func lenMessagesWithCalls(messages []AgentMessage) int {
+	n := 0
+	for _, m := range messages {
+		n += len(m.ToolCalls)
+	}
+	return n
 }

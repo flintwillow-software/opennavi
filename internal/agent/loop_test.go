@@ -503,3 +503,29 @@ func TestRunLoopSynthesizesToolCallIDs(t *testing.T) {
 		t.Fatalf("tool_result IDs = %v, want [tc_1_0 tc_1_1]", resultIDs)
 	}
 }
+
+// TestMaxTurnsErrorSaysWhatRepeated: the guard's message names the tools the
+// run kept calling, because "the model kept issuing tool calls" does not tell a
+// reader whether the model would not stop or a tool kept failing and inviting a
+// retry — which need different fixes.
+func TestMaxTurnsErrorSaysWhatRepeated(t *testing.T) {
+	msgs := []AgentMessage{
+		{Role: RoleAssistant, ToolCalls: []ToolCall{{Name: "file_read", ToolCallID: "c1"}}},
+		{Role: RoleTool, ToolResult: "ok", ToolCallID: "c1"},
+		{Role: RoleAssistant, ToolCalls: []ToolCall{
+			{Name: "file_read", ToolCallID: "c2"},
+			{Name: "stm_write", ToolCallID: "c3"},
+		}},
+		{Role: RoleTool, ToolResult: "ok", ToolCallID: "c2"},
+	}
+	got := toolCallSummary(msgs)
+	for _, want := range []string{"file_read×2", "stm_write×1", "3 calls", "2 results"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("summary = %q, want it to mention %q", got, want)
+		}
+	}
+	// The most-called tool leads, so the reader sees the loop's shape first.
+	if i, j := strings.Index(got, "file_read"), strings.Index(got, "stm_write"); i > j {
+		t.Errorf("summary does not lead with the most-called tool: %q", got)
+	}
+}

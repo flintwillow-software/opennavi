@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **The MaxTurns error names what repeated** — a run that exhausts its round-trip cap now reports which tools it kept calling, with counts, plus how many results came back. "The model kept issuing tool calls" is true and useless: a model that will not stop and a tool that fails and invites a retry need different fixes, and the counts distinguish them. — `Semver: minor`
 - **`NAVI_DEFAULT_PROVIDER` selects which provider carries the default** — renaming the OpenRouter model with `NAVI_OPENROUTER_MODEL` was not enough: the default marker was compiled onto Ollama, so a thought still ran on the local model (and failed outright when no Ollama was listening). Set `NAVI_DEFAULT_PROVIDER=openrouter` to run thoughts on the cloud model. — `Semver: minor`
 
 ### Fixed
