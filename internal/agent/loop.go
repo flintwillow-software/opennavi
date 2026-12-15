@@ -53,7 +53,7 @@ loop:
 		// 3. Convert executor tools to agent tool descriptors
 		tools := a.Executor.Tools()
 
-		// 4. Send to provider (counts as a turn: one provider round-trip)
+		// 4. Send to provider (counts as a turn: one provider round-trip).
 		turns++
 		if turns > maxTurns {
 			// Say WHAT repeated. "The model kept issuing tool calls" is true and
@@ -67,6 +67,23 @@ loop:
 			a.FireEvent(AgentEvent{Type: AgentEventTurnEnd})
 			return
 		}
+
+		// Request-time advisories (NAVI-662): appended to the LLM-facing
+		// messages only, after transformation, so the stored transcript keeps its
+		// tool-call/result pairing intact. The turn about to be sent is numbered
+		// from 1, and TurnsLeft counts it — on the last permitted call that is 1,
+		// never 0, because telling a model it has none left when it still has this
+		// one reads as cancellation rather than as budget.
+		if a.perTurn != nil {
+			if note := a.perTurn(TurnCounter{
+				Turn:      turns,
+				MaxTurns:  maxTurns,
+				TurnsLeft: maxTurns - turns + 1,
+			}); note != "" {
+				messages = append(messages, Message{Role: "user", Content: []Content{TextContent(note)}})
+			}
+		}
+
 		evts, err := a.Provider.Stream(ctx, messages, tools, a.Config)
 		if err != nil {
 			a.setState(a.state.SetStatus(StatusError).SetError(err))

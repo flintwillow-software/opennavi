@@ -36,6 +36,11 @@ type Agent struct {
 	// the deferral notice fires; resolved from Config at construction.
 	budgetWarning float64
 
+	// perTurn is the caller's PerTurnHooks composed with the turn-budget hook
+	// this package always installs, resolved once at construction. Nil when
+	// there is nothing to say, so the loop skips it entirely.
+	perTurn PerTurnHook
+
 	mu     sync.RWMutex // guards state swaps and run handles
 	state  *AgentState
 	cancel context.CancelFunc
@@ -49,6 +54,14 @@ func NewAgent(config AgentConfig) *Agent {
 	if queueMode == "" {
 		queueMode = QueueModeOneAtATime
 	}
+	maxTurns := config.MaxTurns
+	if maxTurns <= 0 {
+		maxTurns = DefaultMaxTurns
+	}
+	// The turn budget is reported through the same seam as any other request-time
+	// advisory (NAVI-662), so a navi that declares its own hooks gets the
+	// turn notice alongside them rather than instead of them.
+	perTurn := append([]PerTurnHook{turnBudgetHook(maxTurns)}, config.PerTurnHooks...)
 	a := &Agent{
 		state:         &AgentState{Status: StatusIdle, Config: config},
 		Config:        config,
@@ -58,6 +71,7 @@ func NewAgent(config AgentConfig) *Agent {
 		Barrier:       NewAgentEndBarrier(),
 		Executor:      NewToolExecutor("parallel", 4),
 		budgetWarning: resolveBudgetWarning(config.BudgetWarning),
+		perTurn:       resolvePerTurnHooks(perTurn),
 	}
 	// No tools are seeded here: the agent loop is generic, and tools reach
 	// it only through the registry + internal/bridge (NAVI-356). The

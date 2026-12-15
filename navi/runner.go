@@ -88,6 +88,10 @@ func (r *AgentRunner) Run(ctx context.Context, t *thought.Thought) error {
 		Model:         sel.model,
 		SystemPrompt:  t.Assembled,
 		ContextBudget: r.navi.thoughtBudget,
+		// The round-trip cap (NAVI-662). 0 means the agent's own default; the
+		// loop reports remaining turns to the model during the last quarter of
+		// them, so this is a handoff cue rather than an invisible wall.
+		MaxTurns: r.navi.maxTurns,
 		// The same counter the memory budgets and assembly truncation use, so
 		// the deferral notice fires at the right size (ADR 0039 decision 3).
 		CountText: r.navi.countTokens,

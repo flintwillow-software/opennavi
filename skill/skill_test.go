@@ -109,3 +109,32 @@ func TestCoreThoughtsTeachesHandoff(t *testing.T) {
 		}
 	}
 }
+
+// TestCoreThoughtsTeachesTurnSplit pins the obligation NAVI-662 adds: a thought
+// that keeps reaching for tools is too large, and the response is to finish and
+// queue a child — not to spend more round trips in place.
+//
+// The runtime now reports remaining round trips during the last quarter of a
+// run, but a number alone is not instruction. This test exists so the prose that
+// tells the model what TO do with that number cannot drift away from the notice
+// that delivers it: if either side changes shape, one of these two fails.
+func TestCoreThoughtsTeachesTurnSplit(t *testing.T) {
+	content := CoreThoughts().Content
+
+	obligations := []struct {
+		what string
+		want []string
+	}{
+		{"reaching for tools signals an oversized thought", []string{"too large to", "finish"}},
+		{"the handoff names the mechanism", []string{"stm_write", "thoughts_create", "depends_on"}},
+		{"and says to queue a child, not widen in place", []string{"queue a CHILD", "do not widen it"}},
+		{"stopping early is framed as cheap, not failure", []string{"costs almost nothing"}},
+	}
+	for _, o := range obligations {
+		for _, want := range o.want {
+			if !strings.Contains(content, want) {
+				t.Errorf("core thoughts does not teach %s (missing %q)", o.what, want)
+			}
+		}
+	}
+}
