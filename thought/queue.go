@@ -79,8 +79,16 @@ type Queue struct {
 	pending  []*Thought // priority-sorted, awaiting a slot + worker
 	running  []*Thought // claimed by workers, in flight
 	paused   []*Thought
+	awaiting []*Thought // conversations waiting for input: dormant, no slot (ADR 0050)
 	terminal []*Thought // complete/cancelled: kept for inspection, not scheduled
 	slots    []Slot
+
+	// unconsumedInput marks running conversations that received input during
+	// their turn (ADR 0050 decision 5). It is deliberately in-memory only: the
+	// message itself is appended to Context and persisted, so a crash mid-turn
+	// recovers the thought as pending with the message in Context (the flag is
+	// consumed by the turn-end decision and cleared at claim). Guarded by q.mu.
+	unconsumedInput map[string]bool
 
 	store Store
 
@@ -172,8 +180,9 @@ func NewQueue(cfg Config, store Store) (*Queue, error) {
 
 	q := &Queue{
 		cfg: cfg, slots: slots, store: store,
-		dirty:    make(map[string]*Thought),
-		dirtyIDs: make(map[string]*Thought),
+		dirty:           make(map[string]*Thought),
+		dirtyIDs:        make(map[string]*Thought),
+		unconsumedInput: make(map[string]bool),
 	}
 	if err := q.recover(); err != nil {
 		return nil, err
@@ -200,6 +209,13 @@ func (q *Queue) recover() error {
 			q.pending = append(q.pending, t)
 		case ThoughtPending, ThoughtFailed:
 			q.pending = append(q.pending, t)
+		case ThoughtAwaitingInput:
+			// A conversation waiting for the user is adopted dormant
+			// (ADR 0050 decision 8): it holds no slot and is not claimable
+			// — never resurrected as pending work by crash recovery.
+			t.SlotID = ""
+			t.WorkerID = ""
+			q.awaiting = append(q.awaiting, t)
 		case ThoughtComplete, ThoughtCancelled:
 			// Terminal: not scheduled; GetThought falls back to the
 			// store for these.
@@ -352,7 +368,7 @@ func (q *Queue) failDependents(id, cause string, evts *[]Event) {
 // Caller holds q.mu (or holds the queue exclusively, as recover does).
 func (q *Queue) settlePendingDependents(evts *[]Event) {
 	seeds := map[string]string{}
-	for _, list := range [][]*Thought{q.pending, q.running, q.paused, q.terminal} {
+	for _, list := range [][]*Thought{q.pending, q.running, q.paused, q.awaiting, q.terminal} {
 		for _, t := range list {
 			switch t.Status {
 			case ThoughtFailed, ThoughtCancelled:
@@ -465,6 +481,13 @@ func (q *Queue) Enqueue(t *Thought) error {
 	if t.Status != ThoughtPending {
 		return fmt.Errorf("%w: enqueue requires pending status, got %s", ErrInvalidTransition, t.Status)
 	}
+	// A conversation is a foreground thought (ADR 0050 decisions 1 and 9):
+	// normalize the role to Foreground here, at the creation door, so the
+	// interactive lane (foreground slots, reservation) follows automatically
+	// however the thought was built.
+	if t.IsConversation() {
+		t.Foreground = true
+	}
 	if origin, ok := t.Metadata["origin"]; ok && (origin == OriginSelf || origin == OriginTool) {
 		t.Priority = t.EffectiveSelfPriority()
 	}
@@ -564,6 +587,10 @@ func (q *Queue) Dequeue() (*Thought, bool) {
 		if err := t.Transition(ThoughtRunning); err != nil {
 			continue
 		}
+		// A claimed turn consumes whatever input is already in Context, so
+		// any stale unconsumed mark from a prior interrupted turn is cleared
+		// here; only input that arrives AFTER the claim is unconsumed.
+		delete(q.unconsumedInput, t.ID)
 		q.claimSlot(t, slotID)
 		q.pending = append(q.pending[:i], q.pending[i+1:]...)
 		q.running = append(q.running, t)
@@ -693,6 +720,7 @@ func (q *Queue) park(id string, checkpoint []byte, reason ParkReason, withNote b
 		q.mu.Unlock()
 		return err
 	}
+	delete(q.unconsumedInput, id)
 	q.freeSlot(id)
 	t.SlotID = ""
 	t.WorkerID = ""
@@ -816,6 +844,12 @@ func (q *Queue) Cancel(id string) error {
 		q.emit(evts)
 		return nil
 	}
+	if t, _ := q.findIn(q.awaiting, id); t != nil {
+		q.mu.Unlock()
+		// ADR 0050 decision 8: awaiting_input is a conversation waiting for
+		// the user, not cancelled work; cancelling it is not its close path.
+		return fmt.Errorf("%w: thought %s: awaiting_input cannot be cancelled (close the conversation instead)", ErrInvalidTransition, id)
+	}
 	q.mu.Unlock()
 	return fmt.Errorf("thought: %s: %w", id, ErrThoughtNotFound)
 }
@@ -839,6 +873,7 @@ func (q *Queue) Complete(id string, result string) error {
 		return err
 	}
 	t.Result = result
+	delete(q.unconsumedInput, id)
 	q.freeSlot(id)
 	t.SlotID = ""
 	t.WorkerID = ""
@@ -858,6 +893,125 @@ func (q *Queue) Complete(id string, result string) error {
 	return nil
 }
 
+// EndTurn finishes a running thought's turn when the runner returns normally.
+//
+// For a one-shot thought it is Complete: the pre-conversation behaviour is
+// unchanged. For a conversation (IsConversation) it is the turn-end decision
+// of ADR 0050 decision 5: input that arrived mid-turn and is unconsumed
+// returns the conversation to pending (auto-continue, no dormancy gap); with
+// no new input the conversation becomes awaiting_input (dormant, holding no
+// slot, waiting for Respond). Either way the slot is released and the thought
+// leaves q.running.
+//
+// The unconsumed-input mark is consumed here atomically under q.mu, so input
+// racing the turn-end boundary is never lost: either it is seen by this
+// decision (→ pending) or it arrives after the transition (RouteMessage wakes
+// the awaiting conversation).
+func (q *Queue) EndTurn(id string, result string) error {
+	q.mu.Lock()
+	t, idx := q.findRunning(id)
+	if t == nil {
+		q.mu.Unlock()
+		return fmt.Errorf("thought: %s: %w (not running)", id, ErrThoughtNotFound)
+	}
+	if !t.IsConversation() {
+		q.mu.Unlock()
+		return q.Complete(id, result)
+	}
+
+	unconsumed := q.unconsumedInput[id]
+	delete(q.unconsumedInput, id)
+	// No event is emitted for the intermediate awaiting_input step on the
+	// auto-continue path: the matrix only admits running→awaiting_input→pending
+	// for it (ADR 0050 decision 2), and the conversation never rests there.
+	if err := t.Transition(ThoughtAwaitingInput); err != nil {
+		q.mu.Unlock()
+		return err
+	}
+	if unconsumed {
+		if err := t.Transition(ThoughtPending); err != nil {
+			q.mu.Unlock()
+			return err
+		}
+	}
+	t.Result = result
+	// Any conversation turn ends with the slot released: awaiting_input (and
+	// the pending auto-continue state between turns) holds no slot (ADR 0050
+	// decision 3).
+	q.freeSlot(id)
+	t.SlotID = ""
+	t.WorkerID = ""
+	t.PreemptRequested = false
+	t.SteerRequested = false
+	q.running = append(q.running[:idx], q.running[idx+1:]...)
+	if unconsumed {
+		q.pending = append(q.pending, t)
+		q.sortPending()
+	} else {
+		q.awaiting = append(q.awaiting, t)
+	}
+	// NAVI-338: dirty mark.
+	q.markDirty(t)
+	q.mu.Unlock()
+	return nil
+}
+
+// Respond wakes an awaiting conversation with a message (ADR 0050 decision 6).
+//
+// It validates that the thought is in awaiting_input (a lifecycle error naming
+// the state otherwise), appends msg to Context on the existing newline
+// boundary, transitions the thought to pending at its own priority — ordered by
+// the existing (priority, created_at) comparator, so the conversation keeps its
+// arrival position within its band — dirty-marks it, and emits the wake
+// (EventResumed) plus the delivery ack (EventMessageRouted) so observers wake
+// a worker and portals see the delivery. There is no priority parameter in v1.
+func (q *Queue) Respond(id, msg string) error {
+	var evts []Event
+
+	q.mu.Lock()
+	t, _, idx, ok := q.locate(id)
+	if !ok {
+		q.mu.Unlock()
+		err := fmt.Errorf("thought: respond %q: %w", id, ErrThoughtNotFound)
+		q.emit(rejectedAck(id, PathNone, err))
+		return err
+	}
+	if t.Status != ThoughtAwaitingInput {
+		err := fmt.Errorf("%w: thought %s: %s -> pending (Respond requires awaiting_input)", ErrInvalidTransition, id, t.Status)
+		q.mu.Unlock()
+		q.emit(rejectedAck(id, PathNone, err))
+		return err
+	}
+	if err := q.respondLocked(t, idx, msg, PathRespond, &evts); err != nil {
+		q.mu.Unlock()
+		q.emit(rejectedAck(id, PathRespond, err))
+		return err
+	}
+	q.mu.Unlock()
+
+	q.emit(evts)
+	return nil
+}
+
+// respondLocked performs the awaiting_input → pending wake shared by Respond
+// and RouteMessage's awaiting_input path. t is the thought at index idx in
+// q.awaiting. Events are collected for the caller to emit after unlocking.
+// Caller holds q.mu.
+func (q *Queue) respondLocked(t *Thought, idx int, msg string, path DeliveryPath, evts *[]Event) error {
+	t.AppendMessage(msg)
+	if err := t.Transition(ThoughtPending); err != nil {
+		return err
+	}
+	q.awaiting = append(q.awaiting[:idx], q.awaiting[idx+1:]...)
+	q.pending = append(q.pending, t)
+	q.sortPending()
+	// NAVI-338: dirty mark.
+	q.markDirty(t)
+	collect(evts, EventResumed, t.ID, "responded")
+	*evts = append(*evts, routedAck(t.ID, path, Delivered))
+	return nil
+}
+
 // Fail marks a running thought failed (called by the worker on error).
 // Dependents are failed too (with a detail naming the dependency): a
 // failed dependency can never release them, so hanging is not an option.
@@ -874,6 +1028,7 @@ func (q *Queue) Fail(id string, detail string) error {
 		q.mu.Unlock()
 		return err
 	}
+	delete(q.unconsumedInput, id)
 	q.freeSlot(id)
 	t.SlotID = ""
 	t.WorkerID = ""
@@ -972,10 +1127,11 @@ func (q *Queue) clearVictimEdges(preemptorID string, evts *[]Event) {
 func (q *Queue) GetThoughts() []*Thought {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	all := make([]*Thought, 0, len(q.pending)+len(q.running)+len(q.paused)+len(q.terminal))
+	all := make([]*Thought, 0, len(q.pending)+len(q.running)+len(q.paused)+len(q.awaiting)+len(q.terminal))
 	all = append(all, q.pending...)
 	all = append(all, q.running...)
 	all = append(all, q.paused...)
+	all = append(all, q.awaiting...)
 	all = append(all, q.terminal...)
 	out := make([]*Thought, len(all))
 	for i, t := range all {
@@ -1212,6 +1368,9 @@ func (q *Queue) findByID(id string) (*Thought, bool) {
 	if t, _ := q.findIn(q.paused, id); t != nil {
 		return t, true
 	}
+	if t, _ := q.findIn(q.awaiting, id); t != nil {
+		return t, true
+	}
 	if t, _ := q.findIn(q.terminal, id); t != nil {
 		return t, true
 	}
@@ -1415,6 +1574,8 @@ func (q *Queue) Delete(id string) error {
 		q.pending = append(q.pending[:idx], q.pending[idx+1:]...)
 	case ThoughtPaused:
 		q.paused = append(q.paused[:idx], q.paused[idx+1:]...)
+	case ThoughtAwaitingInput:
+		q.awaiting = append(q.awaiting[:idx], q.awaiting[idx+1:]...)
 	default:
 		q.mu.Unlock()
 		return fmt.Errorf("thought: delete %s: %w (state %s)", id, ErrThoughtProtected, t.Status)
@@ -1428,6 +1589,7 @@ func (q *Queue) Delete(id string) error {
 		Detail:    string(t.Status),
 		At:        time.Now().UTC(),
 	})
+	delete(q.unconsumedInput, id)
 	// A removed thought can never complete, so its dependents are failed
 	// rather than left blocked on a record that no longer exists.
 	q.failDependents(id, "deleted", &evts)

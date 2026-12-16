@@ -192,7 +192,12 @@ func (p *Pool) worker(n int) {
 				p.emitPersistError(t.ID, perr)
 			}
 		} else {
-			if cerr := p.queue.Complete(t.ID, t.Result); cerr != nil {
+			// Normal return. EndTurn is the turn-end decision (ADR 0050
+			// decision 5): a one-shot thought completes exactly as before,
+			// while a conversation either auto-continues to pending when
+			// input arrived mid-turn or goes dormant in awaiting_input
+			// with no slot held.
+			if cerr := p.queue.EndTurn(t.ID, t.Result); cerr != nil {
 				p.emitPersistError(t.ID, cerr)
 			}
 		}

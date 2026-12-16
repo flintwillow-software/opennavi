@@ -13,9 +13,14 @@ import (
 //
 //	pending   → Context append (path: context-append)
 //	running   → agent steering queue at the turn boundary (path:
-//	            steering; bridge wired via SetSteeringRouter)
+//	            steering; bridge wired via SetSteeringRouter). A running
+//	            conversation appends to Context and marks unconsumed input
+//	            instead (path: context-append), best-effort steering second —
+//	            it does not rely on the bridge (ADR 0050 decision 5)
 //	paused    → resumed (paused → pending) with the message attached
 //	            (path: resume-with-message)
+//	awaiting_input → woken (awaiting_input → pending) with the message
+//	            attached, the same delivery Respond performs (path: respond)
 //	failed → rejected (retry is the path, not routing)
 //	complete / cancelled → rejected (terminal)
 //
@@ -46,6 +51,10 @@ const (
 	// PathResume — paused thought: resumed (paused → pending) with
 	// the message attached to its Context.
 	PathResume DeliveryPath = "resume-with-message"
+	// PathRespond — awaiting conversation: woken (awaiting_input →
+	// pending) by Respond (or a routed message) with the message
+	// attached to its Context (ADR 0050 decision 6).
+	PathRespond DeliveryPath = "respond"
 	// PathNone — rejection: no delivery path was taken.
 	PathNone DeliveryPath = ""
 )
@@ -107,6 +116,9 @@ func (q *Queue) locate(id string) (*Thought, string, int, bool) {
 	if t, i := q.findIn(q.paused, id); t != nil {
 		return t, "paused", i, true
 	}
+	if t, i := q.findIn(q.awaiting, id); t != nil {
+		return t, "awaiting", i, true
+	}
 	if t, i := q.findIn(q.terminal, id); t != nil {
 		return t, "terminal", i, true
 	}
@@ -118,9 +130,13 @@ func (q *Queue) locate(id string) (*Thought, string, int, bool) {
 //
 //   - pending: message appended to Context (path context-append)
 //   - running: handed to the steering router for turn-boundary
-//     injection (path steering); rejected if no bridge is registered
+//     injection (path steering); rejected if no bridge is registered.
+//     A running conversation instead appends to Context and marks the
+//     input unconsumed (path context-append), steering best-effort.
 //   - paused: resumed (paused → pending) with the message attached
 //     (path resume-with-message)
+//   - awaiting_input: woken (awaiting_input → pending) with the message
+//     attached, as Respond does (path respond)
 //
 // - failed: rejected — the retry path is Retry
 //   - complete/cancelled: rejected — terminal
@@ -171,6 +187,33 @@ func (q *Queue) RouteMessageWithPath(id, msg string) (DeliveryPath, error) {
 		return PathContextAppend, nil
 
 	case ThoughtRunning:
+		if t.IsConversation() {
+			// Mid-run conversation input (ADR 0050 decision 5): the durable
+			// delivery is appending to Context and marking the input
+			// unconsumed, so the conversation sees the message even if the
+			// current turn ends before the steering bridge delivers it. The
+			// steering bridge is still attempted so the running agent can
+			// answer sooner, but it is advisory here: no bridge, or a run
+			// that already ended, must not reject the message. One-shot
+			// thoughts keep the strict steering path below unchanged.
+			t.AppendMessage(msg)
+			q.unconsumedInput[id] = true
+			// Durability of the mid-run message: sync-save (and drop any
+			// stale dirty clone) so the Context append is on disk before
+			// the turn can end or the process can die.
+			saveErr = q.syncSave(t)
+			router := q.steeringRouter
+			q.mu.Unlock()
+
+			if router != nil {
+				_ = router(id, msg)
+			}
+			q.emit(routedAckSlice(id, PathContextAppend, Delivered))
+			if saveErr != nil {
+				return PathContextAppend, saveErr
+			}
+			return PathContextAppend, nil
+		}
 		// Capture the bridge under lock, then hand off outside it —
 		// injected code (the runtime's steering bridge, NAVI-320)
 		// must never run while q.mu is held.
@@ -217,6 +260,19 @@ func (q *Queue) RouteMessageWithPath(id, msg string) (DeliveryPath, error) {
 			return PathResume, saveErr
 		}
 		return PathResume, nil
+
+	case ThoughtAwaitingInput:
+		// A message to an awaiting conversation is its wake (ADR 0050
+		// decision 6): the same delivery Respond performs, so a message
+		// racing the turn-end boundary is not lost. idx indexes q.awaiting.
+		if err := q.respondLocked(t, idx, msg, PathRespond, &evts); err != nil {
+			q.mu.Unlock()
+			q.emit(rejectedAck(id, PathRespond, err))
+			return PathRespond, err
+		}
+		q.mu.Unlock()
+		q.emit(evts)
+		return PathRespond, nil
 
 	case ThoughtFailed:
 		q.mu.Unlock()

@@ -151,4 +151,52 @@ func TestReentrantObserversDoNotDeadlockOnAnyTransition(t *testing.T) {
 			t.Error("Delete did not emit")
 		}
 	})
+
+	t.Run("EndTurnConversation", func(t *testing.T) {
+		q := newQ(t)
+		if err := q.Enqueue(conversationThought("conv-turn", 4)); err != nil {
+			t.Fatal(err)
+		}
+		claimOne(t, q)
+		noHang(t, "EndTurn", func() error { return q.EndTurn("conv-turn", "answer") })
+		got, err := q.GetThought("conv-turn")
+		if err != nil || got.Status != ThoughtAwaitingInput {
+			t.Fatalf("turn end status = %+v, err=%v", got, err)
+		}
+	})
+
+	t.Run("Respond", func(t *testing.T) {
+		q := newQ(t)
+		var mu2 sync.Mutex
+		var wake, ack bool
+		q.OnEvent(func(ev Event) {
+			mu2.Lock()
+			defer mu2.Unlock()
+			if ev.ThoughtID != "conv-respond" {
+				return
+			}
+			switch ev.Kind {
+			case EventResumed:
+				wake = true
+			case EventMessageRouted:
+				ack = true
+			}
+		})
+		if err := q.Enqueue(conversationThought("conv-respond", 4)); err != nil {
+			t.Fatal(err)
+		}
+		claimOne(t, q)
+		if err := q.EndTurn("conv-respond", "answer"); err != nil {
+			t.Fatal(err)
+		}
+		noHang(t, "Respond", func() error { return q.Respond("conv-respond", "next") })
+		mu2.Lock()
+		defer mu2.Unlock()
+		if !wake {
+			t.Error("Respond did not emit the wake event")
+		}
+		if !ack {
+			t.Error("Respond did not emit the delivery ack")
+		}
+	})
 }
