@@ -160,6 +160,15 @@ func (q *Queue) reconcileOnce() {
 			// Externally paused work stays paused (not claimable);
 			// record it so Resume can find it, no event.
 			q.paused = append(q.paused, t)
+		case ThoughtAwaitingInput:
+			// An awaiting conversation is adopted dormant (ADR 0050 decision
+			// 8): it waits for the user in awaiting_input, holds no slot, and
+			// is not claimable — never resurrected as pending work by the
+			// running-row crash-recovery default below. Same shape as paused:
+			// recorded so Respond can find it, no adoption event.
+			t.SlotID = ""
+			t.WorkerID = ""
+			q.awaiting = append(q.awaiting, t)
 		case ThoughtFailed:
 			// Failed joins pending awaiting Retry (retry-in-place):
 			// the row stays Status=failed, so Dequeue's transition gate
@@ -175,7 +184,9 @@ func (q *Queue) reconcileOnce() {
 			// running navi's own claims are already in-memory (queue-
 			// owned). An externally-written running row is a crash
 			// artifact for THIS queue — treat as pending for recovery
-			// (same transition recover() makes).
+			// (same transition recover() makes). Deliberately dormant
+			// states (awaiting_input above, paused) are matched
+			// explicitly so they never reach this branch.
 			t.Status = ThoughtPending
 			t.SlotID = ""
 			t.WorkerID = ""
