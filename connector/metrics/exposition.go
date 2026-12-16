@@ -75,6 +75,7 @@ func (c *Collector) Render() string {
 		{"pending", c.status.pending},
 		{"running", c.status.running},
 		{"paused", c.status.paused},
+		{"awaiting_input", c.status.awaitingInput},
 		{"complete", c.status.complete},
 		{"failed", c.status.failed},
 		{"cancelled", c.status.cancelled},
@@ -87,7 +88,7 @@ func (c *Collector) Render() string {
 
 	// ── in_queue gauge ───────────────────────────────────────
 	writeGauge(&b, prefix+"_thoughts_in_queue",
-		"Current number of thoughts awaiting or resuming processing (pending + paused).",
+		"Current number of thoughts awaiting or resuming processing (pending + paused + awaiting_input).",
 		series{labels: nil, value: c.inQueue})
 
 	// ── processing duration histogram ────────────────────────
