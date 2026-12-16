@@ -921,9 +921,12 @@ func (q *Queue) EndTurn(id string, result string) error {
 
 	unconsumed := q.unconsumedInput[id]
 	delete(q.unconsumedInput, id)
-	// No event is emitted for the intermediate awaiting_input step on the
-	// auto-continue path: the matrix only admits running→awaiting_input→pending
-	// for it (ADR 0050 decision 2), and the conversation never rests there.
+	// The matrix only admits running→awaiting_input→pending for auto-continue
+	// (ADR 0050 decision 2), so the conversation passes through awaiting_input
+	// atomically without resting there. The outcome emits ONE event:
+	// EventAwaitingInput when it rests dormant, EventResumed (detail
+	// auto-continued) when it returns to pending — observers tracking the
+	// lifecycle see the turn end without a phantom dormancy state.
 	if err := t.Transition(ThoughtAwaitingInput); err != nil {
 		q.mu.Unlock()
 		return err
@@ -944,15 +947,20 @@ func (q *Queue) EndTurn(id string, result string) error {
 	t.PreemptRequested = false
 	t.SteerRequested = false
 	q.running = append(q.running[:idx], q.running[idx+1:]...)
+	var evts []Event
 	if unconsumed {
 		q.pending = append(q.pending, t)
 		q.sortPending()
+		collect(&evts, EventResumed, id, DetailAutoContinued)
 	} else {
 		q.awaiting = append(q.awaiting, t)
+		collect(&evts, EventAwaitingInput, id, "")
 	}
 	// NAVI-338: dirty mark.
 	q.markDirty(t)
 	q.mu.Unlock()
+
+	q.emit(evts)
 	return nil
 }
 
@@ -1007,7 +1015,7 @@ func (q *Queue) respondLocked(t *Thought, idx int, msg string, path DeliveryPath
 	q.sortPending()
 	// NAVI-338: dirty mark.
 	q.markDirty(t)
-	collect(evts, EventResumed, t.ID, "responded")
+	collect(evts, EventResumed, t.ID, DetailResponded)
 	*evts = append(*evts, routedAck(t.ID, path, Delivered))
 	return nil
 }

@@ -518,14 +518,18 @@ func (t *Thought) Due(now time.Time) bool {
 type EventKind string
 
 const (
-	EventEnqueued  EventKind = "enqueued"
-	EventStarted   EventKind = "started"
-	EventPaused    EventKind = "paused"
-	EventResumed   EventKind = "resumed"
-	EventCompleted EventKind = "completed"
-	EventFailed    EventKind = "failed"
-	EventCancelled EventKind = "cancelled"
-	EventPreempted EventKind = "preempted"
+	EventEnqueued EventKind = "enqueued"
+	EventStarted  EventKind = "started"
+	EventPaused   EventKind = "paused"
+	// EventAwaitingInput fires when a conversation's turn ends with no new
+	// input and the thought comes to rest in awaiting_input
+	// (running → awaiting_input, ADR 0050 decision 5).
+	EventAwaitingInput EventKind = "awaiting_input"
+	EventResumed       EventKind = "resumed"
+	EventCompleted     EventKind = "completed"
+	EventFailed        EventKind = "failed"
+	EventCancelled     EventKind = "cancelled"
+	EventPreempted     EventKind = "preempted"
 	// EventMessageRouted is the routing delivery ack,
 	// carrying the injection path in Delivery.
 	EventMessageRouted EventKind = "message_routed"
@@ -539,6 +543,20 @@ const (
 	// EventPersistFailed fires when a worker cannot persist a thought
 	// transition — in-memory and stored state may have diverged.
 	EventPersistFailed EventKind = "persist_failed"
+)
+
+// EventResumed details that distinguish an awaiting_input conversation's
+// wake or auto-continue from a paused thought's resume (NAVI-664). Observers
+// that apply exact status deltas (the metrics collector) key on these so an
+// awaiting_input → pending move is never mistaken for paused → pending.
+const (
+	// DetailResponded is the EventResumed detail for a conversation woken from
+	// awaiting_input by Respond or a routed message (awaiting_input → pending).
+	DetailResponded = "responded"
+	// DetailAutoContinued is the EventResumed detail for a conversation whose
+	// turn ended with unconsumed input and auto-continued to pending
+	// (running → pending, ADR 0050 decision 5).
+	DetailAutoContinued = "auto-continued"
 )
 
 // Event is one observation on the thought-system stream.
