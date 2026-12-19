@@ -33,6 +33,12 @@ partition. The segmentation the design asks for — **memory paths for the navi
 itself and for each user it has interacted with** — is not expressible: there is
 one record space, and nothing about a call decides whose space it is.
 
+Today's single partition already behaves as a **common bucket** on the load
+path — it is injected into every thought whatever principal the thought runs
+for — but not on the write path: any thought's `stm_write` writes straight into
+it, so one principal's note lands where every other principal reads it, and
+there is no bucket of a principal's own to keep private notes in.
+
 **The requesting principal is known, and never reaches memory.**
 `thought.Thought.Origin` is the verified principal that caused a thought
 (ADR 0022 decision 2), recorded at enqueue and inherited by follow-ups
@@ -111,41 +117,58 @@ be decided consistently rather than as two half-gates.
    the other is assembly's injection: `navi/assemble.go` calls
    `n.shortMemory.Inject()` with no argument today, so every thought receives
    the same block. With partitions, a thought's always-loaded block is the
-   always-loaded scopes of **its** acting subject — a thought running for
-   `user:alice` must not be injected with `user:bob`'s notes, and that leak
-   would need no tool call at all. Both consumers read the one resolved subject.
+   navi-wide STM **plus**, when the thought acts for a principal that has a
+   partition of its own, that principal's STM — and never another principal's
+   notes, a leak that would need no tool call at all. Both consumers read the
+   one resolved subject.
 
    The services take the subject per call — `Service.Write(subject, rec)`,
    `Remove(subject, id)`, `Inject(subject)`; `LongTerm.Write/Search/Read/Prune`
    likewise. `Subject` in `memory.Config` and `NewLongTerm` stays, now meaning
-   the **navi's own** subject (the partition the navi owns) rather than "the
+   the **navi's own** subject (the common bucket of decision 3) rather than "the
    subject of everything". The short-term in-RAM cache becomes per-subject (each
    hydrated with `RecallQuery{Scope, Subject}` and keyed `(subject, id)`), since
    `Service.Remove(id)` looks up only its own map today and an id alone is no
    longer a key once a service holds several partitions.
 
-3. **Reach is gated at the memory tool boundary, and "the owning principal"
-   means the acting subject's own partition — with no exemption.**
+3. **Reach is gated at the memory tool boundary: the navi's own partition is the
+   common bucket, and every other partition belongs to its principal alone.**
 
-   - Every memory tool call is answered from the acting subject's partition
-     only. The subject is derived from the verified `thought.Origin` and never
-     from arguments, so a thought running for principal A reads and writes A's
-     records and only A's, and cannot reach B's partition by anything it can
-     put in a call.
-   - A foreign id (`ltm_read`, `stm_write` remove, `ltm_write` remove,
-     `ltm_prune` ids) answers **not found, not refused** — the same stance
-     ADR 0028 decision 5 takes for a scoped row, because whether an id exists in
-     another partition is itself not something a principal may learn. The
-     query-driven tools (`ltm_search`, `ltm_prune` by query or tags) simply
-     match nothing outside the acting subject's partition.
+   - **The navi's own partition (`navi:<name>`) is the common bucket.** It is
+     **readable by every thought** whatever principal it runs for — always
+     injected as short-term memory and reachable through every long-term search
+     — and **writable only by navi-originated thoughts**: a thought whose acting
+     subject is `navi:<name>` (system work: cron, the plan-closing check, a
+     connector declaring no principal), never a thought running for another
+     principal. The navi therefore writes to its own partition in the open and
+     must be careful what it puts there, because everyone reads it.
+   - **A principal's own partition is readable and writable only by that
+     principal.** No other principal can read it, write it, or learn that a
+     record in it exists.
+   - **A write never crosses into another partition.** The write target is the
+     acting subject's own partition and the tool surface offers no way to name
+     a different one. A non-navi thought that supplies an id living in the
+     navi-wide partition is answered *not found* in its own partition — so a
+     non-navi principal cannot replace, remove, or prune anything in the common
+     bucket either.
+   - **The read path spans two partitions; the write path one.** Reads
+     (`Inject`, `ltm_search`, `ltm_read`) cover the acting subject's partition
+     **and** the navi-wide partition; writes (add, replace, remove, prune,
+     backfill) are confined to the acting subject's partition. When the acting
+     subject is the navi the two are the same partition.
+   - **Fallback for a principal with no partition.** A principal with no memory
+     of its own loads the navi-wide STM and can reach the navi-wide LTM — the
+     common bucket is the fallback, so an unseen principal is not contextless. A
+     principal that **does** have a partition loads both the navi-wide STM and
+     its own STM, and can reach both the navi-wide LTM and its own LTM.
+   - A foreign id for a partition out of reach (`ltm_read`, `stm_write` remove,
+     `ltm_write` remove, `ltm_prune` ids) answers **not found, not refused** —
+     the same stance ADR 0028 decision 5 takes for a scoped row, because whether
+     an id exists in another principal's partition is itself not something a
+     principal may learn. The query-driven tools (`ltm_search`, `ltm_prune` by
+     query or tags) simply match nothing outside their reach.
    - Fail closed (ADR 0022 decision 9): a memory call with no resolved subject is
      refused, not defaulted.
-   - **The navi is a subject, not a root.** `navi:<name>` owns the navi's own
-     partition and nothing else. System-originated work — cron, the plan-closing
-     check, a connector declaring no principal — acts as it and so reaches the
-     navi's memory; a thought running for `user:alice` reaches alice's.
-     Ownership admits no exemption for any principal, the service principal
-     included, matching ADR 0025 decision 5 and ADR 0028 decision 6.
    - **Two gates, both required, neither substituting.** The policy grant
      (`call:stm_write`, `call:ltm_search`, enforced per call by
      `bridge.Options.Authorize` → `toolAuthorize`) decides *whether* a principal
@@ -161,42 +184,54 @@ be decided consistently rather than as two half-gates.
 4. **The scope vocabulary is preserved; scope and subject are orthogonal, and
    their pair is the partition.**
 
-   | Scope | Tier | Whose partition | What it holds | Load timing |
+   | Scope | Tier | Partition | What it holds | Load timing |
    |---|---|---|---|---|
-   | `session` | short-term | the acting subject's | working state for that principal's current interaction | always injected, for thoughts acting as that subject |
-   | `user` | short-term | the acting subject's | notes about the human the subject acts for (about the human itself when the subject is a human) | always injected, as above |
-   | `memories` | long-term | the acting subject's | that subject's knowledge archive | searched on demand, bounded (ADR 0037 decision 3) |
-   | `navi` | long-term | the acting subject's | notes about other navis | searched on demand (ADR 0037 decision 5) |
+   | `session` | short-term | the acting subject's | working state for that principal's current interaction | injected for thoughts acting as that subject |
+   | `user` | short-term | the acting subject's, or the navi-wide bucket for navi-originated work | notes about a human: the principal it was written for, or the humans the navi serves in general | injected for every thought when navi-wide; for thoughts acting as that subject otherwise |
+   | `memories` | long-term | the acting subject's, or the navi-wide bucket for navi-originated work | that partition's knowledge archive | searched on demand, bounded (ADR 0037 decision 3) |
+   | `navi` | long-term | the acting subject's, or the navi-wide bucket for navi-originated work | notes about other navis | searched on demand (ADR 0037 decision 5) |
 
    - The scope names *what kind of note and when it loads* (ADR 0037's two axes);
-     the subject names *whose partition*. Neither is derived from the other:
+     the subject names *which partition*. Neither is derived from the other:
      `user` scope in `user:alice`'s partition is notes about alice; `user` scope
      in the navi's own partition is the navi's notes about the human(s) it serves
-     in general — today's single "user" notes — reachable when a thought acts as
-     the navi.
+     in general — today's single "user" notes — readable by every thought
+     because it is the common bucket.
    - The tools still take `scope`, and the enums do not change (`user`|`session`,
      `memories`|`navi`). The tier boundary (ADR 0037 decision 1) is untouched: a
      scope cannot change tier by being asked for, and no short-term scope can
      become a searched one by being written under another subject.
-   - **Injection is per subject:** a thought's always-loaded block is `user` and
-     `session` of its acting subject, and nothing else.
-   - **The budget is measured on the partition.** ADR 0039 decision 2 declares a
-     budget per short-term scope, which was one set while there was one subject.
-     Once a service holds several subjects' records the scope is no longer one
-     set, and a gate measured on the scope as a whole would let one subject's
-     notes consume every other subject's room. The gate therefore measures
-     `(scope, subject)`. What the per-subject default is and how it is declared
-     is deferred (open question 1); that it must be per partition is not.
+   - **Injection is the common bucket plus the acting subject's:** every thought
+     is injected with the navi-wide `user` and `session` notes, and a thought
+     acting for a principal with a partition of its own is injected with that
+     principal's `user` and `session` notes too — nothing else (decision 3's
+     fallback: only the navi-wide block when the principal has none).
+   - **The budget is measured on the partition, and is tunable.** ADR 0039
+     decision 2 declares a budget per short-term scope, which was one set while
+     there was one subject. Once a service holds several partitions the scope is
+     no longer one set, and a gate measured on the scope as a whole would let one
+     partition's notes consume every other's room. The gate therefore measures
+     `(scope, subject)`, so the navi-wide block and each principal's block are
+     budgeted separately. The size is tunable — declared in the runtime config
+     or in the SDK at compile time, because some operators want a large
+     short-term memory and some want a lean one; what the default size is
+     remains an implementation detail (open question 7).
 
-5. **The object surface is gated by the same ownership rule, not left open.**
-   The `memory` type declares the ADR 0028 row scope on its `subject` field
-   (`Scope{Field: "subject"}`) — "the named field equals the acting principal's
-   reference" is already the repo's one row-scoping mechanism, and `subject` is a
-   declared field of the type. The surface ANDs that scope into every memory
-   query and re-checks what a provider returns, so a portal reading the object
-   surface reaches its own partition and no other. Without this the tool gate
-   would be decorative: ADR 0022 decision 5 exists because a mutation or read
-   reachable by two paths is authorized by the cheaper one.
+5. **The object surface is gated by the same ownership rule, and that gate is
+   part of the plan.** The object surface is a second read path over the same
+   records — `memoryProvider.recall()` queries with a zero `RecallQuery{}`
+   today, and the `memory` type declares no row scope — so it must apply
+   decision 3's rule: a principal sees its own partition *and* the navi-wide
+   bucket, and no other principal's partition. The repo's row-scoping mechanism
+   (ADR 0028, `object.Scope{Field: "subject"}`) expresses "the named field equals
+   the acting principal's reference", which covers a principal's own partition
+   but not the two-valued readable set (own + navi-wide), so the exact shape —
+   an `$in` over the two subjects, a provider-side rule, or a small widening of
+   the scope rule — is the implementation's to settle (open question 6). The
+   requirement is not deferrable: the surface must not leak a partition the tool
+   path refuses (ADR 0022 decision 5). The split between NAVI-683
+   (implementation) and NAVI-685 (docs and diagrams) is the coordinator's call;
+   the gate lands in one of them, not outside the plan.
 
 6. **NAVI-607's grant and this reach gate are independent, and compose.**
    NAVI-607 makes the memory tools declarable so a composition can grant them;
@@ -204,47 +239,56 @@ be decided consistently rather than as two half-gates.
    is set (NAVI-656) so a role can grant them before assembly builds them. Reach
    gating is inside the tool handler and the service, so it holds whether the
    tools arrive through the assembler or through a declaration, and this record
-   neither waits for NAVI-607 nor widens it. One consequence for that work: a
-   memory-tool grant becomes safe to hand a non-navi principal in a way it
-   arguably is not today — before this record, `call:stm_write` on an operator
-   session would open the navi's single record space.
+   neither waits for NAVI-607 nor widens it. **Grants are granular** — per tool
+   and per tier (a role can grant one `stm_*` or `ltm_*` tool, or a tier's set,
+   rather than one lump `memory` capability), so a composition can hand a
+   principal the short-term surface without the archive or the reverse; NAVI-607
+   implements the declaration, and this record records the operator's direction
+   and only requires that the grant shape never stands in for reach. One
+   consequence for that work: a memory-tool grant becomes safe to hand a
+   non-navi principal in a way it arguably is not today — before this record,
+   `call:stm_write` on an operator session would open the navi's single record
+   space.
 
 ## Consequences
 
 - **A thought's memory follows the principal it runs for.** A thought enqueued
-  by `user:alice` reads and writes alice's notes and archive; a thought the navi
-  scheduled for itself acts as `navi:<name>` and reaches the navi's. "Whose
-  memory is this" stops being "the navi's, always".
-- **The always-injected block becomes per-thought in a second sense.** ADR 0037
-  decision 1's per-thought injection now also varies by subject, which means
-  assembly must resolve the subject before injecting — and a thought whose
-  origin is unset (system work) gets the navi's own notes, exactly as it does
-  today.
+  by `user:alice` reads alice's notes and archive plus the navi-wide common
+  bucket, and writes only alice's partition; a thought the navi scheduled for
+  itself reads and writes the navi's bucket. "Whose memory is this" stops being
+  "the navi's, always".
+- **The always-injected block becomes per-thought in a second sense.** Every
+  thought carries the navi-wide `user`/`session` block; a thought acting for a
+  principal with a partition of its own carries that principal's block too, and
+  a principal with no partition falls back to the common bucket alone. Assembly
+  must resolve the subject before injecting — a thought whose origin is unset
+  (system work) gets the navi's block, exactly as it does today.
+- **The common bucket is a disclosure decision, made structural.** The navi's own
+  partition is read by every principal, so anything the navi writes there is
+  public to everyone it serves and the navi must be careful what it puts there.
+  The gate is what keeps that safe: a principal cannot write notes into the
+  bucket another principal reads.
 - **Two read/write paths over memory must agree.** The tool path is gated in the
-  service; the object surface is gated by the declared row scope. Two mechanisms,
-  one rule, and a test must pin that the object path does not leak a partition
-  the tool path would refuse — the shape of bug ADR 0028 decision 4's backstop
-  exists for.
-- **The migration is not a rewrite of rows.** Every existing record already
-  carries `Subject: navi:<name>`, so it stays reachable as the navi's own
-  partition; what changes is that notes the navi wrote *about* a human no longer
-  appear when a thought acts for that human (open question 2).
-- **Per-subject budgeting is owed.** Until the gate measures the partition
-  (decision 4), a multi-subject service cannot state a meaningful "over budget"
-  — and the cleanup scheduler (ADR 0039 decisions 4–8) is keyed by scope alone:
+  service; the object surface is gated by the declared row scope (own partition
+  plus the navi-wide bucket). Two mechanisms, one rule, and a test must pin that
+  the object path does not leak a partition the tool path would refuse — the
+  shape of bug ADR 0028 decision 4's backstop exists for.
+- **Per-partition budgeting is tunable, and the cleanup scheduler must widen to
+  match.** The budget gate measures `(scope, subject)` (decision 4) and its size
+  is tunable in the runtime config or in the SDK at compile time. The cleanup
+  scheduler (ADR 0039 decisions 4–8) is keyed by scope alone today —
   `Config.OnOverBudget` is `func(datastore.Scope)` and `cleanup.overBudget` is a
-  `map[datastore.Scope]bool`, so a cleanup thought cannot be told *whose*
-  partition is over budget. That is the first piece of the budget deferral that
-  the implementation will have to widen.
-- **Search, prune and backfill stay confined.** `LongTerm.Search`, `Read`,
-  `Prune` and `Backfill` already filter by subject; passing the acting subject
-  through turns that from "the navi's own archive" into "this principal's
-  archive" with no change to their selection logic.
-- **A principal's memory is private to it on the object surface too**, which is
-  a visible change for an operator console that is not the navi: it sees its own
-  partition, and reading another principal's needs a partition-level grant that
-  does not exist here (open question 2's migration and question 5's sharing are
-  where such a grant would be decided).
+  `map[datastore.Scope]bool` — so it cannot yet be told *which* partition is
+  over budget; widening it is implementation work that ships with the gate.
+- **Reads span two partitions; mutations stay in one.** `LongTerm.Search`,
+  `Read`, `Prune` and `Backfill` already filter by subject; passing the acting
+  subject through turns that from "the navi's own archive" into "this
+  principal's archive", reads cover the navi-wide and the acting subject's
+  partition, and prune, remove and backfill are confined to the acting subject's
+  — so a non-navi principal cannot mutate the common bucket.
+- **A principal's own partition is private on the object surface too**, while
+  the navi-wide bucket is readable by every connection there as it is on the
+  tool path.
 - **Memory stays navi-internal.** No new public handle: the subject is resolved
   inside the runtime and the tools read it from `ctx` (ADR 0010's placement of
   memory is unchanged).
@@ -283,43 +327,56 @@ be decided consistently rather than as two half-gates.
 - **Inject every subject's short-term notes into every thought.** Rejected: it
   is the leak decision 2 exists to close, it pays every principal's context cost
   on every thought (ADR 0037 decision 6), and it makes the gate meaningless at
-  the load path.
-- **A separate "shared" subject for common knowledge.** Rejected *here* — a
-  fleet of partitions is the model; whether the navi's own partition should be
-  readable by the principals it serves is open question 5, not a second
-  mechanism invented now.
+  the load path. The common bucket is the one always-injected block, and only
+  because it is the navi's own.
+- **Keep the navi's own partition private to navi-originated thoughts.** Rejected
+  by operator ruling: the navi-wide partition is the common bucket — every
+  thought loads it and every principal can reach it, with writing confined to
+  navi-originated thoughts so the navi is the sole author and must be careful
+  what it publishes. A private navi bucket would leave an unseen principal with
+  nothing at all, the case the fallback exists to avoid.
+- **Let every principal write the common bucket.** Rejected: a non-navi
+  principal could plant a note in a partition every other principal reads — a
+  cross-principal write path. Read-open, write-navi-only is the line.
+- **A separate "shared" partition distinct from the navi's own.** Rejected: the
+  navi's own partition already is the common bucket, so a second shared subject
+  would duplicate it and leave the navi holding two buckets with identical
+  readers.
 
 ## Open questions
 
-1. **Per-subject budgeting.** ADR 0039's per-scope budget must become per
-   `(scope, subject)`, but the default size per subject, whether it is declared
-   per navi or seams off `WithShortTermMemoryBudget`, and whether a navi with
-   many subjects should aggregate or cap them are undeclared. The cleanup
-   scheduler's `OnOverBudget(scope)` hook will need a subject too.
-2. **Migration of existing records under `navi:<name>`.** Every record today
-   carries `Subject: navi:<name>` and stays reachable as the navi's own
-   partition. Whether the notes the navi wrote about a specific human
-   (`user` scope) should be re-keyed to that human's partition, left in the
-   navi's, or duplicated is undecided — and as yet there is nothing on the
-   record that says which human a note was about.
-3. **Interaction with NAVI-607.** Whether the memory tools being declarable
-   changes the ceiling's derivation or the grant granularity; whether a
-   memory-tool grant should be a single capability or one per tool per tier is
-   that record's to settle. This record only requires that the grant never
-   stands in for reach.
-4. **How a principal with no prior memory is represented.** Whether an unseen
-   principal has an empty partition answered as "no notes" (and nothing persisted
-   until it writes), whether a partition row must exist first, and whether the
-   zero subject ever means anything other than `navi:<name>`.
-5. **Whether the navi's own partition is readable by all principals or
-   navi-only.** Decision 3's rule has no exemption, so the default is
-   navi-only. Whether the navi's lived knowledge should instead be a read-only
-   common partition its principals can read — and if so, whether that is a
-   second scope, a grant, or a projection — is open.
-6. **The object surface's row scope on the `memory` type.** Decision 5 declares
-   it; whether it lands in the same change or is deferred to the docs/diagram
-   pass (NAVI-685) depends on how the child slices are split. The gate cannot
-   be called complete without it.
+1. ~~**Per-subject budgeting.**~~ **Settled:** per-partition, measured on
+   `(scope, subject)`, and tunable in the runtime config or in the SDK at
+   compile time (decision 4). The default size when none is declared and whether
+   it seams off `WithThoughtBudget` or `WithShortTermMemoryBudget` is an
+   implementation detail (question 7).
+2. ~~**Migration of existing records under `navi:<name>`.**~~ **Settled: none
+   needed.** No deployment has memory records worth keeping — the existing
+   `navi:<name>` rows are test data, wiped each run — so nothing is re-keyed and
+   nothing is rewritten. The open questions this record once raised about
+   moving notes the navi wrote *about* a human are moot.
+3. ~~**Interaction with NAVI-607.**~~ **Settled:** grants are granular — per
+   tool and per tier — and NAVI-607 implements the declaration; this record only
+   requires that the grant never stands in for reach.
+4. ~~**How a principal with no prior memory is represented.**~~ **Settled:** the
+   navi-wide partition is the fallback — a principal with no memory of its own
+   loads the navi-wide STM and can reach the navi-wide LTM, and a principal that
+   has a partition loads both the navi-wide STM and its own STM and can reach
+   both LTMs (decision 3).
+5. ~~**Whether the navi's own partition is readable by all principals or
+   navi-only.**~~ **Settled: readable by every thought** (STM injected, LTM
+   reachable) **and writable only by navi-originated thoughts** — the navi-wide
+   common bucket, with the navi careful what it puts there because everyone
+   reads it (decision 3).
+6. **The object surface's row scope: the mechanism.** Decision 5 fixes the
+   requirement (own partition plus the navi-wide bucket, and no other) and says
+   it is part of the plan; how the surface expresses that two-valued readable set
+   with ADR 0028's single-equality rule — an `$in` over the two subjects, a
+   provider-side rule, or a widened scope rule — is unresolved, as is whether it
+   lands in NAVI-683 or NAVI-685.
+7. **The per-partition budget default.** Budgets are tunable in the runtime
+   config or the SDK at compile time (decision 4); what a navi gets when it
+   declares none is left as an implementation detail.
 
 ## Related
 
@@ -328,18 +385,21 @@ be decided consistently rather than as two half-gates.
   `navi`-is-long-term are the axes this record leaves untouched
 - [ADR 0039](./0039-short-term-memory-is-budgeted-and-self-pruning.md) —
   budgeted short-term memory; decision 2's per-scope budget is the one this
-  record has to move onto the partition (open question 1)
+  record has to move onto the partition (open question 7)
 - [ADR 0022](./0022-delegated-authorization.md) — delegated authorization;
   decision 2's `Origin`, decision 3's inheritance and default, decision 5's
   shared principal between tool and object path, decision 9's fail-closed rule
 - [ADR 0021](./0021-principals-trust-and-policy.md) — principals, trust and
   policy; decision 10's service principal `navi:<name>` is the navi's own
-  subject, decision 11's closed vocabulary is why ownership is not a capability
+  subject (the common bucket), decision 11's closed vocabulary is why ownership
+  is not a capability
 - [ADR 0025](./0025-principal-aware-reads.md) — principal-aware reads; the
-  surface is not special-cased (decision 5)
+  navi-wide bucket is a declared shared partition in the records, not a
+  special-case console exemption (decision 5)
 - [ADR 0028](./0028-row-level-read-scoping.md) — row-level read scoping; the
   one mechanism for "the named field equals the acting principal's reference",
-  and decision 5's absent-not-refused stance for a scoped row
+  which covers a principal's own partition, and decision 5's absent-not-refused
+  stance for a scoped row (open question 6)
 - [ADR 0040](./0040-semantic-search-over-the-archive.md) — semantic search over
   the archive; unchanged, but its archive becomes per subject
 - [ADR 0011](./0011-persistence-is-a-datastore-component.md) — persistence is a
