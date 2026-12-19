@@ -80,63 +80,92 @@ the closure of `DependsOn` at render time.
 
 ## Decision
 
-1. **The dependency graph is mutable at runtime, through the queue, and the
-   queue is its only writer.** A mutation seam is added to `*thought.Queue`,
+1. **Operational fields are mutable at runtime, through the queue, and the
+   queue is their only writer.** A mutation seam is added to `*thought.Queue`,
    the concrete type `registry.QueueHandle` already carries to the thoughts
    tools; callers (the tool handlers, the runtime, anything in-process) call
-   the methods and never assign `DependsOn` on a record. Every mutation runs
+   the methods and never assign a field on a record. Every mutation runs
    under `q.mu`, with validation and the write inside the same critical
    section — no window between "validated" and "applied". `ThoughtSystem`, the
    narrowed interface components receive, is deliberately **not** widened:
    rewiring a plan is the model's tool surface, not a connector capability.
 
-2. **`Queue.UpdateDependencies(id string, dependsOn []string) error` replaces a
-   thought's explicit dependency set.** The slice is the *whole* set, not a
-   merge: a caller adding a prerequisite must name every dependency it keeps
-   (and an empty slice clears the explicit edges, so a thought that discovers
-   its prerequisite is unnecessary can be released). The method replaces
-   `DependsOn` (preserving the implicit edge — decision 7), sets `UpdatedAt`,
-   and marks the thought dirty. It does **not** cascade to dependents:
-   blockedness is derived from the edges (ADR 0015 decision 2), so every
-   dependent's view changes the moment the edge set does, and there is no
-   stored `blocked` status to invalidate. Two scheduling consequences follow
-   from the existing rules rather than from new ones:
-   - a rewire that **unblocks** a pending thought emits an event so the pool
-     re-drains, exactly as a dependency completing does (ADR 0015 decision 2).
-     The event is what wakes the pool — `watchForWork` signals on any queue
-     event — so there is no new wakeup mechanism, and no preemption call: a
-     thought that becomes claimable this way behaves like one whose last
-     dependency just completed;
-   - a rewire that adds an **already-dead** dependency (failed or cancelled)
-     must not leave the dependent blocked forever: the ADR 0015 decision 4
-     rule settles it — the pending dependent is failed with a detail naming
-     the dependency, through the same `propagateFailure` path that already
-     handles a dead dependency.
+2. **`Queue.Update(updates ...ThoughtUpdate) error` is the one update surface,
+   and it takes one entry for a single edit or several for a batch.**
+   `ThoughtUpdate` names one thought and the operational fields to change,
+   each optional so an omitted field is left alone: `DependsOn` (the *whole*
+   replacement explicit set — nil leaves it, an empty slice clears the explicit
+   edges), `Priority`, a lifecycle action (`pause`, `resume`, `cancel`, and
+   `retry` to reopen a failed thought — dispatched to the existing
+   park/resume/cancel/retry paths so the transition matrix still governs),
+   `Prompt` (replace), `Context` (replace), `ContextAppend` (append — the same
+   operation as `AppendContext`), and `Metadata` (merge, by the same rule as
+   `MergeMetadata`, which refuses the `origin` safety rail and, per decision 7,
+   the queue-owned `implicit_dep` tag). There is **no** separate content-rework
+   call: prompt, context and metadata are entries on this same seam as
+   `depends_on` and `priority`, and `depends_on` is validated through the same
+   dependency path inside it (decision 4). `Queue.UpdateDependencies(id string,
+   dependsOn []string) error` stays as the dependency-only convenience and
+   routes through the same path; `BumpPriority`, `MergeMetadata`,
+   `AppendContext`, and the lifecycle methods keep their existing signatures
+   and behaviour as the single-field forms.
 
-3. **The validation is the door's, not a second validator.** `UpdateDependencies`
-   (and every other mutation below) runs the same `validateDeps` and
+3. **A batch is validated against the candidate graph and is all-or-nothing.**
+   Every entry is checked (decision 4) before any live record is touched, with
+   the checks evaluated against the graph as it would be with *all* entries
+   applied: a cycle only the combination closes is caught, and a combination
+   that is valid is not rejected entry-by-entry against the stale graph. A
+   rejected entry leaves the whole batch unchanged; when every entry passes,
+   the changes commit under the same `q.mu` hold, so no observer sees a
+   half-applied batch, and the dead-dependency settling (ADR 0015 decision 4)
+   runs against the committed graph. `UpdateDependencies` is the one-entry
+   case and carries the same guarantee.
+
+4. **The validation is the door's, not a second validator.** `Update` (and
+   every other mutation below) runs the same `validateDeps` and
    `dependsOnCycle` checks `Enqueue` runs, against a candidate carrying the
    *proposed* edges, before the record is touched: an unknown id is
    `ErrThoughtNotFound` naming the id (a successor is enqueued after its
    predecessor), a self-dependency is refused, and an edge that would close a
    cycle is refused with the id that closes it. `dependsOnCycle` walks the
-   *stored* graph, so a row adopted from an external writer — the case the
-   cycle guard exists for, because such a row bypasses the door — is validated
-   on the same terms. A rejected mutation leaves the record exactly as it was.
-   There is one validator; a second copy in the tool or the queue would drift.
+   *stored* graph (the candidate overlay for a batch), so a row adopted from an
+   external writer — the case the cycle guard exists for, because such a row
+   bypasses the door — is validated on the same terms. A rejected mutation
+   leaves the record exactly as it was. There is one validator; a second copy
+   in the tool or the queue would drift.
 
-4. **State eligibility: `pending` and `paused` are rewirable; `running` and
-   terminal thoughts are refused.** A running thought's dependencies have
-   already gated its claim — every id was complete when it was dequeued — so a
-   rewrite can neither un-run it nor make it wait, and would only misdescribe
-   what gated it; to rework a running thought, pause it first (then it is
-   paused, and eligible). A terminal thought (`complete`, `cancelled`) is the
-   record of what happened, and it is the record plan close reads: rewriting
-   its edges would change a finished plan's membership and sinks
-   retroactively. Refusals are lifecycle errors naming the state, in the
-   style of `Delete`'s state-naming rejection.
+5. **Every operational field on any thought is mutable except a finished
+   record.** Eligible: `pending`, `running`, `paused`, `failed`. Immutable:
+   `complete` and `cancelled` — the record of what happened, and the record
+   plan close reads; rewriting one would change a finished plan's membership
+   and sinks retroactively, so a mutation naming one is refused with an error
+   naming its state (in the style of `Delete`'s state-naming rejection).
+   What mutating a non-finished thought means, precisely:
+   - **A failed thought can be reopened**, and its operational fields are
+     editable — fixing a failed stage's prompt, edges or priority and then
+     reopening it (`retry`, failed → pending) is the recovery path, not a
+     cancel-and-recreate.
+   - **A running thought's operational fields are editable too, and the edit
+     does not un-run it.** The worker owns a claim clone (the existing
+     copy-in/copy-out design), so a prompt or context edit does not change
+     the run in flight; it is on the record for the next time the thought is
+     claimed, after a reopen or retry. A dependency edit does not pause,
+     cancel or re-gate the running thought — `Dequeue` is not consulting it,
+     and the gate re-applies on a later `retry`. A priority edit changes the
+     record for the same future claim; it does not preempt or requeue a
+     running thought. Its **edges still change the graph immediately**: plan
+     membership and sinks are read from the record, so dependents and plan
+     close see the new shape at once.
+   - **Lifecycle transitions still obey the transition matrix.** A `status`
+     action goes through the existing transition paths and guards: a running
+     thought pauses, completes or fails through their own paths, and cannot
+     be cancelled without pausing first; a failed thought can only move to
+     pending; `complete` and `cancelled` have no outgoing transitions and are
+     refused outright. (This narrows today's `BumpPriority`, which looks a
+     thought up in any state; the immutability rule is enforced by the seam
+     rather than left to each caller.)
 
-5. **`Queue.InsertBetween(downstreamID string, newThought *Thought) error`
+6. **`Queue.InsertBetween(downstreamID string, newThought *Thought) error`
    composes an enqueue and a rewire in one critical section.** `newThought`
    is a stage to place between the upstream and `downstreamID`:
    - the upstream it is inserted after is `newThought.DependsOn` if the
@@ -148,7 +177,7 @@ the closure of `DependsOn` at render time.
    - `downstreamID`'s dependency set is then rewritten so every occurrence of
      the split upstream ids is replaced by `newThought.ID` (deduplicated),
      validated as a candidate edge set, and its state must be eligible
-     (decision 4). If the downstream does not depend on any of the split ids
+     (decision 5). If the downstream does not depend on any of the split ids
      there is nothing to insert between and the call is refused.
    Both records change under one `q.mu` hold, so no observer sees the
    half-graph (new stage queued, downstream still pointing at the old upstream).
@@ -159,50 +188,39 @@ the closure of `DependsOn` at render time.
    (decision 10). Whether it is also crash-atomic as a single store write is
    left open — persistence writes records independently (decision 8).
 
-6. **`Queue.Rework(id string, change ThoughtChange) error` is the content
-   seam, and it does not carry edges.** `ThoughtChange` holds the optional
-   content fields a pivot needs: `Prompt` (replace), `Context` (replace),
-   `ContextAppend` (append — the same operation as `AppendContext`), and
-   `Metadata` (merge, by the same rule as `MergeMetadata`, which refuses the
-   `origin` safety rail and, per decision 7, the queue-owned `implicit_dep`
-   tag). `DependsOn` is deliberately absent: edges have one writer
-   (`UpdateDependencies`) and one validator (decision 3), so a rework cannot
-   bypass the graph invariants by going through the content path. Eligibility
-   is decision 4's — a running thought's prompt is already in flight, so pause
-   first if it must be reworked. `MergeMetadata` and `AppendContext` keep
-   their existing signatures and behaviour; `Rework` is the one-call form of
-   the content fields.
-
 7. **Implicit creator dependencies are queue-owned and survive every rewire.**
    The effective dependency set is the explicit set plus the edge named by
-   `Metadata["implicit_dep"]`. `UpdateDependencies` replaces only the explicit
+   `Metadata["implicit_dep"]`. `DependsOn` edits replace only the explicit
    part: the queue re-adds the implicit creator edge, keeps the
    `implicit_dep` tag untouched, and validates the effective set through the
    same validator — so a rewire cannot drop a child's creator gate (NAVI-657)
    and a rewire cannot promote the implicit edge into a plan stage
    (`thought.Plan` keeps skipping it). `implicit_dep` is not writable through
-   the metadata merge or `Rework`, for the same reason `origin` is not: it is
+   the metadata merge or `Update`, for the same reason `origin` is not: it is
    the queue's tag, not a thought's field. (Today the key is a string literal
    in `thought/plan.go` and in `thoughts_create`'s handler and is not protected
    by `MergeMetadata`; NAVI-672 names it as a constant and protects it.)
 
 8. **A graph mutation is an evented, dirty-marked change — not a status
-   transition.** No `Transition` is taken: blockedness is derived (ADR 0015
-   decision 2) and stays derived. Under `q.mu` the mutation validates, writes
-   `DependsOn`, stamps `UpdatedAt`, and calls `markDirty` on each mutated
-   record; events are collected under the lock and emitted after releasing it,
-   because handlers re-enter the queue (`OnEvent` handlers call `GetThought`,
-   and emitting under `q.mu` deadlocks, NAVI-67). The new event is an additive
-   `EventKind`, **`EventGraphChanged`**, carrying the thought id and a detail
-   naming what changed (e.g. the new dependency set) — additive in the same
-   way `EventDeleted` was. It wakes the worker pool (`watchForWork` signals on
-   any queue event), lets the portal refresh a shape it is drawing, and gives
-   plan close its new signal (decision 9). Persistence is the dirty-set
-   flusher (NAVI-338 memory-first): a rewire is **not** on the synchronous
-   `syncSave` list (park checkpoint, adoption claim, delete), so its loss
-   window is the documented flush interval, and the `Recover`/reconcile
-   adoption path skips queue-known ids, so an in-memory rewrite is not
-   clobbered by a later store scan.
+   transition of its own.** A `depends_on` or content edit takes no
+   `Transition`: blockedness is derived from the edges (ADR 0015 decision 2)
+   and stays derived; a lifecycle action on the same seam goes through the
+   existing transition paths, which emit their own events (`EventPaused`,
+   `EventResumed`, `EventCancelled`, ...). Under `q.mu` the mutation validates,
+   writes the changed fields, stamps `UpdatedAt`, and calls `markDirty` on
+   each touched record; events are collected under the lock and emitted after
+   releasing it, because handlers re-enter the queue (`OnEvent` handlers call
+   `GetThought`, and emitting under `q.mu` deadlocks, NAVI-67). The new event
+   is an additive `EventKind`, **`EventGraphChanged`**, carrying the thought
+   id and a detail naming what changed (e.g. the new dependency set) —
+   additive in the same way `EventDeleted` was. It wakes the worker pool
+   (`watchForWork` signals on any queue event), lets the portal refresh a
+   shape it is drawing, and gives plan close its new signal (decision 9).
+   Persistence is the dirty-set flusher (NAVI-338 memory-first): an edit is
+   **not** on the synchronous `syncSave` list (park checkpoint, adoption
+   claim, delete), so its loss window is the documented flush interval, and
+   the `Recover`/reconcile adoption path skips queue-known ids, so an
+   in-memory edit is not clobbered by a later store scan.
 
 9. **Plan close re-evaluates when the graph changes (ADR 0016).** The plan is
    the dependency-connected component, so a rewire changes membership and
@@ -216,48 +234,71 @@ the closure of `DependsOn` at render time.
    `EventCompleted` firing at all, so the close listener signals its sweep on
    `EventGraphChanged` as well as on completion. The deterministic
    `verify-<planID>` id and `closeOne`'s existing-verification dedupe keep a
-   repeated signal from queueing a duplicate check, and decision 4's refusal of
-   terminal rewires keeps a plan that has already closed from changing shape.
+   repeated signal from queueing a duplicate check, and decision 5's
+   immutability of finished records means a completed or cancelled member's own
+   edges never move; a plan can still gain or lose non-finished members (a
+   rewire, or a reopened failed stage), which is what the re-close rule
+   handles.
 
-10. **`thoughts_update` carries `depends_on` and the rework fields, and the
-    navi reworks in steps across turns.** `tool/thoughts/thoughts.go`'s
-    `thoughts_update` schema (currently `additionalProperties: false`) gains:
-    `depends_on` (array of ids, **the full replacement explicit set**, `[]`
-    clears — the tool guides the model to read the thought first and pass
-    every dependency it should keep), `prompt` (replace), and `context`
-    (replace; `context_append` remains for appending). Each field maps to one
-    queue call — `UpdateDependencies`, `Rework` — and the handler does **not**
-    pre-validate dependencies itself: it surfaces the queue's error naming the
-    id and the rule, so the door rules live in one place. `InsertBetween` is
-    not exposed as a tool. The model performs a rework **stepwise**: pause or
-    leave the downstream, `thoughts_create` the new stage (getting its id),
-    then `thoughts_update` the downstream with the new `depends_on`, and
-    `thoughts_update` its prompt/context if the task changed. Each call is
-    independently valid, so the intermediate graph — new stage queued, edge
-    not yet moved — is a valid graph, and no multi-call transaction spans
-    turns. The tool's `Description`, `PromptSnippet` and `PromptGuidelines`
-    must be updated with the schema (today's description names only priority,
-    status, metadata and context), and `thoughts_create`'s chaining guideline
-    gains the edit path: when a stage turns out wrong, rewire it with
-    `thoughts_update` rather than cancelling and re-creating it.
+10. **`thoughts_update` carries every operational field, in single and batch
+    form, and the navi reworks in steps across turns.**
+    `tool/thoughts/thoughts.go`'s `thoughts_update` schema (currently
+    `additionalProperties: false`) gains: `depends_on` (array of ids, **the
+    full replacement explicit set**, `[]` clears — the tool guides the model
+    to read the thought first and pass every dependency it should keep),
+    `prompt` (replace), `context` (replace; `context_append` remains for
+    appending), and `retry` in the `status` enum (reopen a failed thought).
+    It also gains a **batch form**: either the existing single form (`id` plus
+    fields) or `updates`, an array of entries each carrying the same
+    per-thought fields (`id` required), with duplicate ids in one batch
+    refused — one call, one all-or-nothing queue mutation. `reason` keeps its
+    pairing with a pause action, per entry. The handler maps the call onto one
+    `Queue.Update` call (the single form is a one-entry batch, so the batch is
+    all-or-nothing) and does **not** pre-validate dependencies itself: it
+    surfaces the queue's error naming the id and the rule, so the door rules
+    live in one place. `InsertBetween` is not exposed as a tool. The model
+    performs a rework **stepwise**: `thoughts_create` the new stage (getting
+    its id), then `thoughts_update` — one entry or a batch — the downstream
+    thoughts with the new `depends_on`, `prompt`/context, and priority. Each
+    call is independently valid, so the intermediate graph — new stage queued,
+    edge not yet moved — is a valid graph, and a batch covers the
+    several-thought edits that name ids the model already holds. The tool's
+    `Description`, `PromptSnippet` and `PromptGuidelines` must be updated with
+    the schema (today's description names only priority, status, metadata and
+    context), and `thoughts_create`'s chaining guideline gains the edit path:
+    when a stage turns out wrong, rewire it with `thoughts_update` rather than
+    cancelling and re-creating it.
 
 ## Consequences
 
 - **A thought can pivot instead of cancelling.** The navi that discovers an
   over-long step or a missing stage can insert the stage, repoint the
-  downstream at it, and rework the downstream's prompt — keeping the thought's
+  downstream at it, and rewrite the downstream's prompt — keeping the thought's
   id, record, transcript, result and incoming edges, and without the
-  transitive failure cascade a cancellation would cause.
+  transitive failure cascade a cancellation would cause. A failed stage can be
+  fixed and reopened for the same reason.
+- **Every operational field is editable except a finished record.** `complete`
+  and `cancelled` thoughts are immutable; a failed thought can be edited and
+  reopened; a running thought's record can be corrected while the run in
+  flight is untouched (the worker owns its claim clone), with its edges
+  visible to dependents and plan close at once. The rule is enforced by the
+  seam, which narrows today's `BumpPriority` (it looks a thought up in any
+  state).
 - **The graph is no longer acyclic by construction at the door alone.** The
   cycle guard and id checks are now on the hot path for every rewire, not just
   for rows adopted from an external writer — one validator reused is a
   correctness requirement now, not tidiness.
+- **Batch editing adds a candidate-graph validation step.** Every entry in a
+  batch is checked against the graph as the batch would leave it, so a cycle
+  only the combination closes is caught; a rejected entry leaves every thought
+  unchanged, and observers never see a half-applied batch.
 - **Plan close now has two triggers** (completion and graph change) and one
   deterministic id; the dedupe and the sink-set comparison already make a
-  re-close safe, but a plan's shape can change after a check has run, so "the
-  plan" is a moving target up to the point a plan is left alone.
+  re-close safe, but a plan's shape can change while it is live — a member
+  rewired, a failed stage reopened — so "the plan" is a moving target up to
+  the point its records are finished.
 - **One new `EventKind` in the vocabulary** (`EventGraphChanged`, additive), and
-  a rewire emits after unlock like every other event. Observers that only
+  an edit emits after unlock like every other event. Observers that only
   listen for completion will not see a pure rewire.
 - **There is no history of what the edges were.** A rewire moves `UpdatedAt`
   and fires an event; the old `DependsOn` is not recorded, so "what did this
@@ -276,18 +317,33 @@ the closure of `DependsOn` at render time.
   anything naming the id now names a cancelled record — and cascades: a
   cancellation fails pending dependents transitively (ADR 0015 decision 4), so
   replacing one stage can fail a branch.
-- **One atomic rework call from the model** (a `thoughts_rework` that creates
-  the stage, rewires, and rewrites prompts in one call). Rejected as the
-  surface: the second step depends on the id the first step returned, so a
-  single structured call cannot name it without the runtime synthesizing the
-  insertion; a stepwise sequence is also a valid graph at every intermediate
-  point, which is what a plan under concurrent workers needs. `InsertBetween`
-  exists for in-process callers that want the composite under one lock.
+- **One atomic model call that also creates the stage** (a `thoughts_rework`
+  that inserts and rewrites prompts in one step). Rejected as the surface: the
+  second step needs the id the first returned, so a single structured call
+  cannot name it without the runtime synthesizing the insertion; the tool is
+  stepwise with a **batch** update for edits among thoughts whose ids the
+  model already holds. `InsertBetween` exists for in-process callers that want
+  the composite under one lock.
+- **A separate content-rework call (`Rework`, `ThoughtChange`).** Rejected: a
+  second update surface for prompt, context and metadata would duplicate the
+  partial-update semantics, the lock discipline and the validation surface;
+  content fields belong on the one update seam, whose `depends_on` path stays
+  the validated dependency path.
 - **A separate graph-mutation tool** (e.g. `thoughts_depends`). Rejected: the
   model already reaches for `thoughts_update` to reshape a thought; a second
   tool would duplicate the partial-update semantics, the id lookup and the
   validation surface, and the core-skill prompt budget is tight. `depends_on`
   belongs in the tool that edits a thought.
+- **Restrict mutation to `pending`/`paused` and refuse `running`/terminal
+  thoughts.** Rejected: the record is not the run in flight, and refusing a
+  running or failed thought's edit forces the lossy cancel+recreate exactly
+  where a correction is most urgent — a stage that is running long or failing.
+  Only `complete` and `cancelled` records are immutable.
+- **One-by-one updates with no batch surface.** Rejected: a rework touching
+  several thoughts would leave half-applied intermediate graphs visible and
+  could not express a rewire whose validity depends on more than one thought
+  moving; the batch is validated against the candidate graph and applied
+  under one lock.
 - **Leave the edges creation-only (ADR 0015 decision 6).** Rejected now that a
   real plan has needed the edit: the discovery is made by the thought doing the
   work, and its only remaining move is the lossy cancel+recreate above.
@@ -295,33 +351,24 @@ the closure of `DependsOn` at render time.
   graph checks). Rejected: the graph is the queue's invariant; an unchecked
   write makes self-dependencies and cycles reachable and makes the adoption-only
   cycle guard pointless. Validation must run in the same lock as the write.
-- **Carry `depends_on` through `Rework`.** Rejected for this decision: one
-  writer of the edge set and one validator; a content rework that could also
-  rewrite edges would have to reimplement or re-order the graph checks.
 
 ## Open questions
 
-1. **Which states may be rewired, and whether a terminal thought is ever
-   editable.** The decision fixes `pending` and `paused` as eligible and
-   refuses `running` and terminal (`complete`/`cancelled`) thoughts; whether a
-   terminal thought's edges should ever be correctable (a record fix), and
-   whether a running thought's `DependsOn` may be rewritten purely for
-   accuracy, is deferred.
-2. **Atomic vs stepwise, and transaction semantics.** The tool surface is
-   deliberately stepwise across turns and `InsertBetween` is atomic only within
-   the queue's lock; whether the tool should also offer a single atomic rework
-   call, and whether `InsertBetween` must be crash-atomic as one store write
-   rather than two dirty-marked records persisted by the flusher, is deferred.
-3. **How the TUI DAG reacts to a runtime shape change.** The chain grid
-   (ADR 0049, NAVI-658/659) reads `DependsOn` at render time; whether a
-   mid-run rewire should animate, invalidate a cursor sitting on a node whose
-   edges just moved, or keep a tile stable while its shape changes, is
-   deferred to the TUI work once the event exists.
-4. **`Rework`'s field set: prompt/context or dependencies.** The decision gives
-   `Rework` the content fields (prompt, context, metadata) and keeps
-   `depends_on` on `UpdateDependencies`; whether `Rework` should also carry
-   `depends_on` (one call for content and edges), or be a dependencies-only
-   alias, is deferred to implementation when the tool surface settles.
+1. **Batch and insert-between durability across a crash.** The queue seam is
+   all-or-nothing within the lock and the tool surface is stepwise across
+   turns, so no transaction spans turns; whether a batch or `InsertBetween`
+   must also be crash-atomic as one store write rather than several
+   dirty-marked records persisted independently by the flusher, is deferred.
+2. **TUI DAG presentation of a shape change.** The requirement is settled — the
+   chain grid (ADR 0049, NAVI-658/659) refreshes on `EventGraphChanged` — and
+   an animation is optional polish: whether to animate the transition, and how
+   a cursor or a tile behaves across an in-flight redraw, is left to the TUI
+   work.
+3. **Whether a rewire leaves a history.** A rewire moves `UpdatedAt` and fires
+   `EventGraphChanged`; the previous `DependsOn` is not recorded, so "what did
+   this stage wait on before?" is answerable only from the transcript of the
+   tool call that changed it. Whether the queue should keep the prior edge set
+   is open.
 
 ## Related
 
