@@ -800,3 +800,205 @@ func TestDeleteAwaitingConversation(t *testing.T) {
 		t.Fatalf("delete ack = %+v, want prior status awaiting_input", deleted)
 	}
 }
+
+// conversationPreemptSetup runs a lower-priority victim, lets a foreground
+// conversation preempt it, parks the victim as a preemption victim, and
+// claims the conversation so it is running.
+func conversationPreemptSetup(t *testing.T) (*Queue, *routeRecorder) {
+	t.Helper()
+	q, err := NewQueue(Config{MaxConcurrent: 1, SlotExhaustion: PolicyQueue, ReconcileInterval: -1}, NewMemoryStore())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Enqueue(newThought("victim", 4)); err != nil {
+		t.Fatal(err)
+	}
+	if claimed := claimOne(t, q); claimed.ID != "victim" {
+		t.Fatalf("claimed %q, want victim", claimed.ID)
+	}
+	if err := q.Enqueue(conversationThought("conv", 1)); err != nil {
+		t.Fatal(err)
+	}
+	// The conversation strictly outranks the victim (p1 < p4), so its arrival
+	// preempts the victim; the victim yields and the worker parks it with its
+	// checkpoint and the handoff floor.
+	if err := q.ParkWithHandoff("victim", []byte("cp"), ParkPreempted); err != nil {
+		t.Fatalf("park victim: %v", err)
+	}
+	if claimed := claimOne(t, q); claimed.ID != "conv" {
+		t.Fatalf("claimed %q, want conv", claimed.ID)
+	}
+	victim, err := q.GetThought("victim")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if victim.Status != ThoughtPaused || victim.PreemptedBy != "conv" || !victim.IsPreemptionPark() {
+		t.Fatalf("victim not a preemption park of conv: %+v", victim)
+	}
+	rec := &routeRecorder{}
+	q.OnEvent(rec.record)
+	return q, rec
+}
+
+// TestAwaitingInputReleasesPreemptionVictims: resting in awaiting_input with
+// no unconsumed input opens the queue back up — the conversation gives up its
+// preemption hold and its parked victim resumes to pending and is claimable.
+func TestAwaitingInputReleasesPreemptionVictims(t *testing.T) {
+	q, rec := conversationPreemptSetup(t)
+
+	if err := q.EndTurn("conv", "turn 1"); err != nil {
+		t.Fatalf("EndTurn: %v", err)
+	}
+	parent, err := q.GetThought("conv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parent.Status != ThoughtAwaitingInput {
+		t.Fatalf("conversation status = %q, want awaiting_input", parent.Status)
+	}
+
+	victim, err := q.GetThought("victim")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if victim.Status != ThoughtPending {
+		t.Fatalf("victim status = %q, want pending after the preemptor rests in awaiting_input", victim.Status)
+	}
+	if victim.PreemptedBy != "" || victim.ParkReason != "" {
+		t.Fatalf("release edge not cleared: PreemptedBy=%q ParkReason=%q", victim.PreemptedBy, victim.ParkReason)
+	}
+
+	var sawAwaiting, sawVictimResumed bool
+	for _, ev := range rec.allEvents() {
+		switch {
+		case ev.Kind == EventAwaitingInput && ev.ThoughtID == "conv":
+			sawAwaiting = true
+		case ev.Kind == EventResumed && ev.ThoughtID == "victim":
+			sawVictimResumed = true
+		}
+	}
+	if !sawAwaiting {
+		t.Error("turn end did not emit EventAwaitingInput for the conversation")
+	}
+	if !sawVictimResumed {
+		t.Error("releasing the victim did not emit EventResumed for it")
+	}
+
+	// The victim is claimable again (the awaited conversation is dormant).
+	claimed := claimOne(t, q)
+	if claimed.ID != "victim" {
+		t.Fatalf("claimed %q, want the resumed victim", claimed.ID)
+	}
+	if string(claimed.Checkpoint) != "cp" {
+		t.Fatalf("checkpoint lost on release: %q", claimed.Checkpoint)
+	}
+}
+
+// TestAutoContinueKeepsPreemptionVictimsParked: the auto-continue path (turn
+// ends with unconsumed input → pending) keeps the conversation's preemption
+// hold — victims stay parked until the conversation completes.
+func TestAutoContinueKeepsPreemptionVictimsParked(t *testing.T) {
+	q, _ := conversationPreemptSetup(t)
+
+	if err := q.RouteMessage("conv", "more work"); err != nil {
+		t.Fatalf("RouteMessage mid-run: %v", err)
+	}
+	if err := q.EndTurn("conv", "turn 1"); err != nil {
+		t.Fatalf("EndTurn: %v", err)
+	}
+	parent, err := q.GetThought("conv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parent.Status != ThoughtPending {
+		t.Fatalf("conversation status = %q, want pending (auto-continue)", parent.Status)
+	}
+
+	victim, err := q.GetThought("victim")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if victim.Status != ThoughtPaused {
+		t.Fatalf("victim status = %q, want paused (auto-continue keeps the preemption hold)", victim.Status)
+	}
+	if victim.PreemptedBy != "conv" {
+		t.Fatalf("release edge cleared on auto-continue: PreemptedBy=%q", victim.PreemptedBy)
+	}
+
+	// Claiming returns the conversation, not the victim; completing the
+	// conversation releases the victim as any preemptor's terminal state does.
+	if claimed := claimOne(t, q); claimed.ID != "conv" {
+		t.Fatalf("claimed %q, want conv", claimed.ID)
+	}
+	if err := q.Complete("conv", "done"); err != nil {
+		t.Fatal(err)
+	}
+	victim, err = q.GetThought("victim")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if victim.Status != ThoughtPending {
+		t.Fatalf("victim status after preemptor completed = %q, want pending", victim.Status)
+	}
+}
+
+// TestAwaitingConversationKeepsDependentsBlocked: an awaiting conversation is
+// not complete, so its children stay blocked behind it until it finishes.
+func TestAwaitingConversationKeepsDependentsBlocked(t *testing.T) {
+	q, err := NewQueue(Config{MaxConcurrent: 1, SlotExhaustion: PolicyQueue, ReconcileInterval: -1}, NewMemoryStore())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Enqueue(conversationThought("conv", 4)); err != nil {
+		t.Fatal(err)
+	}
+	claimOne(t, q)
+	child := &Thought{
+		ID:        "child",
+		Prompt:    "follow-up",
+		Priority:  4,
+		Status:    ThoughtPending,
+		DependsOn: []string{"conv"},
+	}
+	if err := q.Enqueue(child); err != nil {
+		t.Fatalf("Enqueue child: %v", err)
+	}
+
+	if err := q.EndTurn("conv", "answer"); err != nil {
+		t.Fatalf("EndTurn: %v", err)
+	}
+	parent, err := q.GetThought("conv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parent.Status != ThoughtAwaitingInput {
+		t.Fatalf("parent status = %q, want awaiting_input", parent.Status)
+	}
+	gotChild, err := q.GetThought("child")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotChild.Status != ThoughtPending {
+		t.Fatalf("child status = %q, want pending (blocked, not failed)", gotChild.Status)
+	}
+	if t1, ok := q.Dequeue(); ok {
+		t.Fatalf("child claimed while its parent is awaiting_input: %+v", t1)
+	}
+
+	// The parent's completion is what releases the edge, not its dormancy.
+	if err := q.Respond("conv", "closing"); err != nil {
+		t.Fatal(err)
+	}
+	if claimed := claimOne(t, q); claimed.ID != "conv" {
+		t.Fatalf("claimed %q, want conv", claimed.ID)
+	}
+	if t1, ok := q.Dequeue(); ok {
+		t.Fatalf("child claimed while its parent is still running: %+v", t1)
+	}
+	if err := q.Complete("conv", "done"); err != nil {
+		t.Fatal(err)
+	}
+	if claimed := claimOne(t, q); claimed.ID != "child" {
+		t.Fatalf("claimed %q, want child after parent completed", claimed.ID)
+	}
+}
