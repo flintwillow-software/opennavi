@@ -106,7 +106,7 @@ are sized so they can be implemented from this record.
    - `running → awaiting_input` — the turn finished and the conversation has
      nothing to do until the user speaks;
    - `awaiting_input → pending` — a message arrives (`Respond`);
-   - `awaiting_input → complete` — the conversation is closed
+   - `awaiting_input → complete` — the conversation is closed by a portal
      (`CloseAwaiting`).
 
    `awaiting_input` is deliberately **outside the paused/reconcile path**. It
@@ -122,7 +122,9 @@ are sized so they can be implemented from this record.
    A conversation that is waiting for the user holds no capacity and is not
    claimed by a worker. **Only actively processing foreground thoughts are
    bounded** (by `ForegroundSlots`); waiting conversations cost a durable
-   record and their context, not a slot.
+   record and their context, not a slot, and they remain in `awaiting_input`
+   until a portal explicitly ends them (decision 10) — **no runtime mechanism
+   auto-closes them**.
 
 4. **Concurrency is the existing pair, folded.** Overall concurrency is
    `MaxConcurrent`; interactive concurrency is `ForegroundSlots`, reserved
@@ -160,6 +162,16 @@ are sized so they can be implemented from this record.
    runner return is no longer unconditionally `Complete`: for a conversation
    it is the turn-end decision between `pending` and `awaiting_input`.
 
+   **Entering `awaiting_input` releases the conversation's parked preemption
+   victims.** A conversation that preempted lower-priority work and then
+   parked in `awaiting_input` is no longer running, holds no slot, and has
+   nothing left to wait for, so the queue opens back up: the transfer uses
+   the same `resumeVictimsOf(id)` release that `Complete` and `Fail` perform
+   (ADR 0035 decision 7). **Its children stay blocked behind it**: the
+   implicit creator edge (and any `DependsOn` edge) is satisfied only by
+   `complete`, so a dependent of a conversation waits until the conversation
+   is closed, not merely until it is waiting for the user.
+
 6. **Waking a conversation is `Queue.Respond(id, msg)`.** It validates that
    the thought is in `awaiting_input`, appends `msg` to `Context`, and
    transitions the thought to `pending`. It takes **no priority parameter in
@@ -171,6 +183,11 @@ are sized so they can be implemented from this record.
    (`EventMessageRouted` or equivalent) so portals observe the wake. Portal
    input to a conversation calls `Respond()` rather than `Enqueue`.
 
+   **`awaiting_input` confers no priority protection.** A woken conversation
+   re-enters `pending` and is scheduled by the regular priority rules — it is
+   not promoted and does not jump the queue; anything more urgent that
+   arrived while it waited goes first.
+
 7. **A strictly-higher-priority non-foreground thought may preempt a
    lower-priority foreground thought.** This relaxes the `preemptCandidate`
    guard that refuses to pick a foreground-slot victim for a non-foreground
@@ -180,8 +197,9 @@ are sized so they can be implemented from this record.
    (numerically more urgent) only, equal priority never preempts, p0 cancels
    and p1+ steers, the victim parks with its checkpoint and the runtime
    handoff floor, and it is auto-resumed when the preemptor reaches a terminal
-   state. An `awaiting_input` conversation is never a preemption victim: it
-   holds no slot and is not in `q.running`.
+   state **or parks in `awaiting_input`** (decision 5). An `awaiting_input`
+   conversation is never a preemption victim: it holds no slot and is not in
+   `q.running`.
 
    The exemption is narrow and belongs on the claim path, not in
    `findSlotFor`: today `preempt()` only marks the victim and frees the slot
@@ -210,30 +228,27 @@ are sized so they can be implemented from this record.
    with no conversation role; the marker is the difference, not a new type or
    slot class.
 
-10. **Closing a conversation: explicit end and the idle sweep, and never
-    `cancelled`.** A conversation is closed by one of two explicit paths:
+10. **Closing a conversation: an explicit portal end, and never
+    `cancelled`.** A conversation is ended only by an **explicit end from a
+    portal** — closing the chat or marking the conversation complete is a
+    portal action, and portals bind to that close action. **There is no
+    agent-callable end-conversation tool**: the navi must not be able to
+    prematurely close out a chat; only a human-facing portal ends a
+    conversation. There is **no idle sweep and no auto-close**: a conversation
+    sits in `awaiting_input` until a portal explicitly closes it.
 
-    - **explicit end** — a portal session-close hook, plus an agent-callable
-      tool so a foreground conversation can end itself (for example when a
-      principal is acting outside its bounds);
-    - **the idle sweep** — a conversation that has sat in `awaiting_input`
-      past the idle threshold is closed by the runtime.
-
-    Both paths transition the thought to **`complete`**, which fires the
-    normal post-thought pipeline: planclose (ADR 0016), cleanup (ADR 0039),
-    and attribution (ADR 0027), and the object surface observes a normal
-    completion. A conversation is **never `cancelled`** — it is parked/idle,
-    and both paths clean it up as finished work, not as dead work.
+    Closing transitions the thought to **`complete`**, which fires the normal
+    post-thought pipeline: planclose (ADR 0016), cleanup (ADR 0039), and
+    attribution (ADR 0027), and the object surface observes a normal
+    completion. A conversation is **never `cancelled`** — it is waiting, and
+    an explicit close finishes it as completed work, not as dead work.
 
     The queue method is `CloseAwaiting(id)`: validate that the thought is in
     `awaiting_input`, transition it to `complete`, `markDirty`, and emit
-    `EventCompleted`; stamp metadata `closed_by=idle_sweep` on the sweep path
-    (and the request's own source on explicit end) so the record says why the
-    conversation ended. **The idle sweep is a pass inside the existing
-    `reconcileOnce` tick** (`thought/reconcile.go`) — no new daemon, no new
-    goroutine. `CloseAwaiting` requires the awaiting state, so it cannot
-    tear down a running turn; ending a running conversation is deferred (see
-    Open questions).
+    `EventCompleted`; stamp metadata `closed_by` with its source (the portal)
+    so the record says how the conversation ended. `CloseAwaiting` requires
+    the awaiting state, so it cannot tear down a running turn; ending a
+    running conversation is deferred (see Open questions).
 
 11. **Naming: *foreground thoughts*, not *chat thoughts*.** The primitive is
     the foreground lane with a conversation role; "chat thought" would name a
@@ -245,10 +260,18 @@ are sized so they can be implemented from this record.
     a message to an awaiting conversation through `Respond()` rather than
     `Enqueue`, and offers an explicit end gesture. `awaiting_input` joins the
     thought status enum in `navi/objecttypes.go` and the TUI filter, so
-    `object.Query.Filter` can select awaiting conversations. The architecture
-    narrative (`docs/architecture/runtime.md`'s status list and thought-system
-    section) is updated to match by the docs work that accompanies this
-    feature.
+    `object.Query.Filter` can select awaiting conversations. `awaiting_input`
+    thoughts also **appear in the thought-queue DAG** with their own state,
+    not collapsed into `paused`, so the queue's shape still shows a waiting
+    conversation in the tree. The architecture narrative
+    (`docs/architecture/runtime.md`'s status list and thought-system section)
+    is updated to match by the docs work that accompanies this feature.
+
+    **UX note:** a chat can be an object like a thought — a user opens a chat
+    or sends a message, and the navi opens a foreground thought to respond;
+    the chat view is that thought's transcript, its state in the DAG says
+    whether it is running, waiting for the user, or complete, and closing the
+    chat ends it (decision 10).
 
 ## Consequences
 
@@ -259,15 +282,33 @@ are sized so they can be implemented from this record.
 - **Parked conversations are free capacity but not free storage.** Because
   `awaiting_input` holds no slot and is unbounded, a navi can have many
   waiting conversations without serialising them behind `ForegroundSlots`.
-  The cost is in durable rows and their context: the idle sweep is what bounds
-  it, which makes the sweep load-bearing rather than housekeeping.
+  The cost is in durable rows and their context, and **no automatic close
+  bounds it**: awaiting conversations persist until a portal explicitly ends
+  them. The operator accepts that awaiting conversations persist until
+  explicitly closed — the user (through a portal) is the only thing that
+  ends a chat.
 - **A conversation outlives the bounded-thought premise of ADR 0013 decision
   1.** A thought is supposed to be short-lived and bounded; a conversation is
   deliberately long-lived. The design keeps the premise honest by parking
-  between turns (no slot held, nothing running) and closing idle conversation
-  through the normal `complete` pipeline. A conversation that never idles and
-  never ends accumulates context until it is ended — the idle sweep is the
-  escape hatch.
+  between turns (no slot held, nothing running) and closing through the normal
+  `complete` pipeline. There is no idle sweep as an escape hatch: a
+  conversation accumulates context until a portal closes it, and that is
+  accepted by ruling.
+- **Entering `awaiting_input` opens the queue back up.** A conversation that
+  preempted lower-priority work releases its parked preemption victims when
+  it parks in `awaiting_input`, so a waiting chat does not hold the queue
+  blocked behind a thought that is not running. Its **children stay blocked**
+  behind it until it completes: the implicit creator edge is kept, so a
+  dependent cannot start while its parent conversation merely waits for the
+  user.
+- **Awaiting has no priority protection.** A woken conversation re-enters
+  `pending` at its own priority and follows the regular priority rules; being
+  interrupted and waiting does not promote it, and anything more urgent goes
+  first.
+- **Only a portal can end a chat.** There is no agent-callable
+  end-conversation tool, so the navi cannot prematurely close out a chat; an
+  explicit end is a human-facing portal action and records `closed_by`. That
+  is a deliberate constraint on the navi's authority over the conversation.
 - **Foreground work can now be interrupted by urgent non-foreground work.**
   Previously a foreground thought on a foreground slot was protected from
   preemption by any non-foreground thought; now a strictly higher priority
@@ -280,8 +321,8 @@ are sized so they can be implemented from this record.
   interactive capacity and the reservation is gone.
 - **The status surface grows, and every status-mapping switch must know it.**
   A new status touches the transition matrix, `recover`, `reconcileOnce`,
-  the object enum, the portal filter, and the TUI's state rendering. The
-  existing `default` branches that treat unknown statuses as crash-artifact
+  the object enum, the portal filter, the DAG, and the TUI's state rendering.
+  The existing `default` branches that treat unknown statuses as crash-artifact
   `running` rows are the sharp edge: they are fine for a crash artifact and
   wrong for a deliberately parked conversation, so each gets an explicit
   case.
@@ -291,8 +332,8 @@ are sized so they can be implemented from this record.
   not only to the queue.
 - **Only one new runtime knob.** `foreground_slots` joins `ThoughtQueueConfig`
   and `applyQueueConfig`; `Respond`, `CloseAwaiting`, the status, and the
-  role are queue/thought API additions, and the explicit-end tool and portal
-  hook are the only new surfaces.
+  role are queue/thought API additions, and the portal close hook is the only
+  new surface.
 
 ## Alternatives considered
 
@@ -310,37 +351,43 @@ are sized so they can be implemented from this record.
   keeps one concurrency model.
 - **Cap the number of parked/awaiting conversations.** Rejected and out of
   scope: awaiting conversations hold no slot, so slot capacity does not bound
-  them; the idle sweep (time), not a cap, is the bound.
+  them, and there is no cap or automatic close — they persist until a portal
+  explicitly ends them.
+- **An idle sweep / auto-close for awaiting conversations.** Rejected by
+  ruling: an `awaiting_input` conversation stays in that state until the user
+  explicitly closes it; nothing in the runtime closes a chat on a timer.
+- **An agent-callable end-conversation tool.** Rejected by ruling: the navi
+  must not be able to prematurely close out a chat; ending a conversation is
+  bound to a portal action only.
 - **Cancel on close.** Rejected: `cancelled` fails dependents and skips the
   post-thought pipeline; `complete` fires planclose, cleanup, and attribution,
   which a finished conversation should have. The reason it ended is metadata
   (`closed_by`), not a terminal status.
-- **A new daemon or ticker for the idle sweep.** Rejected: `reconcileOnce`
-  already runs every `ReconcileInterval`; the sweep is a pass within it.
 - **Preserve the foreground-slot preemption guard and let a conversation
   wait out its preemptor.** Rejected: a p0 outage should not be blocked by an
   interactive thought, and the reserved slot is a reservation against
   backlog, not a guarantee against strictly more urgent work.
+- **Hold the conversation's parked preemption victims until it completes.**
+  Rejected: once the conversation is in `awaiting_input` it holds no slot
+  and is not running, so holding the queue closed behind it would let a
+  waiting chat starve work; victims are released on entering
+  `awaiting_input`, while the conversation's children remain blocked behind
+  it.
 - **Close a running conversation by cancelling it.** Rejected: a running turn
   has in-flight work and no `CloseAwaiting` state to validate; what explicit
   end does mid-turn is deferred rather than answered by cancellation.
 
 ## Open questions
 
-1. **The idle-sweep threshold.** How long may a conversation sit in
-   `awaiting_input` before the sweep closes it, what it is measured from (last
-   turn end, last `UpdatedAt`, last user message), and whether it is
-   configurable (runtime config beside `foreground_slots`, per-navi option, or
-   a compiled default). Also whether the idle clock pauses across downtime.
-2. **The agent-callable end-conversation tool.** Its name, its policy and who
-   may call it (only the conversation itself, an operator principal, or any
-   principal with the tool granted), and whether a stated reason is recorded
-   and where (metadata alongside `closed_by`, or a dedicated field).
-3. **Explicit end while a conversation is running.** Whether an end request
+1. **Whether ending requires a stated reason — and where it is recorded.**
+   A portal-bound end may optionally state why the conversation was closed;
+   whether a reason is required, and whether it lands in metadata alongside
+   `closed_by` or in a dedicated field, is undecided.
+2. **Explicit end while a conversation is running.** Whether an end request
    during a turn is refused until the thought is `awaiting_input`, recorded
    and honoured at the turn boundary (as unconsumed input is), or handled as
    a dedicated turn-end outcome.
-4. **Preemption priority for foreground work.** Whether a foreground
+3. **Preemption priority for foreground work.** Whether a foreground
    conversation that is repeatedly preempted by non-foreground arrivals needs
    any protection beyond the slot reservation (related to ADR 0035's plan
    starvation question), or whether the strict-priority rule should hold
@@ -349,7 +396,7 @@ are sized so they can be implemented from this record.
 ## Related
 
 - [ADR 0013](./0013-the-thought-queue-is-the-context-mechanism.md) — the thought queue is the context mechanism; bounded thoughts and deferral
-- [ADR 0015](./0015-thought-dependencies-order-a-plan.md) — dependencies order a plan; a paused dependency blocks its chain
+- [ADR 0015](./0015-thought-dependencies-order-a-plan.md) — dependencies order a plan; a paused dependency blocks its chain (as does an awaiting conversation for its children)
 - [ADR 0016](./0016-a-plan-closes-with-a-verification-thought.md) — a plan closes with a verification thought (the `complete` pipeline)
 - [ADR 0035](./0035-priority-classes-and-strict-preemption.md) — priority is urgency, strict preemption, and automatic resumption
 - [ADR 0038](./0038-the-portal-tui-is-a-richer-client.md) — the portal TUI as a richer client
