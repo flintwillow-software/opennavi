@@ -907,6 +907,13 @@ func (q *Queue) Complete(id string, result string) error {
 // racing the turn-end boundary is never lost: either it is seen by this
 // decision (→ pending) or it arrives after the transition (RouteMessage wakes
 // the awaiting conversation).
+//
+// Entering awaiting_input with no unconsumed input opens the queue back up:
+// the conversation gives up its preemption hold, so preemption-parked victims
+// (PreemptedBy == this thought) are resumed like any finished preemptor's. An
+// auto-continue (unconsumed input → pending) does NOT release them — the
+// conversation is still continuing its work. Dependents stay blocked: an
+// awaiting conversation is not complete.
 func (q *Queue) EndTurn(id string, result string) error {
 	q.mu.Lock()
 	t, idx := q.findRunning(id)
@@ -955,6 +962,11 @@ func (q *Queue) EndTurn(id string, result string) error {
 	} else {
 		q.awaiting = append(q.awaiting, t)
 		collect(&evts, EventAwaitingInput, id, "")
+		// Resting in awaiting_input releases the conversation's preemption
+		// hold: parked victims resume to pending (and their EventResumed
+		// also wakes the pool), while dependents remain blocked because
+		// the conversation is not complete.
+		q.resumeVictimsOf(id, &evts)
 	}
 	// NAVI-338: dirty mark.
 	q.markDirty(t)
