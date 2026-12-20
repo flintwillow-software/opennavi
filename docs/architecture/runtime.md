@@ -1,7 +1,7 @@
 ---
 status: draft
 created: '2026-09-24'
-updated: '2026-09-30'
+updated: '2026-12-20'
 tags:
   - architecture
   - runtime
@@ -72,7 +72,7 @@ type Thought struct {
     Result       string      // completion message (empty until complete)
     Metadata     map[string]string
     Priority     int
-    Status       ThoughtStatus // pending | running | paused | complete | failed | cancelled
+    Status       ThoughtStatus // pending | running | paused | awaiting_input | complete | failed | cancelled
     Provider, Model string   // per-thought overrides (ADR 0009)
     Mode         string      // capability profile (ADR 0007)
     Skills       []string    // compiled-in skills to load (ADR 0013)
@@ -92,21 +92,33 @@ store carries a `mode` column) and consumed by the runner, which resolves
 the tool surface, permission ceiling, and optional model from it; an
 empty mode selects the navi's default surface.
 
+A **conversation** is a foreground thought: `Foreground: true` (which `Enqueue`
+normalizes for any thought carrying `Metadata[MetadataRole] = RoleConversation`,
+`Thought.IsConversation()`) plus the `awaiting_input` lifecycle state — the
+interactive lane, not a separate chat type or slot class. See
+[Foreground thoughts](#foreground-thoughts).
+
 Handle API exposed as `n.Thoughts`:
 
 | Operation | Purpose |
 |---|---|
 | `Enqueue(t)` | Schedule a thought (durable; deferral rides the thought) |
 | `GetThought(id)` / `GetThoughts()` | Inspect the queue (copies) |
-| `RouteMessage(id, msg)` | Lifecycle-aware delivery: queued → append, running → steer, paused → resume, terminal → reject |
+| `RouteMessage(id, msg)` | Lifecycle-aware delivery: queued → append, running → steer (a running conversation → Context append + unconsumed input), paused → resume, awaiting_input → respond, terminal → reject |
+| `Respond(id, msg)` | Wake an awaiting conversation: append `msg` to `Context`, `awaiting_input → pending` at the thought's own priority, emit the wake and delivery ack (`path respond`) |
+| `CloseAwaiting(id, source)` | Explicit portal end of an awaiting conversation: `awaiting_input → complete` (never `cancelled`), stamp `closed_by = source`, emit `EventCompleted` (detail `closed`) |
 | `Transcript(id, after, limit)` | Read a thought's conversation, live and historical, bounded by cursor + limit ([ADR 0011](../adr/0011-persistence-is-a-datastore-component.md)) |
 | `OnEvent(fn)` | Observe queue events (portal/connector fanout) |
-| `Pause` / `Resume` / `Cancel` / `Retry` / `BumpPriority` | Control |
+| `Pause` / `Resume` / `Cancel` / `Retry` / `BumpPriority` | Control (`Cancel` refuses a running thought — pause first — and refuses an `awaiting_input` conversation: close it instead) |
 | `Complete(id, result)` / `Fail(id, detail)` | Report a thought's outcome |
 
 Semantics preserved from today's queue: priority scheduling, slot management,
 preemption, foreground reservation, crash recovery, park-with-checkpoint, and
-memory-first persistence with a dirty-set flusher.
+memory-first persistence with a dirty-set flusher. `Respond`,
+`CloseAwaiting`, and `EndTurn` live on the concrete `*thought.Queue` the navi
+holds (`n.Thoughts`); the component-facing `thought.ThoughtSystem` interface
+carries the rest, and portals reach the two conversation operations through
+the object surface's declared `respond` and `end` actions.
 
 **Doors and granularity.** Connector messages are thought-per-message (discrete,
 schedulable work). Portals attach/steer existing thoughts or schedule new ones.
@@ -119,6 +131,272 @@ constructed with `cron.WithStateStore(db)`, tick state persists
 (`last_fired`/`fire_count`) and a tick that came due while the navi was down is
 coalesced into one thought at `Start`; without it the connector keeps state in
 memory only and a missed tick is skipped (NAVI-358).
+
+## Foreground thoughts
+
+The foreground lane is the interactive lane: a **conversation is a foreground
+thought** ([ADR 0050](../adr/0050-foreground-thoughts.md)). It is the same
+`Foreground` class the TUI already tags on enqueue, the same slot pool, and the
+same priority and preemption rules as every other thought — no new slot class
+and no separate chat concurrency knob. The role marker
+`Metadata[MetadataRole] = RoleConversation` (`IsConversation()`) is the
+difference between a conversation and a one-shot foreground thought; `Enqueue`
+normalizes a conversation to `Foreground: true`, so the interactive lane
+follows from the marker however the thought was built.
+
+`awaiting_input` joins `ThoughtStatus` and the transition matrix with exactly
+three moves:
+
+- `running → awaiting_input` — the turn finished with no unconsumed input and
+  there is nothing to do until the user speaks;
+- `awaiting_input → pending` — a message arrives (`Respond`);
+- `awaiting_input → complete` — a portal explicitly ends the conversation
+  (`CloseAwaiting`).
+
+`awaiting_input` is deliberately **outside the paused/park path**. It is not a
+`ParkReason`, carries no checkpoint or park reason, and is never auto-resumed:
+a preempted paused thought is released automatically, but a conversation
+waiting for the user has nothing to run until they speak. **`awaiting_input`
+holds no slot**: the slot is released when the conversation leaves `running`
+(as `paused` does), the state is non-claimable (`Dequeue` walks only
+`q.pending`), and the number of waiting conversations is unbounded — they cost
+a durable row and their context, not a slot. Only actively processing
+foreground thoughts are bounded by `ForegroundSlots`.
+
+```
+                         enqueue: Metadata[role] = conversation
+                                 → Foreground: true
+                                        │
+                                        ▼
+                                  ┌───────────┐
+  Respond(id, msg) ─────────────▶ │  pending  │
+  (wake at the thought's own      └─────┬─────┘
+   priority, no promotion,              │ claim (a slot is free, or a
+   no priority protection)              │ preemption freed one)
+                                        ▼
+                                  ┌───────────┐
+                                  │  running  │
+                                  └─────┬─────┘
+                                        │ turn returns — EndTurn
+                     ┌──────────────────┴───────────────────┐
+         no unconsumed input              unconsumed input arrived mid-turn
+                     │                  (appended to Context; auto-continue)
+                     ▼                                    │
+             ┌────────────────┐                           │
+             │ awaiting_input │                           ▼
+             │ dormant —      │                    back to pending
+             │ holds no slot  │                    EventResumed detail
+             └───────┬────────┘                    "auto-continued"
+                     │
+                     │ CloseAwaiting(id, source)
+                     │ explicit portal end — never cancelled
+                     ▼
+               ┌───────────┐
+               │ complete  │  closed_by = source
+               └───────────┘  EventCompleted, detail "closed"
+
+  No idle sweep: an awaiting_input conversation stays dormant until a portal
+  calls Respond (wake) or CloseAwaiting (end). No timer, no reconcile pass,
+  and no agent-callable end tool — the user, through a portal, is the only
+  thing that ends a chat. Cancel refuses awaiting_input.
+```
+
+- **The turn-end decision is `Queue.EndTurn(id, result)`.** A one-shot thought's
+  normal runner return is `Complete` exactly as before; a conversation's turn
+  end asks whether input arrived during the turn and is unconsumed. If yes it
+  returns to `pending` (auto-continue — no dormancy flash between two messages
+  typed back to back) and emits `EventResumed` with detail `auto-continued`;
+  if no it rests in `awaiting_input` and emits `EventAwaitingInput`. Either way
+  the slot is released and the thought leaves `q.running`. The decision is
+  consumed atomically under the queue lock, so input racing the turn-end
+  boundary is never lost: either the turn-end decision sees it or it arrives
+  after the transition and wakes the awaiting conversation.
+- **Mid-run conversation input appends to `Context`, not only to the steering
+  bridge.** `RouteMessage` on a running conversation appends the message to
+  `Context` (sync-saved, so a crash mid-turn recovers the conversation as
+  `pending` with the message in `Context`), marks unconsumed input, and only
+  then attempts the bridge best-effort — so the conversation sees the message
+  even if the turn ends before the bridge delivers it. The delivery ack path is
+  `context-append`. A claim clears any stale unconsumed mark, so only input
+  arriving after the claim is unconsumed.
+- **Waking is `Queue.Respond(id, msg)`.** It validates `awaiting_input` (a
+  lifecycle error names the state otherwise), appends `msg` to `Context` on the
+  existing newline boundary, and transitions to `pending` **at the thought's
+  own priority** — ordered by the existing `(priority, created_at)` comparator,
+  so the conversation keeps its arrival position in its band. There is no
+  priority parameter in v1 and no promotion: `awaiting_input` confers no
+  priority protection, and anything more urgent that arrived while it waited
+  goes first. It emits `EventResumed` (detail `responded`) plus the delivery ack
+  `EventMessageRouted` (path `respond`). `RouteMessage` on an awaiting
+  conversation takes the same path.
+- **Entering `awaiting_input` releases the conversation's preemption victims;
+  its children stay blocked.** A dormant conversation holds no slot and is not
+  running, so the queue opens back up: `resumeVictimsOf(id)` resumes the
+  preemption-parked victims it held (the same release `Complete`, `Fail`, and
+  `Cancel` perform). An auto-continue back to `pending` keeps the hold — the
+  conversation is still continuing its work. Its dependents (the implicit
+  creator edge and any `DependsOn`) are satisfied only by `complete`, so a
+  child waits until the conversation is closed, not merely until it is waiting
+  for the user.
+- **Recovery and reconcile adopt awaiting rows as awaiting.** Both `recover()`
+  and `reconcileOnce` have an explicit `awaiting_input` case: the row is
+  adopted into `q.awaiting`, dormant, with no slot and no adoption event — never
+  falling through the `default` branch that treats an unknown status as a
+  crash artifact and resurrects it as claimable `pending` work.
+- **No idle sweep.** Nothing in the runtime closes a conversation on a timer,
+  and reconcile does not sweep it; the idle sweep was considered and rejected.
+  A conversation stays in `awaiting_input` until a portal calls `Respond` or
+  `CloseAwaiting`. `Cancel` is not a conversation's path: `Queue.Cancel`
+  refuses a running thought (`pause it before cancelling`) and refuses an
+  `awaiting_input` conversation outright (`close the conversation instead`),
+  and there is no `awaiting_input → cancelled` transition.
+
+### Three portal gestures
+
+The portal's gestures mean different things and are not conflated (ADR 0050
+decision 10):
+
+- **Closing the chat window is a no-op on the thought.** Closing the portal or
+  the chat view leaves the thought as it is: a running conversation keeps its
+  turn and the user is notified when the reply lands, and a waiting one stays
+  in `awaiting_input`. The user can send a message, walk away, and come back to
+  the answer. The TUI's quit is just leaving the view.
+- **Stopping a running turn is a separate gesture from ending.** `Cancel` does
+  not apply to a running thought (the queue refuses it: pause it first) and
+  does not close an awaiting conversation. The portal's running-thought stop
+  is its existing `pause` action: the queue moves the thought out of `running`
+  to `paused` (`ParkDeliberate`, slot released, thread resumable via
+  `Resume`) — it never marks a conversation `cancelled`. The state an actively
+  stopped conversation should land in is still an open question in ADR 0050
+  (open question 2); the shipped portal parks a running turn as `paused`.
+- **Explicit end is the `end` action → `CloseAwaiting(id, source)`.** It
+  applies only to `awaiting_input`: it validates the state (any other state is
+  a lifecycle error naming it), transitions to `complete` — **never
+  `cancelled`** — moves the thought from `q.awaiting` to `q.terminal`, stamps
+  `Metadata[MetadataClosedBy]` (`closed_by`) with the required non-empty source
+  (the navi's `end` action passes `"portal"`), dirty-marks the record, and
+  emits `EventCompleted` (detail `closed`) so the normal completion pipeline —
+  planclose (ADR 0016), cleanup (ADR 0039), attribution (ADR 0027) — and the
+  object surface observe a normal completion; its dependents are released and
+  workers wake on the event. `CloseAwaiting` requires `awaiting_input`, so an
+  explicit end never tears down a running turn. There is no agent-callable
+  end-conversation tool: the navi must not prematurely close out a chat, and
+  only a human-facing portal ends one.
+
+### Slots, the foreground reservation, and cross-lane preemption
+
+Concurrency stays the folded pair `MaxConcurrent` + `ForegroundSlots`.
+`NewQueue` builds `MaxConcurrent` slots and validates
+`PrioritySlots + ForegroundSlots <= MaxConcurrent`; the head `PrioritySlots`
+slots are reserved for high-priority capacity (`reservedSlotBand`, priority
+≤ 3) and the tail `ForegroundSlots` slots are reserved for foreground thoughts.
+Reserved capacity is reserved **first, not exclusive**: a foreground thought
+prefers its reserved slot and may spill into shared capacity, while ordinary
+scheduling never hands a foreground slot to a non-foreground thought.
+
+```
+  MaxConcurrent = 4, PrioritySlots = 1, ForegroundSlots = 1
+  (head and tail are disjoint; NewQueue validates the sum <= MaxConcurrent)
+
+    slot-1          slot-2          slot-3          slot-4
+   ┌────────────┐  ┌────────────┐  ┌────────────┐  ┌────────────┐
+   │  reserved  │  │   normal   │  │   normal   │  │ foreground │
+   │   (head)   │  │            │  │            │  │   (tail)   │
+   └────────────┘  └────────────┘  └────────────┘  └────────────┘
+
+   findSlotFor(t) — ordinary scheduling, in order:
+     foreground thought   → its reserved foreground slot first,
+                            then any free shared slot (spill)
+     priority <= 3        → a reserved head slot first,
+                            then any free shared slot
+     anything else        → a free shared slot only; never a foreground
+                            slot (nor a reserved head slot)
+
+  awaiting_input conversations:
+   ┌──────────────────────────────────────────────────────────┐
+   │ not in q.running, not in q.pending — not claimable       │
+   │ holds no slot; unbounded (no cap, no idle sweep)         │
+   │ leaves only via Respond (→ pending) or CloseAwaiting     │
+   └──────────────────────────────────────────────────────────┘
+```
+
+**Preemption across the foreground boundary.** Every ADR 0035 rule stands —
+strictly-higher-priority only, equal priority never preempts, p0 cancels and
+p1+ steers, the victim parks with its checkpoint and the runtime handoff
+floor, and the victim is auto-resumed when its preemptor reaches a terminal
+state or parks in `awaiting_input`. What changed (ADR 0050 decision 7) is that
+a **strictly-higher-priority non-foreground thought may preempt a
+lower-priority foreground thought**: `preemptCandidate` no longer skips a
+foreground-slot victim for a non-foreground preemptor. At an equal victim
+priority a non-foreground preemptor prefers a normal-slot victim
+(`preferNormalSlotVictim`) — a preference, not a guard. An `awaiting_input`
+conversation is never a preemption victim: it holds no slot and is not in
+`q.running`.
+
+```
+  non-foreground arrival (strictly higher priority than the foreground victim)
+          │
+          ▼
+  preemptCandidate picks the lowest-priority running victim (may hold the
+  foreground slot) → preempt marks it (PreemptRequested for p0 cancel,
+  SteerRequested for p1+ steer) and records PreemptedBy
+          │
+          ▼
+  victim parks → paused (ParkReason preempted, checkpoint + handoff floor),
+  slot is freed. If the vacated slot is a FOREGROUND slot and the preemptor
+  is a pending non-foreground thought, record the narrow exemption:
+          q.preemptClaims[preemptor] = vacated slot ID
+          │
+          ▼
+  Dequeue claims the preemptor:
+    1. findSlotFor(t)                 — unchanged; the reservation still
+                                        holds for ordinary scheduling
+    2. if that returned "": preemptClaimSlotFor(t) — the ONE foreground
+       slot its victim vacated, THIS RUN ONLY
+    3. the claim spends the exemption (delete q.preemptClaims[preemptor]);
+       it is also dropped when another thought takes the slot or the
+       preemptor leaves the queue
+          │
+          ▼
+  preemptor completes / fails / is cancelled / parks in awaiting_input
+          │
+          ▼
+  resumeVictimsOf(preemptor) → the victim returns to pending at its own
+  priority and original arrival position (it does not jump the queue)
+```
+
+The exemption is deliberately **not** in `findSlotFor`: widening it would let
+any non-foreground thought claim reserved capacity and the reservation would
+stop being a reservation. It exists only on the claim path, only for the slot
+a preemption victim actually vacated, and only until that one claim.
+
+**Configuration.** `foreground_slots` is tunable in the runtime config:
+`ThoughtQueueConfig.ForegroundSlots` (`internal/config/runtime.go`, validated
+`>= 0` and `foreground_slots + priority_slots <= max_concurrent` when the block
+names `max_concurrent`), applied by `applyQueueConfig` (`navi/runtime.go`),
+whose "nothing set" early return includes `ForegroundSlots` so a block naming
+only `foreground_slots` is not ignored, and mapped by `cmd/navi`'s `queueConfig`.
+The config file is the deployment layer and wins over the build-time
+`WithQueueConfig` reservation; a partial block keeps the fields it does not
+name, and the reference binary's interactive default of one foreground slot
+applies only when the config names none.
+
+**Surfaces.** `thought` is an object type whose `status` enum includes
+`awaiting_input` and whose declared actions include `respond` (a message that
+wakes an awaiting conversation through `Queue.Respond`) and `end` (Confirm;
+`CloseAwaiting(id, "portal")`). The TUI's status filter vocabulary includes
+`awaiting_input` so `object.Query.Filter` can select waiting conversations; the
+current-thought view names it `awaiting input` (distinct from `paused`) and
+shows a `reply ›` box; the chain DAG seeds awaiting conversations and draws
+them with their own `◌` glyph and colour rather than collapsing them into
+`paused` or the flat fallback. Sending a message to an awaiting conversation
+dispatches `respond` rather than enqueueing a new thought; the `e` binding
+(`end`) is offered only for `awaiting_input`. The metrics collector tracks the
+state exactly: `opennavi_thoughts_by_status{status="awaiting_input"}` and the
+`in_queue` gauge (pending + paused + awaiting_input) key on
+`EventAwaitingInput`, the `responded` and `auto-continued` `EventResumed`
+details, and the `closed` `EventCompleted` detail so no transition is
+mismatched.
 
 ## Thought dependencies
 
@@ -190,7 +468,7 @@ the model noticed an inaccuracy at the end of a stage and moved on.
 
 The thought queue **is** the context mechanism ([ADR 0013](../adr/0013-the-thought-queue-is-the-context-mechanism.md)). Context pressure is resolved by bounding thoughts and deferring work into follow-up thoughts, not by compacting a long conversation: a thought that approaches its budget finishes a coherent unit, writes what the next one needs into short-term memory, and queues follow-ups that declare which skills to load. A task too large for one thought becomes a plan of thoughts.
 
-- **Assembly happens at thought creation**, not per turn. The composition root installs the assembler on its own thought queue (`Queue.SetAssembler`), so every enqueue path assembles once, at the door: a thought carries its assembled context (`Thought.Assembled`, persisted with the row) and the runner consumes it. A thought that cannot be assembled — an unknown declared skill — is rejected at `Enqueue`, not mid-run. The assembled context is truncated past the navi's budget with a reported marker, never silently.
+- **Assembly happens at thought creation**, not per turn. The composition root installs the assembler on its own thought queue (`Queue.SetAssembler`), so every enqueue path assembles once, at the door: a thought carries its assembled context (`Thought.Assembled`, persisted with the row) and the runner consumes it. A thought that cannot be assembled — an unknown declared skill — is rejected at `Enqueue`, not mid-run. The assembled context is truncated past the navi's budget with a reported marker, never silently. A conversation is likewise assembled once at creation: each later turn is a fresh run over the same `Assembled` system prompt with the accumulated `Context` appended to the prompt, never a re-assembly.
 - **The deferral trigger is a notice, not a guess.** As a run approaches the thought's context budget, the agent loop injects one notice telling it to finish a coherent unit, write the handoff with `stm_write`, and queue follow-ups with `thoughts_create` declaring their skills. There is no compaction to fall back on, so deferral is the only continuation.
 - **The memory tools are split by tier, not by operation.** Short-term memory (`stm_write`) is injected into every thought and so is a context cost paid by all future work; long-term memory (`ltm_write`/`ltm_search`/`ltm_read`/`ltm_prune`) is searched and never injected, so it may grow. The tier is in the tool NAME rather than a `scope` argument, which makes the choice legible at the call site and the wrong one unrepresentable — a caller cannot write an archive entry into the always-injected set, or a working-state note into an archive nothing reads ([memory.md](./memory.md)).
 - **The assembled context is recorded with the thought** as its first transcript entry (index 0), so it is readable through the same contract as the rest of the transcript ([ADR 0011](../adr/0011-persistence-is-a-datastore-component.md)) and inspectable by any portal ([ADR 0012](../adr/0012-portals-attach-to-one-navi-stream.md)).
@@ -408,9 +686,12 @@ never widens — and the provider applies **before paging**, so a page stays ful
 and the gateway's remote binding are two bindings of the same contract, so a
 portal is written once.
 
-**Actions.** A type declares its actions — a thought steers, pauses, resumes,
-cancels, bumps, and retries; a todo completes, starts, and removes; a note
-removes — with optional JSON-Schema arguments. `Act` resolves the type and the
+**Actions.** A type declares its actions — a thought steers, responds, ends,
+pauses, resumes, cancels, bumps, and retries (`respond` wakes an awaiting
+conversation through `Queue.Respond`; `end` is the explicit portal close
+through `Queue.CloseAwaiting`, Confirm-gated and bound to `awaiting_input`); a
+todo completes, starts, and removes; a note removes — with optional JSON-Schema
+arguments. `Act` resolves the type and the
 action, then **authorizes before validating** (a caller who may not act learns
 nothing about the arguments), validates through the tool registry's schema
 checker (an action is checked by the same machinery a tool call is), and only
@@ -538,4 +819,5 @@ requires a configured store — there is no volatile-memory mode.
 - [ADR 0017](../adr/0017-navi-state-as-typed-objects.md) — typed objects, actions, and live deltas
 - [ADR 0018](../adr/0018-object-surface-http-framing.md) — the object surface's HTTP framing
 - [ADR 0019](../adr/0019-portal-transport-bindings.md) — portal transport bindings and the unified stream
+- [ADR 0050](../adr/0050-foreground-thoughts.md) — foreground thoughts, the `awaiting_input` conversation lifecycle, and the slot/reservation model
 - [rewrite-plan.md](./rewrite-plan.md) — migration milestones

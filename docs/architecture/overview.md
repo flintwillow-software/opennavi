@@ -1,7 +1,7 @@
 ---
 status: draft
 created: '2026-09-24'
-updated: '2026-09-30'
+updated: '2026-12-20'
 tags:
   - architecture
   - overview
@@ -25,13 +25,24 @@ The thought system is the runtime's main loop and the thing that distinguishes a
 navi from a generic agent harness. Every door — a chat connector, a cron
 trigger, a gateway webhook, a human portal — feeds the same thought queue.
 
+**Thought flow has two lanes.** Background work (connectors, cron, follow-ups)
+and a **foreground lane** for interactive work share the same queue, slots, and
+priority/preemption rules. A **conversation is a foreground thought** — one
+durable record, not a second chat object — and it **cycles** instead of
+completing after one turn: `pending → running → awaiting_input → pending → …
+→ complete`. Between turns it is dormant (`awaiting_input`), holds no slot, and
+waits for the user's next message (which wakes it at its own priority); only an
+explicit portal end completes it — closing the chat window is a no-op and no
+timer or idle sweep closes it. See [runtime.md](./runtime.md) and
+[ADR 0050](../adr/0050-foreground-thoughts.md).
+
 ## C4 — Context
 
 ```
                     ┌─────────────────────────────────────────────┐
    operator ───────▶│                                             │
    (TUI / gateway)  │                  A NAVI BINARY              │
-                    │                                             │
+                    │  foreground lane: conversations cycle       │
    chat platforms ─▶│  portals ─┐                                 │
    (Discord, etc.)  │           ├──▶ thought system ◀── connectors│◀─ webhooks,
                     │  human ───┘        │                (cron)  │   cron
@@ -44,7 +55,9 @@ trigger, a gateway webhook, a human portal — feeds the same thought queue.
 ```
 
 - **Portals** are human-facing observation and control surfaces (CLI, TUI,
-  WebUI). They list, schedule, and steer thoughts.
+  WebUI). They list, schedule, and steer thoughts, and bind the foreground
+  conversation's two actions: `respond` wakes a waiting conversation and
+  `end` explicitly closes it.
 - **Connectors** are **bidirectional service integrations** (gateway webhooks,
   cron schedules, Discord/Slack/MQTT/email adapters, GitHub). Inbound they turn
   external stimuli into thoughts and manage their lifecycles; outbound they
