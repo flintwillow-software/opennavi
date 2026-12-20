@@ -160,12 +160,29 @@ func TestDeferralEndToEnd(t *testing.T) {
 	}
 	waitStatus(t, n, successor, "complete")
 
-	reqs := mock.Requests()
-	last := reqs[len(reqs)-1]
-	if !strings.Contains(last[0].Content, "handoff: the config lives in main.go") {
-		t.Fatalf("successor's assembled context is missing the memory handoff:\n%s", last[0].Content)
+	// Find the successor's own request. A root split is now a closable
+	// plan (NAVI-679), so the runtime may queue verification and cleanup
+	// thoughts that run after the successor and are not the one under test.
+	var successorReq []llm.Message
+	for _, req := range mock.Requests() {
+		for _, m := range req {
+			if m.Role == llm.RoleUser && m.Content == "continue with the runbook" {
+				successorReq = req
+				break
+			}
+		}
+		if successorReq != nil {
+			break
+		}
 	}
-	if !strings.Contains(last[0].Content, "deploy runbook body") {
-		t.Fatalf("successor's assembled context is missing the declared skill:\n%s", last[0].Content)
+	if successorReq == nil {
+		t.Fatalf("provider never received the successor's prompt; requests: %d", len(mock.Requests()))
+	}
+	assembled := successorReq[0].Content
+	if !strings.Contains(assembled, "handoff: the config lives in main.go") {
+		t.Fatalf("successor's assembled context is missing the memory handoff:\n%s", assembled)
+	}
+	if !strings.Contains(assembled, "deploy runbook body") {
+		t.Fatalf("successor's assembled context is missing the declared skill:\n%s", assembled)
 	}
 }

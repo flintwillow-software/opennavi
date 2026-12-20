@@ -140,6 +140,21 @@ func stagePrio(t *testing.T, n *Navi, id string, priority int, deps ...string) {
 	}
 }
 
+// stageSplitChild enqueues a child the way thoughts_create does (NAVI-657):
+// it depends on its creator and carries the implicit_dep tag.
+func stageSplitChild(t *testing.T, n *Navi, id, creator string) {
+	t.Helper()
+	now := time.Now().UTC()
+	if err := n.Thoughts.Enqueue(&thought.Thought{
+		ID: id, Prompt: "child " + id, Priority: 4, Status: thought.ThoughtPending,
+		DependsOn: []string{creator},
+		Metadata:  map[string]string{"implicit_dep": creator},
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // waitForThought polls the queue for a thought matching want.
 func waitForThought(t *testing.T, n *Navi, want func(*thought.Thought) bool, what string) *thought.Thought {
 	t.Helper()
@@ -338,6 +353,70 @@ func TestSingleThoughtIsNotAPlan(t *testing.T) {
 	time.Sleep(250 * time.Millisecond)
 	if got := verifications(n); len(got) != 0 {
 		t.Fatalf("a standalone thought was closed with %d check(s)", len(got))
+	}
+}
+
+// TestRootSplitSingleChildGetsAVerificationCheck pins NAVI-679 (ADR 0052
+// decision 8): a parentless thought that creates one child is a two-stage
+// plan headed by the creator, so plan close queues a verification depending
+// on the child — previously the child read as a one-member plan and nothing
+// was verified.
+func TestRootSplitSingleChildGetsAVerificationCheck(t *testing.T) {
+	r := newRecordingRunner()
+	n := New("planclose-split-single", WithRunner(r), WithWorkers(2))
+
+	cancel, done := startServing(t, n)
+	defer stopServing(t, cancel, done)
+
+	stage(t, n, "parent")
+	stageSplitChild(t, n, "child", "parent")
+	r.release()
+	waitStatus(t, n, "parent", "complete")
+	waitStatus(t, n, "child", "complete")
+
+	check := waitForThought(t, n, isSynthesizedCheck, "the verification for the root split")
+	if !sameIDSet(check.DependsOn, []string{"child"}) {
+		t.Fatalf("check depends_on = %v, want the sink [child] (the creator is the head)", check.DependsOn)
+	}
+	for _, want := range []string{"parent", "child"} {
+		if !strings.Contains(check.Prompt, want) {
+			t.Fatalf("check prompt does not name the stage %q:\n%s", want, check.Prompt)
+		}
+	}
+	waitStatus(t, n, check.ID, "complete")
+	if got := verifications(n); len(got) != 1 {
+		t.Fatalf("root split produced %d checks, want 1: %v", len(got), ids(got))
+	}
+}
+
+// TestRootSplitFanOutGetsOneVerificationCheck: a parentless creator with two
+// children is one plan headed by the creator; the check waits for both
+// children (the sinks), and the split is closed once.
+func TestRootSplitFanOutGetsOneVerificationCheck(t *testing.T) {
+	r := newRecordingRunner()
+	n := New("planclose-split-fanout", WithRunner(r), WithWorkers(3))
+
+	cancel, done := startServing(t, n)
+	defer stopServing(t, cancel, done)
+
+	stage(t, n, "parent")
+	stageSplitChild(t, n, "left", "parent")
+	stageSplitChild(t, n, "right", "parent")
+	r.release()
+	waitStatus(t, n, "left", "complete")
+	waitStatus(t, n, "right", "complete")
+
+	check := waitForThought(t, n, isSynthesizedCheck, "the verification for the root split fan-out")
+	if !sameIDSet(check.DependsOn, []string{"left", "right"}) {
+		t.Fatalf("check depends_on = %v, want the sinks [left right]", check.DependsOn)
+	}
+	if !strings.Contains(check.Prompt, "parent") {
+		t.Fatalf("check prompt does not name the creator head:\n%s", check.Prompt)
+	}
+	waitStatus(t, n, check.ID, "complete")
+	time.Sleep(250 * time.Millisecond)
+	if got := verifications(n); len(got) != 1 {
+		t.Fatalf("root split fan-out produced %d checks, want 1: %v", len(got), ids(got))
 	}
 }
 
