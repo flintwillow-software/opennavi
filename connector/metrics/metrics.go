@@ -240,6 +240,17 @@ func (c *Collector) observeEvent(ev thought.Event) {
 			c.resumedTotal++
 		}
 	case thought.EventCompleted:
+		if ev.Detail == thought.DetailClosed {
+			// An awaiting conversation closed explicitly by a portal
+			// (CloseAwaiting, ADR 0050 decision 10): awaiting_input →
+			// complete, leaving the queue. It holds no in-flight run, so
+			// no duration is observed.
+			c.status.awaitingInput--
+			c.status.complete++
+			c.inQueue--
+			c.dropStartLocked(ev.ThoughtID)
+			break
+		}
 		c.status.running--
 		c.status.complete++
 		c.observeDurationLocked(ev.ThoughtID)

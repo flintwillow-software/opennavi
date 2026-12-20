@@ -165,6 +165,32 @@ func TestReentrantObserversDoNotDeadlockOnAnyTransition(t *testing.T) {
 		}
 	})
 
+	t.Run("CloseAwaiting", func(t *testing.T) {
+		q := newQ(t)
+		if err := q.Enqueue(conversationThought("conv-close", 4)); err != nil {
+			t.Fatal(err)
+		}
+		claimOne(t, q)
+		if err := q.EndTurn("conv-close", "answer"); err != nil {
+			t.Fatal(err)
+		}
+		var completed bool
+		var cmu sync.Mutex
+		q.OnEvent(func(ev Event) {
+			cmu.Lock()
+			defer cmu.Unlock()
+			if ev.Kind == EventCompleted && ev.ThoughtID == "conv-close" {
+				completed = true
+			}
+		})
+		noHang(t, "CloseAwaiting", func() error { return q.CloseAwaiting("conv-close", "portal") })
+		cmu.Lock()
+		defer cmu.Unlock()
+		if !completed {
+			t.Error("CloseAwaiting did not emit EventCompleted")
+		}
+	})
+
 	t.Run("Respond", func(t *testing.T) {
 		q := newQ(t)
 		var mu2 sync.Mutex

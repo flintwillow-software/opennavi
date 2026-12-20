@@ -74,6 +74,12 @@ func (p *Pool) Start() {
 		switch ev.Kind {
 		case EventEnqueued, EventResumed:
 			p.wakeWorker()
+		case EventCompleted:
+			// A completion can unblock dependents: a conversation closed
+			// from a portal (CloseAwaiting, ADR 0050 decision 10) completes
+			// outside any worker loop, so the workers must be woken here
+			// rather than only after a worker's own EndTurn/Complete.
+			p.wakeWorker()
 		case EventPreempted:
 			// Cooperative preemption: cancel the victim's run ctx. The
 			// runner snapshots its checkpoint and returns; the worker
