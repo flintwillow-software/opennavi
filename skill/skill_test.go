@@ -110,6 +110,36 @@ func TestCoreThoughtsTeachesHandoff(t *testing.T) {
 	}
 }
 
+// TestCoreThoughtsTeachesPivot pins the guidance half of ADR 0052 decisions 3
+// and 4 (NAVI-681): on new information or an over-long step a thought pivots —
+// the handoff, the dependent successor, the rewire, the delete, then complete —
+// and the decision is the model's, with the budget notices as the cue. The
+// runtime supplies the signal and the tools; this prose is what tells the model
+// what to do with them, so the two cannot drift apart.
+func TestCoreThoughtsTeachesPivot(t *testing.T) {
+	content := CoreThoughts().Content
+
+	obligations := []struct {
+		what string
+		want []string
+	}{
+		{"a pivot is a deliberate move-on, not a grind and not a park", []string{"reason to pivot", "not to grind and not to park"}},
+		{"the handoff is written to short-term memory", []string{"Write the handoff with stm_write"}},
+		{"the successor is a dependent child with its skills declared", []string{"dependent child with thoughts_create", "depends_on what it", "skills it should load"}},
+		{"the queue is rewired through thoughts_update", []string{"thoughts_update", "depends_on replaces the whole explicit set", "prompt and context rewrite a stage"}},
+		{"what is no longer needed is deleted", []string{"thoughts_delete"}},
+		{"the thought finishes with complete so the child is released", []string{"finish this thought with complete", "the child runs once you do"}},
+		{"the notices are the cue and the decision is the model's", []string{"budget notices are the cue", "the decision is yours"}},
+	}
+	for _, o := range obligations {
+		for _, want := range o.want {
+			if !strings.Contains(content, want) {
+				t.Errorf("core_thoughts does not teach %s (missing %q)", o.what, want)
+			}
+		}
+	}
+}
+
 // TestCoreThoughtsTeachesTurnSplit pins the obligation NAVI-662 adds: a thought
 // that keeps reaching for tools is too large, and the response is to finish and
 // queue a child — not to spend more round trips in place.

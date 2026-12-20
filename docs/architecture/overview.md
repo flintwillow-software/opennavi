@@ -47,6 +47,20 @@ well as on completion, and a rewire keeps no history of prior edges. See
 [runtime.md](./runtime.md) and
 [ADR 0051](../adr/0051-dynamic-thought-graph-mutation.md).
 
+**A thought may plan into a chain rather than run blind.** Before a thought's
+model does any work, a deterministic heuristic over the prompt reads the work's
+scope and intent and sizes it against the same ceilings the run uses
+(`MaxTurns`, `ContextBudget`): an oversized task is split into a child plan —
+one child, a chain, or fan-out-then-fan-in — after the origin principal is
+checked for the parent and re-checked for each child, and the children are
+queued as ordinary thoughts (locked behind the parent until it completes) whose
+ids the parent's plan-head note names. Mid-run, the budget notices cue the
+model to pivot — write the `stm_write` handoff, queue a dependent successor,
+rewire the queue with `thoughts_update`, finish with `complete` — a deliberate
+move-on rather than a grind or a park, and the model's decision rather than a
+runtime threshold's. See [runtime.md](./runtime.md) and
+[ADR 0052](../adr/0052-proactive-thought-planning.md).
+
 ## C4 — Context
 
 ```

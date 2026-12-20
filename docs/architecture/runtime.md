@@ -628,6 +628,264 @@ is not exposed as a tool, and `thoughts_create`'s chaining guidance points at
 `thoughts_update` for rewiring a wrong stage rather than cancelling and
 re-creating it.
 
+## Pre-run planning
+
+A thought plans itself as its **first step inside the thought**
+([ADR 0052](../adr/0052-proactive-thought-planning.md)): before the model does
+any work, a heuristic over the prompt reads the work's scope and intent and
+estimates whether the task fits one thought or splits into children, and in
+what shape. `planFirstStep` (`navi/planning.go`) runs from `runOne` before the
+runner starts. There is **no planner model call and no "planning mode"**, and
+the plan is expressed in records that already exist — child thoughts,
+`DependsOn` edges, and metadata — never in a plan object; the graph is the plan.
+
+- **The heuristic is pure and deterministic** (`thought.Assess`,
+  `thought/planning.go`). It parses the prompt into separable units (list items
+  when the prompt has a list, otherwise clauses split on `;` and sentence ends
+  and on the sequencing word "then", otherwise the whole prompt), reads each
+  unit's **access intent** from a small verb vocabulary (`read` / `write` /
+  `execute`, else `unspecified`), and sizes the work against the **same
+  ceilings the run uses**: prompt plus assembled tokens against
+  `ContextBudget`, an estimated `2 × parts` turns against `MaxTurns`
+  (`planningMaxTurns` is the agent's `DefaultMaxTurns` when `WithMaxTurns` is
+  unset). The same prompt and ceilings always give the same assessment.
+- **It defaults to running as itself.** A task that fits both ceilings is
+  `self`, and a split needs a crossed ceiling — never a guess. When a ceiling is
+  crossed the prompt's own structure picks the shape: parallel markers ("for
+  each", "in parallel", "per file") with separable parts become
+  `fan_out_fan_in` (branches plus a `join` stage depending on every branch);
+  two or more ordered parts become a `chain` (each stage depending on the one
+  before); an unsplittable remainder becomes `one_child` (a `continuation`).
+  **There is no structural child cap**: the count is an estimate and the budget
+  signals govern.
+- **The parent's own request is checked first** (`authorizePlannedParent`): the
+  origin principal must hold `Enqueue()` under the thought's mode session (ADR
+  0022, ADR 0026). A refusal leaves the thought running as itself and records
+  `plan_refused: parent` — per-call authorization still governs its tools, and
+  nothing is scheduled the principal may not cause.
+- **Each child is re-checked, not inherited alone** (`authorizePlannedChild`,
+  ADR 0052 decision 2). A child inherits the parent's verified `Origin`,
+  `OriginInfo`, lineage, mode, model and declared skills (`newPlannedChild` →
+  `InheritFrom`, ADR 0022 decision 3); the per-child gate then evaluates the
+  requesting principal narrowed by the child's mode session against three
+  things: `Enqueue()` (may this child be scheduled at all),
+  `validateModeSelection` (a mode may not exceed the principal's own policy),
+  and a callable tool at the **stage's access class** (`planningAccess`:
+  read → `AccessReadOnly`, write → `AccessWrite`, execute → `AccessExecute`; an
+  `unspecified` intent and a navi with no declared tool impose nothing) within
+  the child's mode surface (`modePermitsTool`, fail closed on an unknown mode).
+  Authority does not decay by a hop, so a descendant cannot come to schedule or
+  call what the origin principal could not.
+- **A refused child is not enqueued, and chain stages downstream of it are
+  skipped** rather than re-rooted or left joining nothing; refused stage labels
+  are recorded (`plan_refused`: `chain:2/3`, `join(upstream refused)`), so a
+  plan that fell short is legible rather than silently smaller.
+- **Children go through the queue's own door** (`Enqueue` → `validateDeps`,
+  ADR 0015 decision 5) with explicit stage `depends_on` edges resolved to the
+  ids already created **plus the queue-owned `implicit_dep` creator edge**
+  (NAVI-657, ADR 0052 decision 7), so a child is locked behind the parent until
+  it completes and never starts before the parent's `stm_write` handoff exists.
+  Ids are deterministic — `plan-<parent>-NN` — so a replay cannot duplicate a
+  plan.
+- **The assessment is recorded on the thought** (`recordPlanMetadata` → queue
+  `MergeMetadata`): `plan_shape`, `plan_scope` (part count and each part's
+  intent class), `plan_reason` (which ceiling was crossed, or why it fits),
+  `plan_children` (ids in plan order) and `plan_refused`. A planned child also
+  carries `plan_parent`, `plan_shape`, `plan_stage` (`chain:1/3`,
+  `branch:2/4`, `join`, `continuation`) and `plan_intent`. The presence of
+  `plan_shape` or `plan_parent` marks the thought as already planned, so a
+  retry or resume is not re-planned and a planned child is not planned again;
+  verification, memory-cleanup and conversation thoughts are never planned.
+- **The parent is the plan's head, and the model may rewrite the plan.** When
+  the first step split the thought, the runner appends a **plan-head note** to
+  the thought's user turn naming the child ids: they wait for this thought to
+  complete, so finish the unit, write the handoff with `stm_write` and complete
+  rather than duplicate the children's work. The model stays the author of the
+  work — each child's prompt, its skills, the shape and the count are its call,
+  and as head it may refine or rewrite the plan through `thoughts_update`,
+  `thoughts_create` and `thoughts_delete` on the mutable graph. The runtime
+  owns the envelope: the heuristic, the gate, the ceilings, the implicit edge
+  and ADR 0016 plan close. For a root split the creator counts as the plan's
+  head, so a single-child split is a two-stage plan that can close and be
+  verified (NAVI-679; see [The mutable graph](#the-mutable-graph) and
+  [Closing a plan](#closing-a-plan)).
+
+```
+  PRE-RUN PLANNING — the thought's first step, before the model does any work
+  (ADR 0052 decisions 1, 2 and 5). No planner model call, no planning mode,
+  no plan object: the graph is the plan.
+
+     prompt + assembled context               ceilings: MaxTurns, ContextBudget
+                   │                                      │
+                   └──────────────────┬───────────────────┘
+                                      ▼
+   ┌──────────────────────────────────────────────────────────────────────────┐
+   │ thought.Assess — pure, deterministic (thought/planning.go)               │
+   │   scope:   list items → clauses (";" / ".") → "then" parts               │
+   │   intent:  verbs → read / write / execute / unspecified, per part        │
+   │   size:    Prompt+Assembled vs ContextBudget · 2×parts turns vs MaxTurns │
+   └──────────────────┬─────────────────────────────────┬─────────────────────┘
+              fits both ceilings                   crosses a ceiling
+                      │                                 │
+                      ▼                                 ▼
+          ┌────────────────────────┐       ┌──────────────────────────────────────┐
+          │ shape: self            │       │ shape: the prompt's structure picks  │
+          │ runs as itself         │       │  1 part            → one_child       │
+          │ (uncertain → self)     │       │  2+ ordered parts  → chain           │
+          └────────────────────────┘       │  parallel markers  → fan_out_fan_in  │
+                                           └───────────────────┬──────────────────┘
+                                                               │ split
+                                                               ▼
+                         ┌────────────────────────────────────────────────┐
+                         │ authorizePlannedParent — the origin principal  │
+                         │ must hold Enqueue() under the parent's mode    │
+                         └─────────────────────────────────────┬──────────┘
+                                                               │
+                    refused ───────────────────────────────────┤
+                    runs as itself;                            │ allowed
+                    plan_refused: parent                       ▼
+                                            ┌────────────────────────────────────────┐
+                                            │ authorizePlannedChild                  │
+                                            │ re-checked, not inherited alone:       │
+                                            │   Enqueue() · mode selection ·         │
+                                            │   a callable tool at the stage's       │
+                                            │   access class (read/write/exec)       │
+                                            │   within the child's mode (fail        │
+                                            │   closed on an unknown mode)           │
+                                            └──────────────────┬─────────────────────┘
+                                                               │
+                    refused ───────────────────────────────────┤
+                    not enqueued; the                          │ allowed
+                    stage is recorded in                       │
+                    plan_refused, and its                      │
+                    chain stages are skipped                   ▼
+                                            ┌────────────────────────────────────────┐
+                                            │ newPlannedChild                        │
+                                            │   id plan-<parent>-NN                  │
+                                            │   depends_on: stage deps               │
+                                            │     + implicit_dep (the parent)        │
+                                            │   inherits origin, lineage, mode,      │
+                                            │     model and declared skills          │
+                                            └──────────────────┬─────────────────────┘
+                                                               ▼
+                                                   Enqueue → validateDeps
+                                                               │
+                                                               ▼
+                                         every child stays locked behind the
+                                         parent until it completes
+```
+
+```
+  THE SPLIT SHAPES — the heuristic's estimate, emitted in plan order; every
+  child also carries the queue-owned implicit_dep creator edge (the plan head),
+  so no child runs before the parent completes.
+
+    chain (ordered parts)     fan_out_fan_in (branches + join)      one_child
+    ┌──────────────┐          ┌──────────────────────────────┐      ┌──────────────┐
+    │ head         │          │ head                         │      │ head         │
+    └──────┬───────┘          └──────┬─────────────────┬─────┘      └──────┬───────┘
+           │ implicit_dep            │ implicit_dep    │                   │ implicit_dep
+           ▼                         ▼                 ▼                   ▼
+    ┌──────────────┐          ┌──────────────┐  ┌──────────────┐    ┌──────────────┐
+    │ chain:1/3    │          │ branch:1/2   │  │ branch:2/2   │    │ continuation │
+    └──────┬───────┘          └──────┬───────┘  └──────┬───────┘    └──────────────┘
+           │ depends_on              └───────────────┬─┘
+    ┌──────▼───────┐                                 ▼  depends_on (all branches)
+    │ chain:2/3    │                          ┌──────────────┐
+    └──────┬───────┘                          │ join         │
+           │ depends_on                       └──────────────┘
+    ┌──────▼───────┐
+    │ chain:3/3    │
+    └──────────────┘
+
+   ids: plan-<parent>-01, plan-<parent>-02, … in plan order; the parent's prompt names them
+   metadata: plan_parent, plan_shape, plan_stage, plan_intent (+ implicit_dep)
+```
+
+## The mid-run pivot
+
+A running thought that learns something new about the task, or finds a step
+taking longer than expected, **pivots**: it rewrites the queue and its memory
+to reflect what it learned, then moves on to the next thought
+([ADR 0052](../adr/0052-proactive-thought-planning.md) decisions 3 and 4). The
+trigger is **an explicit model decision — no runtime threshold pivots a
+thought**. The runtime's part is the cue and the tool surface.
+
+- **The budget notices are advisory input, not a control signal.** Two notices
+  reach the LLM-facing messages and never mutate the thought or its transcript:
+  `turnBudgetNotice` (`internal/agent/perturn.go`, a `PerTurnHook` firing on
+  every provider round trip inside the last quarter of `MaxTurns`, reporting the
+  fraction left) and `budgetNotice` (`internal/agent/budget.go`, injected once
+  at 80% of `ContextBudget`). Both name the whole pivot path and say the
+  decision is the model's: a pivot is a deliberate move-on, not a park and not a
+  failure, and being cut off mid-step is.
+- **The successor legibility floor is two writes.** A pivot that leaves neither
+  is just a thought that stopped early: a **`stm_write` handoff** (short-term
+  memory is the inter-thought carrier, ADR 0037) and **the child created as a
+  dependent** — `thoughts_create` with `depends_on` naming what it continues, a
+  prompt stating the next concrete step, and the skills it should load (ADR 0013
+  decision 5). The runtime floor from ADR 0035 decision 3 — the mechanical
+  handoff note left when a thought is stopped without writing one — stands
+  underneath; the thought's own writes are the ceiling.
+- **The rewire runs through the model's tool surface.** `thoughts_create` adds
+  the new stage and returns the id the next call names; `thoughts_update`
+  (single or batch) replaces the stage's whole explicit `depends_on` set and
+  rewrites `prompt` or `context`; `thoughts_delete` removes a stage that is no
+  longer needed — a pending, paused or awaiting-input record (a running thought
+  is protected, `complete`/`cancelled` records are kept for inspection, and any
+  dependents it still had fail as `deleted`). Each call is independently valid,
+  so the stepwise rework leaves a valid graph between calls (see [The mutable
+  graph](#the-mutable-graph)).
+- **`complete` releases the successor.** A child created by a running thought
+  carries the queue-owned `implicit_dep` creator edge (NAVI-657), so it runs
+  only once the pivoting thought completes: the pivot costs a turn boundary,
+  not the thought, and the successor reads the handoff the parent wrote.
+- **Nothing forces a pivot.** The runtime does not park a thought, split it, or
+  cancel its work on a notice, so a thought that should have pivoted may still
+  grind to the cap — the judgement risk is the accepted price of the model
+  keeping the call (ADR 0052 consequences), with ADR 0016's verification
+  backstop behind it.
+
+```
+  THE MID-RUN PIVOT — the model's decision, cued by the budget notices
+  (ADR 0052 decisions 3 and 4). No runtime threshold pivots a thought.
+
+   ┌────────────────────────────────────────────────────────────────────────┐
+   │ T (running) learns something new about the task, or a step is          │
+   │ taking longer than expected                                            │
+   └────────────────────────────────────┬───────────────────────────────────┘
+                                        │ advisory cue only — text in the LLM messages,
+                                        │ never a status change and never a forced stop:
+                                        │ turnBudgetNotice   last quarter of MaxTurns
+                                        │ budgetNotice       once at 80% of ContextBudget
+                                        ▼
+   ┌────────────────────────────────────────────────────────────────────────┐
+   │ the model decides: pivot, or keep going                                │
+   └────────────────────────────────────┬───────────────────────────────────┘
+                                        │ pivot — a deliberate move-on, not a park,
+                                        │ not a failure, not a grind to the cap
+                                        ▼
+   ┌────────────────────────────────────────────────────────────────────────┐
+   │ the write path, through the tools the thought already has:             │
+   │   1  stm_write        the handoff the successor reads                  │
+   │   2  thoughts_create  dependent child: depends_on what it continues,   │
+   │                       and the skills it should load                    │
+   │   3  thoughts_update  rewire the queue — depends_on replaces the whole │
+   │                       explicit set; prompt and context rewrite a stage │
+   │   4  thoughts_delete  drop what is no longer needed                    │
+   │   5  complete         finish this thought — the child is released      │
+   └────────────────────────────────────┬───────────────────────────────────┘
+
+                                        ▼
+      ┌────────────────────────┐ implicit_dep ┌────────────────────────────────────┐
+      │ T  complete            │─────────────▶│ successor runs once T is complete; │
+      │ handoff written        │ releases it  │ the stm handoff is in the context  │
+      └────────────────────────┘              │ it assembles with                  │
+                                              └────────────────────────────────────┘
+
+    no park, no cancel, no forced stop: a pivot costs a turn boundary, not the thought
+```
+
 ## Closing a plan
 
 A plan of thoughts is not finished when its last stage completes
@@ -676,7 +934,7 @@ the model noticed an inaccuracy at the end of a stage and moved on.
 The thought queue **is** the context mechanism ([ADR 0013](../adr/0013-the-thought-queue-is-the-context-mechanism.md)). Context pressure is resolved by bounding thoughts and deferring work into follow-up thoughts, not by compacting a long conversation: a thought that approaches its budget finishes a coherent unit, writes what the next one needs into short-term memory, and queues follow-ups that declare which skills to load. A task too large for one thought becomes a plan of thoughts.
 
 - **Assembly happens at thought creation**, not per turn. The composition root installs the assembler on its own thought queue (`Queue.SetAssembler`), so every enqueue path assembles once, at the door: a thought carries its assembled context (`Thought.Assembled`, persisted with the row) and the runner consumes it. A thought that cannot be assembled — an unknown declared skill — is rejected at `Enqueue`, not mid-run. The assembled context is truncated past the navi's budget with a reported marker, never silently. A conversation is likewise assembled once at creation: each later turn is a fresh run over the same `Assembled` system prompt with the accumulated `Context` appended to the prompt, never a re-assembly.
-- **The deferral trigger is a notice, not a guess.** As a run approaches the thought's context budget, the agent loop injects one notice telling it to finish a coherent unit, write the handoff with `stm_write`, and queue follow-ups with `thoughts_create` declaring their skills. There is no compaction to fall back on, so deferral is the only continuation.
+- **The deferral trigger is a notice, not a guess.** As a run approaches the thought's context budget (80% of `ContextBudget`) the agent loop injects one notice naming the pivot path — finish a coherent unit, write the handoff with `stm_write`, queue a dependent successor with `thoughts_create` declaring its skills, rewire with `thoughts_update`, delete with `thoughts_delete`, `complete`. There is no compaction to fall back on, so deferral is the only continuation, and the pivot is the model's decision — see [The mid-run pivot](#the-mid-run-pivot).
 - **The memory tools are split by tier, not by operation.** Short-term memory (`stm_write`) is injected into every thought and so is a context cost paid by all future work; long-term memory (`ltm_write`/`ltm_search`/`ltm_read`/`ltm_prune`) is searched and never injected, so it may grow. The tier is in the tool NAME rather than a `scope` argument, which makes the choice legible at the call site and the wrong one unrepresentable — a caller cannot write an archive entry into the always-injected set, or a working-state note into an archive nothing reads ([memory.md](./memory.md)).
 - **The assembled context is recorded with the thought** as its first transcript entry (index 0), so it is readable through the same contract as the rest of the transcript ([ADR 0011](../adr/0011-persistence-is-a-datastore-component.md)) and inspectable by any portal ([ADR 0012](../adr/0012-portals-attach-to-one-navi-stream.md)).
 - **Everything that shapes context is a build-time declaration** — sources, auto-loaded skills, component-derived guidance. Runtime config may only narrow it. The reason is the threat model, not tidiness: if a prompt can reach the assembler, the assembler is an injection surface (see [security.md](./security.md)).
@@ -1027,4 +1285,6 @@ requires a configured store — there is no volatile-memory mode.
 - [ADR 0018](../adr/0018-object-surface-http-framing.md) — the object surface's HTTP framing
 - [ADR 0019](../adr/0019-portal-transport-bindings.md) — portal transport bindings and the unified stream
 - [ADR 0050](../adr/0050-foreground-thoughts.md) — foreground thoughts, the `awaiting_input` conversation lifecycle, and the slot/reservation model
+- [ADR 0051](../adr/0051-dynamic-thought-graph-mutation.md) — the mutable thought graph and the one update seam
+- [ADR 0052](../adr/0052-proactive-thought-planning.md) — pre-run planning, the per-child policy gate, and the mid-run pivot
 - [rewrite-plan.md](./rewrite-plan.md) — migration milestones
