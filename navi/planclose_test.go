@@ -531,6 +531,67 @@ func TestExtendingADrainedPlanIssuesAFreshCheck(t *testing.T) {
 	}
 }
 
+// TestGraphChangeClosesADrainedPlanWithoutCompletion pins ADR 0051
+// decision 9: a plan can become succeeded because of a rewire — removing
+// a pending member from the component — with no EventCompleted firing at
+// all, so the close listener must sweep on EventGraphChanged too. The
+// deterministic plan id still keeps a repeated graph change from queueing
+// a duplicate check.
+func TestGraphChangeClosesADrainedPlanWithoutCompletion(t *testing.T) {
+	r := newRecordingRunner()
+	n := New("planclose-graphchange", WithRunner(r), WithWorkers(2))
+
+	cancel, done := startServing(t, n)
+	defer stopServing(t, cancel, done)
+
+	stage(t, n, "t1")
+	stage(t, n, "t2", "t1")
+
+	// t3 is a pending member of t2's component, but deferred far enough
+	// that no worker can claim it: the plan is not succeeded while t3 is
+	// attached, so no check is queued on t2's completion.
+	now := time.Now().UTC()
+	if err := n.Thoughts.Enqueue(&thought.Thought{
+		ID: "t3", Prompt: "stage t3", Priority: 4, Status: thought.ThoughtPending,
+		DependsOn: []string{"t2"}, DeferUntil: now.Add(time.Hour), CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	r.release()
+	waitStatus(t, n, "t2", "complete")
+
+	time.Sleep(250 * time.Millisecond)
+	if got := verifications(n); len(got) != 0 {
+		t.Fatalf("plan closed while a pending member was attached: %v", ids(got))
+	}
+
+	// Rewire t3 off the plan: the component {t1,t2} now succeeds, with no
+	// EventCompleted firing for this change.
+	if err := n.Thoughts.Update(thought.ThoughtUpdate{ID: "t3", DependsOn: []string{}}); err != nil {
+		t.Fatalf("rewire t3: %v", err)
+	}
+
+	check := waitForThought(t, n, func(x *thought.Thought) bool {
+		return strings.HasPrefix(x.ID, verifyIDPrefix)
+	}, "the synthesized verification thought after the graph change")
+	if !sameIDSet(check.DependsOn, []string{"t2"}) {
+		t.Fatalf("check depends_on = %v, want the plan's sink [t2]", check.DependsOn)
+	}
+	waitStatus(t, n, check.ID, "complete")
+
+	// A further graph change repeats the sweep; the plan id dedupe keeps it
+	// from queueing a second check.
+	prompt := "stage t3 still pending"
+	if err := n.Thoughts.Update(thought.ThoughtUpdate{ID: "t3", Prompt: &prompt}); err != nil {
+		t.Fatalf("update t3 prompt: %v", err)
+	}
+	time.Sleep(250 * time.Millisecond)
+	if got := verifications(n); len(got) != 1 {
+		t.Fatalf("repeat graph change produced %d checks, want 1: %v", len(got), ids(got))
+	}
+}
+
 func ids(ts []*thought.Thought) []string {
 	out := make([]string, 0, len(ts))
 	for _, x := range ts {

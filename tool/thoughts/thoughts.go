@@ -648,7 +648,7 @@ func handleCreate(ctx context.Context, args map[string]any, handle registry.Queu
 				if t.Metadata == nil {
 					t.Metadata = make(map[string]string)
 				}
-				t.Metadata["implicit_dep"] = creatorID
+				t.Metadata[thought.MetadataImplicitDep] = creatorID
 			}
 		}
 	}

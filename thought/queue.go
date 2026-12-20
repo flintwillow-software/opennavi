@@ -294,55 +294,94 @@ func (q *Queue) depsSatisfied(t *Thought) bool {
 	return true
 }
 
+// depGraph is the dependency graph a validation runs against: the live
+// queue graph with an optional candidate overlay of proposed edge sets.
+// Batch Update and InsertBetween validate against a candidate carrying
+// every proposed edge, so a cycle only the combination closes is caught
+// (ADR 0051 decision 3) and no observer can see a half-applied graph.
+// Caller holds q.mu.
+type depGraph struct {
+	q        *Queue
+	proposed map[string][]string // id -> candidate DependsOn (presence overrides stored)
+}
+
+// edges resolves id's dependency set in the candidate graph, or ok=false
+// when the id is not known.
+func (g depGraph) edges(id string) ([]string, bool) {
+	if deps, ok := g.proposed[id]; ok {
+		return deps, true
+	}
+	d, ok := g.q.findByID(id)
+	if !ok {
+		return nil, false
+	}
+	return d.DependsOn, true
+}
+
 // validateDeps is the dependency door check: every id must already be
 // known (a successor is enqueued after its predecessor), a thought may
 // not depend on itself, and the edge may not close a cycle. Caller holds
 // q.mu.
 func (q *Queue) validateDeps(t *Thought) error {
-	for _, dep := range t.DependsOn {
-		if dep == t.ID {
-			return fmt.Errorf("thought: enqueue %s: depends_on %q: a thought cannot depend on itself", t.ID, dep)
+	return q.validateDepsIn(depGraph{q: q}, t.ID, t.DependsOn)
+}
+
+// validateDepsIn is the one dependency validator: it checks deps for the
+// thought id against g. Enqueue runs it against the live graph, Update
+// and InsertBetween against a candidate overlay (ADR 0051 decision 4 — no
+// second copy of the door rules). Caller holds q.mu.
+func (q *Queue) validateDepsIn(g depGraph, id string, deps []string) error {
+	for _, dep := range deps {
+		if dep == id {
+			return fmt.Errorf("thought: %s: depends_on %q: a thought cannot depend on itself", id, dep)
 		}
-		if _, ok := q.findByID(dep); !ok {
-			return fmt.Errorf("thought: enqueue %s: depends_on %q: %w (a successor is enqueued after its predecessor)", t.ID, dep, ErrThoughtNotFound)
+		if _, ok := g.edges(dep); !ok {
+			return fmt.Errorf("thought: %s: depends_on %q: %w (a successor is enqueued after its predecessor)", id, dep, ErrThoughtNotFound)
 		}
 	}
-	if dep, ok := q.dependsOnCycle(t); ok {
-		return fmt.Errorf("thought: enqueue %s: depends_on %q would create a dependency cycle", t.ID, dep)
+	if dep, ok := q.dependsOnCycleIn(g, id, deps); ok {
+		return fmt.Errorf("thought: %s: depends_on %q would create a dependency cycle", id, dep)
 	}
 	return nil
 }
 
-// dependsOnCycle walks the stored dependency graph from t's edges and
-// reports the id that closes a cycle back to t. The door rule above
-// (ids must already exist) makes a cycle unreachable for ordinary
-// in-process enqueues — nothing can already point at a brand-new thought
-// — but a row adopted from an external writer may point at an id that is
-// not enqueued yet, and enqueueing that id would close the loop. The
-// edge is refused rather than wedging the chain. Caller holds q.mu.
+// dependsOnCycle walks the dependency graph from t's edges and reports the
+// id that closes a cycle back to t. The door rule above (ids must already
+// exist) makes a cycle unreachable for ordinary in-process enqueues —
+// nothing can already point at a brand-new thought — but a row adopted
+// from an external writer may point at an id that is not enqueued yet, and
+// enqueueing that id would close the loop. The same guard now runs on
+// every rewire, so a mutation cannot close a cycle either. Caller holds
+// q.mu.
 func (q *Queue) dependsOnCycle(t *Thought) (string, bool) {
+	return q.dependsOnCycleIn(depGraph{q: q}, t.ID, t.DependsOn)
+}
+
+// dependsOnCycleIn walks g from deps looking for id, returning the direct
+// dependency through which the walk closes back on id.
+func (q *Queue) dependsOnCycleIn(g depGraph, id string, deps []string) (string, bool) {
 	visited := map[string]bool{}
-	var walk func(id string) bool
-	walk = func(id string) bool {
-		if id == t.ID {
+	var walk func(cur string) bool
+	walk = func(cur string) bool {
+		if cur == id {
 			return true
 		}
-		if visited[id] {
+		if visited[cur] {
 			return false
 		}
-		visited[id] = true
-		d, ok := q.findByID(id)
+		visited[cur] = true
+		next, ok := g.edges(cur)
 		if !ok {
 			return false
 		}
-		for _, next := range d.DependsOn {
-			if walk(next) {
+		for _, dep := range next {
+			if walk(dep) {
 				return true
 			}
 		}
 		return false
 	}
-	for _, dep := range t.DependsOn {
+	for _, dep := range deps {
 		if walk(dep) {
 			return dep, true
 		}
@@ -516,6 +555,29 @@ func (q *Queue) Enqueue(t *Thought) error {
 		return err
 	}
 
+	steers, err := q.enqueueLocked(t, &evts)
+	if err != nil {
+		q.mu.Unlock()
+		return err
+	}
+	q.mu.Unlock()
+
+	q.emit(evts)
+	// Steering runs outside the lock (ADR 0035 decision 3): the bridge is
+	// injected code. A steered victim keeps running until it chooses to
+	// park, so this is a delivery, not a state transition.
+	q.deliverSteers(steers)
+	return nil
+}
+
+// enqueueLocked commits a thought that has already passed the door checks
+// (unique id, pending status, validateDeps): stamps timestamps, applies
+// the reject policy and preemption, appends to pending, collects
+// EventEnqueued, and dirty-marks it. InsertBetween composes it with a
+// rewire under one q.mu hold (ADR 0051 decision 6). Returns the steering
+// deliveries to run after unlock; an error leaves the queue untouched.
+// Caller holds q.mu.
+func (q *Queue) enqueueLocked(t *Thought, evts *[]Event) ([]string, error) {
 	// Arrival time is the queue's tiebreak (ADR 0035 decision 4), so a
 	// thought that arrives without one would tie with every other
 	// unstamped arrival at the zero time. Stamp it here, at the door,
@@ -527,8 +589,7 @@ func (q *Queue) Enqueue(t *Thought) error {
 	// Reject policy: reject when NO slot is immediately available and
 	// the thought can't preempt one.
 	if q.cfg.SlotExhaustion == PolicyReject && q.findSlotFor(t) == "" && q.preemptCandidate(t) == "" {
-		q.mu.Unlock()
-		return fmt.Errorf("thought: all slots full (policy: reject)")
+		return nil, fmt.Errorf("thought: all slots full (policy: reject)")
 	}
 
 	// Preemption: a high-priority thought with no free slot pauses the
@@ -543,23 +604,16 @@ func (q *Queue) Enqueue(t *Thought) error {
 	// its own parent at p4 (NAVI-657).
 	if q.findSlotFor(t) == "" && q.depsSatisfied(t) {
 		if victim := q.preemptCandidate(t); victim != "" {
-			q.preempt(victim, t, &evts)
+			q.preempt(victim, t, evts)
 		}
 	}
-	collect(&evts, EventEnqueued, t.ID, fmt.Sprintf("priority %d", t.EffectivePriority()))
+	collect(evts, EventEnqueued, t.ID, fmt.Sprintf("priority %d", t.EffectivePriority()))
 	// NAVI-338 memory-first: mark dirty (in-memory, zero I/O in the
 	// critical section); the flusher persists outside the lock.
 	q.markDirty(t)
 	steers := q.pendingSteers
 	q.pendingSteers = nil
-	q.mu.Unlock()
-
-	q.emit(evts)
-	// Steering runs outside the lock (ADR 0035 decision 3): the bridge is
-	// injected code. A steered victim keeps running until it chooses to
-	// park, so this is a delivery, not a state transition.
-	q.deliverSteers(steers)
-	return nil
+	return steers, nil
 }
 
 // Dequeue claims the highest-priority pending thought that is DUE and
@@ -698,9 +752,20 @@ func (q *Queue) park(id string, checkpoint []byte, reason ParkReason, withNote b
 	var evts []Event
 
 	q.mu.Lock()
+	err := q.parkLocked(id, checkpoint, reason, withNote, note, &evts)
+	q.mu.Unlock()
+
+	q.emit(evts)
+	return err
+}
+
+// parkLocked is the parked transition shared by the public park forms and
+// Queue.Update's lifecycle dispatch, so the transition matrix and the
+// durability-critical synchronous write stay in one place. Caller holds
+// q.mu; events are collected for emission after unlock.
+func (q *Queue) parkLocked(id string, checkpoint []byte, reason ParkReason, withNote bool, note string, evts *[]Event) error {
 	t, idx := q.findRunning(id)
 	if t == nil {
-		q.mu.Unlock()
 		return fmt.Errorf("thought: %s: %w (not running)", id, ErrThoughtNotFound)
 	}
 	t.Checkpoint = checkpoint
@@ -717,7 +782,6 @@ func (q *Queue) park(id string, checkpoint []byte, reason ParkReason, withNote b
 		t.ParkNote = note
 	}
 	if err := t.Transition(ThoughtPaused); err != nil {
-		q.mu.Unlock()
 		return err
 	}
 	delete(q.unconsumedInput, id)
@@ -732,13 +796,9 @@ func (q *Queue) park(id string, checkpoint []byte, reason ParkReason, withNote b
 	// kill-and-lose promise — the checkpoint MUST be on disk at park
 	// time. Synchronous write, then emit.
 	if err := q.syncSave(t); err != nil {
-		q.mu.Unlock()
 		return err
 	}
-	collect(&evts, EventPaused, id, string(t.ParkReason))
-	q.mu.Unlock()
-
-	q.emit(evts)
+	collect(evts, EventPaused, id, string(t.ParkReason))
 	return nil
 }
 
@@ -774,13 +834,21 @@ func (q *Queue) Resume(id string) error {
 	var evts []Event
 
 	q.mu.Lock()
+	err := q.resumeLocked(id, &evts)
+	q.mu.Unlock()
+
+	q.emit(evts)
+	return err
+}
+
+// resumeLocked is the paused → pending path shared by Resume and
+// Queue.Update's lifecycle dispatch. Caller holds q.mu.
+func (q *Queue) resumeLocked(id string, evts *[]Event) error {
 	t, idx := q.findIn(q.paused, id)
 	if t == nil {
-		q.mu.Unlock()
 		return fmt.Errorf("thought: %s: %w (not paused)", id, ErrThoughtNotFound)
 	}
 	if err := t.Transition(ThoughtPending); err != nil {
-		q.mu.Unlock()
 		return err
 	}
 	q.paused = append(q.paused[:idx], q.paused[idx+1:]...)
@@ -791,10 +859,7 @@ func (q *Queue) Resume(id string) error {
 	q.sortPending()
 	// NAVI-338: dirty mark.
 	q.markDirty(t)
-	collect(&evts, EventResumed, id, "")
-	q.mu.Unlock()
-
-	q.emit(evts)
+	collect(evts, EventResumed, id, "")
 	return nil
 }
 
@@ -805,52 +870,52 @@ func (q *Queue) Cancel(id string) error {
 	var evts []Event
 
 	q.mu.Lock()
+	err := q.cancelLocked(id, &evts)
+	q.mu.Unlock()
+	q.emit(evts)
+	return err
+}
+
+// cancelLocked is the pending/paused → cancelled path shared by Cancel and
+// Queue.Update's lifecycle dispatch. Caller holds q.mu.
+func (q *Queue) cancelLocked(id string, evts *[]Event) error {
 	if t, idx := q.findRunning(id); t != nil {
 		_ = idx // running thoughts cancel via Pause first
-		q.mu.Unlock()
 		return fmt.Errorf("thought: %s is running — pause it before cancelling", id)
 	}
 	if t, idx := q.findIn(q.pending, id); t != nil {
 		if err := t.Transition(ThoughtCancelled); err != nil {
-			q.mu.Unlock()
 			return err
 		}
 		q.pending = append(q.pending[:idx], q.pending[idx+1:]...)
 		q.running = append(q.running, t) // terminal: kept for inspection
-		collect(&evts, EventCancelled, id, "")
+		collect(evts, EventCancelled, id, "")
 		// NAVI-338: dirty mark.
 		q.markDirty(t)
-		q.failDependents(id, "cancelled", &evts)
-		q.mu.Unlock()
-		q.emit(evts)
+		q.failDependents(id, "cancelled", evts)
 		return nil
 	}
 	if t, idx := q.findIn(q.paused, id); t != nil {
 		if err := t.Transition(ThoughtCancelled); err != nil {
-			q.mu.Unlock()
 			return err
 		}
 		q.paused = append(q.paused[:idx], q.paused[idx+1:]...)
 		q.running = append(q.running, t)
-		collect(&evts, EventCancelled, id, "")
+		collect(evts, EventCancelled, id, "")
 		// NAVI-338: dirty mark.
 		q.markDirty(t)
-		q.failDependents(id, "cancelled", &evts)
+		q.failDependents(id, "cancelled", evts)
 		// A cancelled thought can never complete, so any victim it parked
 		// would be stranded with a dangling PreemptedBy. Cancellation is a
 		// terminal state, so it releases them exactly as a completion does.
-		q.resumeVictimsOf(id, &evts)
-		q.mu.Unlock()
-		q.emit(evts)
+		q.resumeVictimsOf(id, evts)
 		return nil
 	}
 	if t, _ := q.findIn(q.awaiting, id); t != nil {
-		q.mu.Unlock()
 		// ADR 0050 decision 8: awaiting_input is a conversation waiting for
 		// the user, not cancelled work; cancelling it is not its close path.
 		return fmt.Errorf("%w: thought %s: awaiting_input cannot be cancelled (close the conversation instead)", ErrInvalidTransition, id)
 	}
-	q.mu.Unlock()
 	return fmt.Errorf("thought: %s: %w", id, ErrThoughtNotFound)
 }
 
@@ -1503,35 +1568,38 @@ func (q *Queue) Retry(id string) error {
 	var evts []Event
 
 	q.mu.Lock()
+	err := q.retryLocked(id, &evts)
+	q.mu.Unlock()
 
+	q.emit(evts)
+	return err
+}
+
+// retryLocked is the failed → pending path shared by Retry and
+// Queue.Update's lifecycle dispatch. Caller holds q.mu.
+func (q *Queue) retryLocked(id string, evts *[]Event) error {
 	// Fail parks failed thoughts in q.pending: flip in place —
 	// appending again would duplicate the entry (ghost thought).
 	if t, _ := q.findIn(q.pending, id); t != nil {
 		if t.Status != ThoughtFailed {
-			q.mu.Unlock()
 			return fmt.Errorf("thought: %s: %w: status %s is not failed", id, ErrInvalidTransition, t.Status)
 		}
 		if err := t.Retry(); err != nil {
-			q.mu.Unlock()
 			return err
 		}
 		q.sortPending()
-		collect(&evts, EventEnqueued, id, "retry")
+		collect(evts, EventEnqueued, id, "retry")
 		// NAVI-338: dirty mark.
 		q.markDirty(t)
-		q.mu.Unlock()
-		q.emit(evts)
 		return nil
 	}
 
 	// Coming from elsewhere (e.g. the terminal list): re-queue.
 	t, err := q.lookup(id)
 	if err != nil {
-		q.mu.Unlock()
 		return err
 	}
 	if err := t.Retry(); err != nil {
-		q.mu.Unlock()
 		return err
 	}
 	q.pending = append(q.pending, t)
@@ -1539,12 +1607,9 @@ func (q *Queue) Retry(id string) error {
 		q.terminal = append(q.terminal[:idx], q.terminal[idx+1:]...)
 	}
 	q.sortPending()
-	collect(&evts, EventEnqueued, id, "retry")
+	collect(evts, EventEnqueued, id, "retry")
 	// NAVI-338: dirty mark.
 	q.markDirty(t)
-	q.mu.Unlock()
-
-	q.emit(evts)
 	return nil
 }
 
@@ -1602,9 +1667,10 @@ func (q *Queue) AppendContext(id, msg string) error {
 
 // MergeMetadata merges key/value pairs into a thought's metadata, leaving keys
 // not listed alone (ADR 0036 decision 5's "status or metadata adjustment", so a
-// thought can tag why or where it shelved work). It refuses to touch the origin
-// tag: that is the safety rail which keeps self-scheduled work in the
-// conservative band, and it is not a thought's to rewrite.
+// thought can tag why or where it shelved work). It refuses to touch the
+// queue-owned tags: the origin tag (the safety rail which keeps self-scheduled
+// work in the conservative band) and implicit_dep (the creator edge ADR 0051
+// decision 7 keeps queue-owned). Neither is a thought's to rewrite.
 func (q *Queue) MergeMetadata(id string, merge map[string]string) error {
 	if len(merge) == 0 {
 		return nil
@@ -1615,8 +1681,8 @@ func (q *Queue) MergeMetadata(id string, merge map[string]string) error {
 	if err != nil {
 		return err
 	}
-	if _, ok := merge[MetadataOrigin]; ok {
-		return fmt.Errorf("thought: %s: metadata %q is not writable", id, MetadataOrigin)
+	if err := checkWritableMetadata(id, merge); err != nil {
+		return err
 	}
 	if t.Metadata == nil {
 		t.Metadata = map[string]string{}

@@ -58,9 +58,10 @@ const verifyIDPrefix = "verify-"
 type planClose struct {
 	navi *Navi
 
-	mu      sync.Mutex
-	pending map[string]bool
-	wake    chan struct{}
+	mu       sync.Mutex
+	pending  map[string]bool
+	sweepAll bool // a graph change may have closed a plan: re-evaluate every complete stage
+	wake     chan struct{}
 }
 
 func newPlanClose(n *Navi) *planClose {
@@ -79,6 +80,22 @@ func (p *planClose) signal(id string) {
 	select {
 	case p.wake <- struct{}{}:
 	default: // a sweep is already pending; it will see this id
+	}
+}
+
+// signalGraphChange records that the dependency graph moved (ADR 0051
+// decision 9). A graph change can make a plan succeed — removing a pending
+// member from the component — with no EventCompleted firing at all, and the
+// edited thought may itself be pending, so the sweep re-evaluates every
+// complete stage's plan rather than only the edited id. Like signal, it
+// never blocks and never touches the queue.
+func (p *planClose) signalGraphChange() {
+	p.mu.Lock()
+	p.sweepAll = true
+	p.mu.Unlock()
+	select {
+	case p.wake <- struct{}{}:
+	default: // a sweep is already pending; it will see the flag
 	}
 }
 
@@ -104,10 +121,28 @@ func (p *planClose) sweep() {
 		ids = append(ids, id)
 	}
 	p.pending = make(map[string]bool)
+	sweepAll := p.sweepAll
+	p.sweepAll = false
 	p.mu.Unlock()
 
+	if sweepAll {
+		// Re-evaluate every plan: a rewire can succeed a plan without a
+		// completion event (ADR 0051 decision 9). closeOne's existing
+		// dedupe (the plan id and the sink match) keeps this idempotent.
+		for _, t := range p.navi.Thoughts.GetThoughts() {
+			if t.Status == thought.ThoughtComplete && !t.IsVerification() {
+				ids = append(ids, t.ID)
+			}
+		}
+	}
+
 	sort.Strings(ids) // deterministic within a sweep
+	seen := make(map[string]bool, len(ids))
 	for _, id := range ids {
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
 		p.closeOne(id, p.navi.Thoughts.GetThoughts())
 	}
 }

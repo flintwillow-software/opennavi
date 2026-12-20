@@ -268,6 +268,12 @@ const (
 	// MetadataOrigin is the key whose OriginSelf/OriginTool value tags a
 	// thought as self-scheduled (the priority clamp).
 	MetadataOrigin = "origin"
+	// MetadataImplicitDep names the creator id of an implicit scheduling edge
+	// (NAVI-657): the child waits for its creator, and thought.Plan skips the
+	// edge in both directions so a scheduling gate is not a plan stage. It is
+	// queue-owned: MergeMetadata and Queue.Update refuse to write it, and
+	// dependency edits preserve the edge (ADR 0051 decision 7).
+	MetadataImplicitDep = "implicit_dep"
 	// MetadataRole names what a thought is for, when that is not obvious
 	// from its prompt.
 	MetadataRole = "role"
@@ -552,6 +558,14 @@ const (
 	// EventPersistFailed fires when a worker cannot persist a thought
 	// transition — in-memory and stored state may have diverged.
 	EventPersistFailed EventKind = "persist_failed"
+	// EventGraphChanged fires when Queue.Update (single or batch),
+	// UpdateDependencies or InsertBetween changes a thought's operational
+	// fields — its dependency edges, prompt, context, priority or metadata
+	// (ADR 0051 decision 8). Detail names what changed (e.g. the new
+	// dependency set). It takes no status Transition: blockedness is derived
+	// from the edges, and lifecycle actions on the same seam emit their own
+	// lifecycle events.
+	EventGraphChanged EventKind = "graph_changed"
 )
 
 // EventResumed details that distinguish an awaiting_input conversation's
