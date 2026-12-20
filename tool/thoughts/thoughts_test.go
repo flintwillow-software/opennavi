@@ -386,6 +386,427 @@ func TestThoughtsUpdateContextAppend(t *testing.T) {
 	}
 }
 
+// ── thoughts_update: depends_on, content, retry, batch (NAVI-673) ────
+
+// TestThoughtsUpdateDependsOnRewire pins ADR 0051 decision 10: depends_on is
+// the full replacement explicit set ([] clears), validated through the
+// queue's own door check — the error names the id and the rule and leaves
+// the record unchanged — and the result is the existing thought-view shape.
+func TestThoughtsUpdateDependsOnRewire(t *testing.T) {
+	q := routeQueue(t)
+	reg := toolRegistry(t, q)
+	for _, th := range []*thought.Thought{
+		{ID: "a", Prompt: "a", Priority: 4, Status: thought.ThoughtPending},
+		{ID: "b", Prompt: "b", Priority: 4, Status: thought.ThoughtPending},
+		{ID: "c", Prompt: "c", Priority: 4, Status: thought.ThoughtPending, DependsOn: []string{"b"}},
+	} {
+		if err := q.Enqueue(th); err != nil {
+			t.Fatalf("enqueue %s: %v", th.ID, err)
+		}
+	}
+
+	// Replace the explicit set; the result is the thought view (object).
+	out, err := dispatch(t, reg, "thoughts_update", `{"id":"b","depends_on":["a"]}`)
+	if err != nil {
+		t.Fatalf("thoughts_update(depends_on): %v", err)
+	}
+	var view map[string]any
+	if err := json.Unmarshal([]byte(out), &view); err != nil {
+		t.Fatalf("decode: %v (output %q)", err, out)
+	}
+	if view["id"] != "b" {
+		t.Fatalf("result id = %v, want b", view["id"])
+	}
+	deps := view["depends_on"].([]any)
+	if len(deps) != 1 || deps[0] != "a" {
+		t.Fatalf("result depends_on = %v, want [a]", deps)
+	}
+	got, _ := q.GetThought("b")
+	if len(got.DependsOn) != 1 || got.DependsOn[0] != "a" {
+		t.Fatalf("b.DependsOn = %v, want [a]", got.DependsOn)
+	}
+
+	// [] clears the explicit set (the full replacement).
+	if _, err := dispatch(t, reg, "thoughts_update", `{"id":"b","depends_on":[]}`); err != nil {
+		t.Fatalf("clear depends_on: %v", err)
+	}
+	got, _ = q.GetThought("b")
+	if len(got.DependsOn) != 0 {
+		t.Fatalf("cleared b.DependsOn = %v, want empty", got.DependsOn)
+	}
+
+	// Put an edge back so the refusals below can prove they change nothing.
+	if _, err := dispatch(t, reg, "thoughts_update", `{"id":"b","depends_on":["a"]}`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unknown dependency id: the queue's error names the id and the rule.
+	_, err = dispatch(t, reg, "thoughts_update", `{"id":"b","depends_on":["ghost"]}`)
+	if err == nil {
+		t.Fatal("unknown dependency id should be refused")
+	}
+	if !strings.Contains(err.Error(), "ghost") || !errors.Is(err, thought.ErrThoughtNotFound) {
+		t.Fatalf("unknown dependency err = %v, want the queue's ErrThoughtNotFound naming ghost", err)
+	}
+	got, _ = q.GetThought("b")
+	if len(got.DependsOn) != 1 || got.DependsOn[0] != "a" {
+		t.Fatalf("rejected depends_on changed b to %v", got.DependsOn)
+	}
+
+	// Self-dependency: refused naming the rule, record unchanged.
+	_, err = dispatch(t, reg, "thoughts_update", `{"id":"c","depends_on":["c"]}`)
+	if err == nil || !strings.Contains(err.Error(), "itself") {
+		t.Fatalf("self-dependency err = %v, want refusal naming itself", err)
+	}
+	got, _ = q.GetThought("c")
+	if len(got.DependsOn) != 1 || got.DependsOn[0] != "b" {
+		t.Fatalf("rejected self-dependency changed c to %v", got.DependsOn)
+	}
+
+	// Cycle: c depends on b, so b depending on c closes b -> c -> b. The
+	// error names the id on the closing edge and the record is unchanged.
+	_, err = dispatch(t, reg, "thoughts_update", `{"id":"b","depends_on":["c"]}`)
+	if err == nil || !strings.Contains(err.Error(), "cycle") || !strings.Contains(err.Error(), "c") {
+		t.Fatalf("cycle err = %v, want a cycle refusal naming c", err)
+	}
+	got, _ = q.GetThought("b")
+	if len(got.DependsOn) != 1 || got.DependsOn[0] != "a" {
+		t.Fatalf("rejected cycle changed b.DependsOn to %v", got.DependsOn)
+	}
+}
+
+// TestThoughtsUpdateContentRetryAndImmutable pins the content fields and the
+// retry action: prompt/context replace, context_append appends, retry reopens
+// a failed thought (and is refused on a non-failed one), and complete and
+// cancelled records are immutable.
+func TestThoughtsUpdateContentRetryAndImmutable(t *testing.T) {
+	q := routeQueue(t)
+	reg := toolRegistry(t, q)
+	if err := q.Enqueue(&thought.Thought{
+		ID: "c1", Prompt: "old prompt", Context: "old context",
+		Priority: 4, Status: thought.ThoughtPending,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// prompt and context replace rather than append.
+	if _, err := dispatch(t, reg, "thoughts_update", `{"id":"c1","prompt":"new prompt","context":"new context"}`); err != nil {
+		t.Fatalf("thoughts_update(prompt/context): %v", err)
+	}
+	got, _ := q.GetThought("c1")
+	if got.Prompt != "new prompt" || got.Context != "new context" {
+		t.Fatalf("replaced prompt/context = %q / %q", got.Prompt, got.Context)
+	}
+
+	// context_append still appends on the newline boundary.
+	if _, err := dispatch(t, reg, "thoughts_update", `{"id":"c1","context_append":"extra constraint"}`); err != nil {
+		t.Fatalf("context_append: %v", err)
+	}
+	got, _ = q.GetThought("c1")
+	if got.Context != "new context\nextra constraint" {
+		t.Fatalf("context after append = %q", got.Context)
+	}
+
+	// retry is refused on a thought that is not failed.
+	_, err := dispatch(t, reg, "thoughts_update", `{"id":"c1","status":"retry"}`)
+	if err == nil || !strings.Contains(err.Error(), "not failed") {
+		t.Fatalf("retry on pending err = %v, want refusal naming not failed", err)
+	}
+
+	// A complete thought cannot be edited. (Claim it before f1 is enqueued:
+	// f1 will later be failed and retried at the same priority.)
+	if err := q.Enqueue(&thought.Thought{ID: "done1", Prompt: "done", Priority: 0, Status: thought.ThoughtPending}); err != nil {
+		t.Fatal(err)
+	}
+	if claimed, ok := q.Dequeue(); !ok || claimed.ID != "done1" {
+		t.Fatalf("claim done1 = %+v (ok=%v), want done1", claimed, ok)
+	}
+	if err := q.Complete("done1", "ok"); err != nil {
+		t.Fatal(err)
+	}
+	_, err = dispatch(t, reg, "thoughts_update", `{"id":"done1","prompt":"rewrite"}`)
+	if err == nil || !strings.Contains(err.Error(), "complete") {
+		t.Fatalf("complete edit err = %v, want a refusal naming complete", err)
+	}
+	_, err = dispatch(t, reg, "thoughts_update", `{"id":"done1","depends_on":[]}`)
+	if err == nil || !strings.Contains(err.Error(), "complete") {
+		t.Fatalf("complete rewire err = %v, want a refusal naming complete", err)
+	}
+
+	// A failed thought can be edited and reopened with status retry.
+	if err := q.Enqueue(&thought.Thought{ID: "f1", Prompt: "failing", Priority: 0, Status: thought.ThoughtPending}); err != nil {
+		t.Fatal(err)
+	}
+	if claimed, ok := q.Dequeue(); !ok || claimed.ID != "f1" {
+		t.Fatalf("claim f1 = %+v (ok=%v), want f1", claimed, ok)
+	}
+	if err := q.Fail("f1", "boom"); err != nil {
+		t.Fatal(err)
+	}
+	out, err := dispatch(t, reg, "thoughts_update", `{"id":"f1","prompt":"fixed prompt","status":"retry"}`)
+	if err != nil {
+		t.Fatalf("retry with edit: %v", err)
+	}
+	var view map[string]any
+	if err := json.Unmarshal([]byte(out), &view); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if view["status"] != "pending" {
+		t.Fatalf("retry result status = %v, want pending", view["status"])
+	}
+	got, _ = q.GetThought("f1")
+	if got.Status != thought.ThoughtPending || got.Prompt != "fixed prompt" {
+		t.Fatalf("after retry = status %s prompt %q, want pending / fixed prompt", got.Status, got.Prompt)
+	}
+
+	// A cancelled thought cannot be edited either.
+	if err := q.Enqueue(&thought.Thought{ID: "cx1", Prompt: "cancel me", Priority: 4, Status: thought.ThoughtPending}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dispatch(t, reg, "thoughts_update", `{"id":"cx1","status":"cancel"}`); err != nil {
+		t.Fatal(err)
+	}
+	_, err = dispatch(t, reg, "thoughts_update", `{"id":"cx1","prompt":"rewrite"}`)
+	if err == nil || !strings.Contains(err.Error(), "cancelled") {
+		t.Fatalf("cancelled edit err = %v, want a refusal naming cancelled", err)
+	}
+}
+
+// TestThoughtsUpdateBatch pins the batch form (ADR 0051 decision 10): an
+// updates array maps onto one Queue.Update call, so valid entries all land and
+// one invalid entry leaves every thought unchanged; duplicate ids are refused;
+// and the single form is the one-entry batch.
+func TestThoughtsUpdateBatch(t *testing.T) {
+	t.Run("valid batch applies every entry and returns the updated views in order", func(t *testing.T) {
+		q := routeQueue(t)
+		reg := toolRegistry(t, q)
+		for _, id := range []string{"a", "b", "c"} {
+			if err := q.Enqueue(&thought.Thought{ID: id, Prompt: "task " + id, Priority: 4, Status: thought.ThoughtPending}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		out, err := dispatch(t, reg, "thoughts_update",
+			`{"updates":[{"id":"b","depends_on":["a"]},{"id":"c","depends_on":["b"],"prompt":"stage c"}]}`)
+		if err != nil {
+			t.Fatalf("batch update: %v", err)
+		}
+		items := decodeList(t, out)
+		if len(items) != 2 || items[0]["id"] != "b" || items[1]["id"] != "c" {
+			t.Fatalf("batch result = %v, want views for [b c] in order", searchIDs(items))
+		}
+		gotB, _ := q.GetThought("b")
+		gotC, _ := q.GetThought("c")
+		if len(gotB.DependsOn) != 1 || gotB.DependsOn[0] != "a" {
+			t.Fatalf("b.DependsOn = %v, want [a]", gotB.DependsOn)
+		}
+		if len(gotC.DependsOn) != 1 || gotC.DependsOn[0] != "b" || gotC.Prompt != "stage c" {
+			t.Fatalf("c = deps %v prompt %q, want [b] / stage c", gotC.DependsOn, gotC.Prompt)
+		}
+	})
+
+	t.Run("one invalid entry leaves every thought unchanged", func(t *testing.T) {
+		q := routeQueue(t)
+		reg := toolRegistry(t, q)
+		for _, id := range []string{"a", "b"} {
+			if err := q.Enqueue(&thought.Thought{ID: id, Prompt: "task " + id, Priority: 4, Status: thought.ThoughtPending}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_, err := dispatch(t, reg, "thoughts_update",
+			`{"updates":[{"id":"a","prompt":"should not land"},{"id":"b","depends_on":["ghost"]}]}`)
+		if err == nil || !strings.Contains(err.Error(), "ghost") {
+			t.Fatalf("batch with unknown dep err = %v, want refusal naming ghost", err)
+		}
+		gotA, _ := q.GetThought("a")
+		gotB, _ := q.GetThought("b")
+		if gotA.Prompt != "task a" {
+			t.Fatalf("valid entry landed despite rejected batch: a.Prompt = %q", gotA.Prompt)
+		}
+		if len(gotB.DependsOn) != 0 {
+			t.Fatalf("rejected entry changed b.DependsOn to %v", gotB.DependsOn)
+		}
+	})
+
+	t.Run("duplicate ids are refused", func(t *testing.T) {
+		q := routeQueue(t)
+		reg := toolRegistry(t, q)
+		if err := q.Enqueue(&thought.Thought{ID: "a", Prompt: "task a", Priority: 4, Status: thought.ThoughtPending}); err != nil {
+			t.Fatal(err)
+		}
+		_, err := dispatch(t, reg, "thoughts_update",
+			`{"updates":[{"id":"a","prompt":"one"},{"id":"a","prompt":"two"}]}`)
+		if err == nil || !strings.Contains(err.Error(), "duplicate") {
+			t.Fatalf("duplicate-id batch err = %v, want refusal naming duplicate", err)
+		}
+		got, _ := q.GetThought("a")
+		if got.Prompt != "task a" {
+			t.Fatalf("duplicate-id batch changed a.Prompt to %q", got.Prompt)
+		}
+	})
+
+	t.Run("a cycle only the combination closes is caught", func(t *testing.T) {
+		q := routeQueue(t)
+		reg := toolRegistry(t, q)
+		for _, id := range []string{"x", "y"} {
+			if err := q.Enqueue(&thought.Thought{ID: id, Prompt: "task " + id, Priority: 4, Status: thought.ThoughtPending}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_, err := dispatch(t, reg, "thoughts_update",
+			`{"updates":[{"id":"x","depends_on":["y"]},{"id":"y","depends_on":["x"]}]}`)
+		if err == nil || !strings.Contains(err.Error(), "cycle") {
+			t.Fatalf("combination cycle err = %v, want a cycle refusal", err)
+		}
+		gotX, _ := q.GetThought("x")
+		gotY, _ := q.GetThought("y")
+		if len(gotX.DependsOn) != 0 || len(gotY.DependsOn) != 0 {
+			t.Fatalf("rejected batch left edges x=%v y=%v", gotX.DependsOn, gotY.DependsOn)
+		}
+	})
+
+	t.Run("the single form is a one-entry atomic batch", func(t *testing.T) {
+		q := routeQueue(t)
+		reg := toolRegistry(t, q)
+		if err := q.Enqueue(&thought.Thought{ID: "a", Prompt: "task a", Priority: 4, Status: thought.ThoughtPending}); err != nil {
+			t.Fatal(err)
+		}
+		// The prompt edit and the bad edge are one entry: the rejection must
+		// roll back the prompt too.
+		_, err := dispatch(t, reg, "thoughts_update", `{"id":"a","prompt":"should not land","depends_on":["ghost"]}`)
+		if err == nil || !strings.Contains(err.Error(), "ghost") {
+			t.Fatalf("single-form rejection err = %v, want refusal naming ghost", err)
+		}
+		got, _ := q.GetThought("a")
+		if got.Prompt != "task a" || len(got.DependsOn) != 0 {
+			t.Fatalf("rejected single form partially applied: prompt %q deps %v", got.Prompt, got.DependsOn)
+		}
+		// Success returns the single thought view (object), not an array.
+		out, err := dispatch(t, reg, "thoughts_update", `{"id":"a","prompt":"landed"}`)
+		if err != nil {
+			t.Fatalf("single form: %v", err)
+		}
+		var view map[string]any
+		if err := json.Unmarshal([]byte(out), &view); err != nil {
+			t.Fatalf("single form result is not one thought object: %v (%q)", err, out)
+		}
+		if view["id"] != "a" || view["prompt"] != "landed" {
+			t.Fatalf("single form result = %v", view)
+		}
+	})
+}
+
+// TestThoughtsUpdateSchemaShape pins the schema itself: the new fields are
+// accepted in both forms, unknown properties stay rejected (including inside
+// an updates entry), and status accepts retry. thoughts_create with
+// depends_on still works and names the edit path.
+func TestThoughtsUpdateSchemaShape(t *testing.T) {
+	var update registry.ToolDefinition
+	for _, def := range Definitions() {
+		if def.Name == "thoughts_update" {
+			update = def
+		}
+	}
+	if update.Name == "" {
+		t.Fatal("thoughts_update definition not found")
+	}
+	accept := []string{
+		`{"id":"t1","depends_on":[]}`,
+		`{"id":"t1","depends_on":["t2"],"prompt":"p","context":"c","status":"retry","priority":2}`,
+		`{"updates":[{"id":"t1","depends_on":["t2"],"prompt":"p","context":"c","status":"retry","reason":"r"}]}`,
+		`{"updates":[{"id":"t1","depends_on":[],"context_append":"more"}]}`,
+	}
+	for _, raw := range accept {
+		var args map[string]any
+		if err := json.Unmarshal([]byte(raw), &args); err != nil {
+			t.Fatal(err)
+		}
+		if err := registry.ValidateArgs(update.InputSchema.Raw(), args); err != nil {
+			t.Errorf("schema rejected %s: %v", raw, err)
+		}
+	}
+	reject := []string{
+		`{"id":"t1","unknown":true}`,
+		`{"updates":[{"id":"t1","unknown":true}]}`,
+		`{"updates":[{"status":"retry"}]}`,             // entry id required
+		`{"updates":[{"id":"t1","status":"explode"}]}`, // bad enum in entry
+		`{"id":"t1","depends_on":"a"}`,                 // not an array
+		`{"id":"t1","depends_on":[""]}`,                // empty id
+		`{"id":"t1","status":"retry","prompt":""}`,     // empty prompt
+	}
+	for _, raw := range reject {
+		var args map[string]any
+		if err := json.Unmarshal([]byte(raw), &args); err != nil {
+			t.Fatal(err)
+		}
+		if err := registry.ValidateArgs(update.InputSchema.Raw(), args); err == nil {
+			t.Errorf("schema accepted %s, want rejection", raw)
+		}
+	}
+
+	// Handler guards the either/or even though the pragmatic schema subset
+	// cannot express oneOf: mixing forms and empty/absent forms are refused.
+	q := routeQueue(t)
+	reg := toolRegistry(t, q)
+	bad := []string{
+		`{}`,
+		`{"updates":[]}`,
+		`{"id":"t1","updates":[{"id":"t1","prompt":"p"}]}`,
+		`{"updates":[{"id":"t1"}]}`, // entry with no fields
+	}
+	for _, raw := range bad {
+		if _, err := dispatch(t, reg, "thoughts_update", raw); err == nil {
+			t.Errorf("thoughts_update(%s) accepted, want rejection", raw)
+		}
+	}
+
+	// The description/snippet/guidelines name the new surface, and
+	// thoughts_create still chains and names the edit path.
+	if !strings.Contains(update.Description, "depends_on") || !strings.Contains(update.Description, "updates") {
+		t.Errorf("thoughts_update description does not name depends_on/updates: %s", update.Description)
+	}
+	if !strings.Contains(update.PromptSnippet, "depends_on") {
+		t.Errorf("thoughts_update snippet does not name depends_on: %s", update.PromptSnippet)
+	}
+	guidelines := strings.Join(update.PromptGuidelines, " ")
+	if !strings.Contains(guidelines, "depends_on") || !strings.Contains(guidelines, "batch") {
+		t.Errorf("thoughts_update guidelines do not cover depends_on/batch: %s", guidelines)
+	}
+	var create registry.ToolDefinition
+	for _, def := range Definitions() {
+		if def.Name == "thoughts_create" {
+			create = def
+		}
+	}
+	createGuidelines := strings.Join(create.PromptGuidelines, " ")
+	if !strings.Contains(createGuidelines, "thoughts_update") {
+		t.Errorf("thoughts_create guideline does not name the edit path: %s", createGuidelines)
+	}
+
+	// thoughts_create still works, including depends_on chaining.
+	out, err := dispatch(t, reg, "thoughts_create", `{"prompt":"first stage"}`)
+	if err != nil {
+		t.Fatalf("thoughts_create: %v", err)
+	}
+	var first map[string]any
+	if err := json.Unmarshal([]byte(out), &first); err != nil {
+		t.Fatal(err)
+	}
+	firstID := first["id"].(string)
+	out, err = dispatch(t, reg, "thoughts_create", fmt.Sprintf(`{"prompt":"second stage","depends_on":[%q]}`, firstID))
+	if err != nil {
+		t.Fatalf("thoughts_create(depends_on): %v", err)
+	}
+	var second map[string]any
+	_ = json.Unmarshal([]byte(out), &second)
+	got, err := q.GetThought(second["id"].(string))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.DependsOn) != 1 || got.DependsOn[0] != firstID {
+		t.Fatalf("created dependency = %v, want [%s]", got.DependsOn, firstID)
+	}
+}
+
 // ── thoughts_delete ──────────────────────────────────────────
 
 func TestThoughtsDeleteDeferredAndPending(t *testing.T) {
