@@ -121,7 +121,26 @@ func (m *tuiModel) currentTarget() string {
 	if m.currentID != "" && m.isOnPage(m.currentID) {
 		return m.currentID
 	}
+	// A fresh screen with more than one dormant conversation: show the first
+	// awaiting one, which is the foreground thought waiting for the operator
+	// (ADR 0050 decision 12).
+	if id, ok := m.firstAwaiting(); ok {
+		return id
+	}
 	return ""
+}
+
+// firstAwaiting returns the first awaiting_input conversation on the page, in
+// page order. It is the fallback `current` target when nothing is running so a
+// waiting foreground thought is reachable rather than looking like an empty
+// screen.
+func (m *tuiModel) firstAwaiting() (string, bool) {
+	for _, row := range m.list.Rows {
+		if m.statusOf(row.ID) == "awaiting_input" {
+			return row.ID, true
+		}
+	}
+	return "", false
 }
 
 // selectCurrent points the `current` tab at a thought and loads its
@@ -137,16 +156,17 @@ func (m *tuiModel) selectCurrent(id string) {
 	m.loadTranscript(id)
 }
 
-// currentIsSteerable reports whether `current`'s thought takes a steer box.
+// currentIsSteerable reports whether `current`'s thought takes an input box.
 // A finished thought is readable but not steerable: the box is present only for
-// a thought that is still pending, running, or paused (NAVI-661), so there is
-// never a steer field with no live target.
+// a thought that is still pending, running, paused, or awaiting input — an
+// awaiting conversation's box is where its reply is typed (ADR 0050 decision
+// 12) — so there is never a steer field with no live target.
 func (m *tuiModel) currentIsSteerable() bool {
 	if m.currentID == "" {
 		return false
 	}
 	switch m.statusOf(m.currentID) {
-	case "pending", "running", "paused", "preempted", "blocked":
+	case "pending", "running", "paused", "awaiting_input", "preempted", "blocked":
 		return true
 	}
 	return false

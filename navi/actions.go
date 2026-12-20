@@ -41,6 +41,15 @@ func (p *thoughtProvider) act(id, action string, args map[string]any) error {
 	case "steer":
 		message, _ := args["message"].(string)
 		return p.n.Thoughts.RouteMessage(id, message)
+	case "respond":
+		// Awaiting conversations wake through Respond (ADR 0050 decision 6):
+		// append to Context and re-enter pending at the thought's own priority.
+		message, _ := args["message"].(string)
+		return p.n.Thoughts.Respond(id, message)
+	case "end":
+		// The explicit portal close (ADR 0050 decision 10): complete, never
+		// cancelled, with the closing source recorded on the record.
+		return p.n.Thoughts.CloseAwaiting(id, "portal")
 	case "pause":
 		return p.n.Thoughts.Pause(id)
 	case "resume":

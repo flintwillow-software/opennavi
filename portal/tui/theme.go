@@ -53,12 +53,13 @@ type theme struct {
 	// The block diagram's node colours. A box's OUTLINE carries the lifecycle
 	// and its text stays uniform, so a grid of boxes reads as a colour map you
 	// can scan without reading any of it.
-	boxDone    lipgloss.TerminalColor // green
-	boxNow     lipgloss.TerminalColor // blue
-	boxNext    lipgloss.TerminalColor // yellow
-	boxUpNext  lipgloss.TerminalColor // purple: the queue head
-	boxBlocked lipgloss.TerminalColor // orange
-	boxDead    lipgloss.TerminalColor // red
+	boxDone     lipgloss.TerminalColor // green
+	boxNow      lipgloss.TerminalColor // blue
+	boxNext     lipgloss.TerminalColor // yellow
+	boxUpNext   lipgloss.TerminalColor // purple: the queue head
+	boxBlocked  lipgloss.TerminalColor // orange
+	boxAwaiting lipgloss.TerminalColor // cyan: a conversation waiting for the user
+	boxDead     lipgloss.TerminalColor // red
 }
 
 // newTheme builds the theme for the current environment. Colour is disabled
@@ -122,7 +123,11 @@ func newThemeFor(colored bool) theme {
 		// than as a brighter version of pending.
 		boxUpNext:  adapt(lipgloss.Color("#6B3FA0"), lipgloss.Color("#B183F0")),
 		boxBlocked: adapt(lipgloss.Color("#A8541B"), lipgloss.Color("#E8873A")),
-		boxDead:    adapt(lipgloss.Color("#C0392B"), red),
+		// Cyan, deliberately NOT the paused orange or the running blue: a
+		// conversation waiting for your reply is its own state (ADR 0050
+		// decision 12), not a shelved thought.
+		boxAwaiting: adapt(lipgloss.Color("#007C91"), lipgloss.Color("#4FD1E8")),
+		boxDead:     adapt(lipgloss.Color("#C0392B"), red),
 	}
 }
 
@@ -347,6 +352,8 @@ func (t theme) boxColorForNext(status string, next bool) lipgloss.TerminalColor 
 		return t.boxNow
 	case "paused", "blocked", "preempted":
 		return t.boxBlocked
+	case "awaiting_input":
+		return t.boxAwaiting
 	case "failed", "cancelled":
 		return t.boxDead
 	}

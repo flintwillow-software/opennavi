@@ -90,6 +90,10 @@ func chainGlyph(status string) string {
 		return "●"
 	case "paused":
 		return "◐"
+	case "awaiting_input":
+		// A dotted circle: a conversation resting until the user replies.
+		// Distinct from the paused half-circle and the pending ring.
+		return "◌"
 	case "pending":
 		return "○"
 	case "complete":
@@ -108,7 +112,7 @@ func chainStatusRank(status string) int {
 	switch status {
 	case "running":
 		return 0
-	case "paused", "blocked", "preempted":
+	case "paused", "awaiting_input", "blocked", "preempted":
 		return 1
 	case "pending":
 		return 2
@@ -185,7 +189,10 @@ func (m *tuiModel) buildChainGrid(capRows int) *chainGrid {
 	var seeds []string
 	for _, id := range pageIDs {
 		switch m.statusOf(id) {
-		case "running", "pending", "paused", "blocked", "preempted":
+		case "running", "pending", "paused", "awaiting_input", "blocked", "preempted":
+			// An awaiting conversation is dormant foreground work waiting
+			// for a reply, and it belongs in the DAG as its own state (ADR
+			// 0050 decision 12) rather than vanishing into the fallback.
 			seeds = append(seeds, id)
 		}
 	}
@@ -449,7 +456,7 @@ func statusUrgency(status string) int {
 	switch status {
 	case "running":
 		return 0
-	case "paused", "blocked", "preempted":
+	case "paused", "awaiting_input", "blocked", "preempted":
 		return 1
 	case "pending":
 		return 2
@@ -707,7 +714,7 @@ func (m *tuiModel) tileLines(cv *chainView, w, h int) []string {
 		}
 		line := mark + " " + row.connector + glyph + " " +
 			fit(label, room) + " " +
-			m.theme.Status(row.status, row.status, statusW, alignRight)
+			m.theme.Status(row.status, statusCellLabel(row.status), statusW, alignRight)
 		out = append(out, truncate(line, w, "…"))
 	}
 	return out
@@ -743,7 +750,7 @@ func (m *tuiModel) bodyHomeFallback(f frame) []string {
 			room = 4
 		}
 		line := mark + " " + fit(prompt, room) + " " +
-			m.theme.Status(status, status, statusW, alignRight)
+			m.theme.Status(status, statusCellLabel(status), statusW, alignRight)
 		out = append(out, truncate(line, w, "…"))
 	}
 	return out

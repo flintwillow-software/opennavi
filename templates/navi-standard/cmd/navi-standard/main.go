@@ -687,9 +687,11 @@ func declarePolicy(n *navi.Navi) error {
 		// through tools, which is why memory has no `act`).
 		navi.Read("thought"),
 		navi.Act("thought", "steer"),
+		navi.Act("thought", "respond"),
 		navi.Act("thought", "pause"),
 		navi.Act("thought", "resume"),
 		navi.Act("thought", "cancel"),
+		navi.Act("thought", "end"),
 		navi.Act("thought", "retry"),
 		navi.Act("thought", "bump"),
 		// The transcript detail is its own type (a thought's entries).

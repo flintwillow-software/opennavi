@@ -420,13 +420,14 @@ func TestBoxOutlineCarriesTheLifecycle(t *testing.T) {
 	th := newThemeFor(true)
 	colour := func(s string) string { return fmt.Sprintf("%v", th.boxColorFor(s)) }
 	want := map[string]string{
-		"complete":  colour("complete"),
-		"running":   colour("running"),
-		"pending":   colour("pending"),
-		"blocked":   colour("blocked"),
-		"cancelled": colour("cancelled"),
+		"complete":       colour("complete"),
+		"running":        colour("running"),
+		"pending":        colour("pending"),
+		"blocked":        colour("blocked"),
+		"awaiting_input": colour("awaiting_input"),
+		"cancelled":      colour("cancelled"),
 	}
-	// Distinct: five lifecycles, five colours.
+	// Distinct: six lifecycles, six colours.
 	seen := map[string]string{}
 	for status, c := range want {
 		if prev, dup := seen[c]; dup {
@@ -440,6 +441,11 @@ func TestBoxOutlineCarriesTheLifecycle(t *testing.T) {
 	}
 	if colour("failed") != want["cancelled"] {
 		t.Error("failed does not use the cancelled colour")
+	}
+	// awaiting_input is a conversation waiting for the user, not a paused
+	// thought (ADR 0050 decision 12): it must read as its own state.
+	if colour("awaiting_input") == colour("paused") || colour("awaiting_input") == colour("blocked") {
+		t.Error("awaiting_input shares the paused/blocked colour")
 	}
 	// An unknown status reads as "up next" rather than shouting.
 	if colour("whatever") != want["pending"] {

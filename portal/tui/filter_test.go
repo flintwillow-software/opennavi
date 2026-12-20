@@ -358,3 +358,60 @@ func rowIDs(m *tuiModel) []string {
 }
 
 var _ = thought.ThoughtPending
+
+// TestFilterSelectsAwaitingInput: awaiting_input is part of the status filter
+// vocabulary (ADR 0050 decision 12), so the queue page can select waiting
+// conversations on their own — through the surface's Query.Filter, like every
+// other lifecycle status.
+func TestFilterSelectsAwaitingInput(t *testing.T) {
+	now := time.Now()
+	objs := []object.Object{
+		obj("wait", "awaiting_input", 4, "m", "chat with the operator", now),
+		obj("run", "running", 2, "m", "work in progress", now),
+		obj("pause", "paused", 3, "m", "shelved", now),
+		obj("done", "complete", 5, "m", "finished", now),
+	}
+	m, s := newFilterModel(t, objs)
+
+	f, errMsg := parseFilter("status:awaiting_input")
+	if errMsg != "" {
+		t.Fatalf("parseFilter rejected awaiting_input: %q", errMsg)
+	}
+	if !knownStatus("awaiting_input") {
+		t.Fatal("awaiting_input is not in the status vocabulary")
+	}
+	if !f.active() {
+		t.Fatal("parseFilter produced an inactive filter")
+	}
+	m.filter = f
+	m.refreshList()
+
+	if s.lastQ.Filter["status"] != "awaiting_input" {
+		t.Fatalf("surface filter = %#v, want status=awaiting_input", s.lastQ.Filter)
+	}
+	if got := rowIDs(m); len(got) != 1 || got[0] != "wait" {
+		t.Fatalf("filtered rows = %v, want [wait]", got)
+	}
+
+	// A multi-select containing awaiting_input goes down as $in alongside the
+	// other statuses, and still selects the waiting conversation.
+	f.toggleStatus("paused")
+	m.filter = f
+	m.refreshList()
+	in, ok := s.lastQ.Filter["status"].(map[string]any)
+	if !ok {
+		t.Fatalf("multi-status filter is not an $in: %#v", s.lastQ.Filter["status"])
+	}
+	vals, _ := in["$in"].([]any)
+	if len(vals) != 2 {
+		t.Fatalf("status $in = %#v, want two values", in["$in"])
+	}
+	if got := rowIDs(m); len(got) != 2 {
+		t.Fatalf("filtered rows = %v, want the awaiting and paused rows", got)
+	}
+
+	// The compact status cell shows a readable label for the long state.
+	if got := statusCellLabel("awaiting_input"); got != "awaiting" {
+		t.Errorf("statusCellLabel(awaiting_input) = %q, want awaiting", got)
+	}
+}
