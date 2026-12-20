@@ -57,13 +57,17 @@ type ToolPolicy struct {
 }
 
 // ThoughtQueueConfig tunes the daemon's thought queue (deployment
-// tuning: worker concurrency and priority slots). Runtime side of the
-// split — queue throughput is an operator concern, not a
-// compiled-definition concern.
+// tuning: worker concurrency, priority slots, and foreground slots).
+// Runtime side of the split — queue throughput is an operator concern,
+// not a compiled-definition concern.
 type ThoughtQueueConfig struct {
-	MaxConcurrent  int    `yaml:"max_concurrent,omitempty"`
-	PrioritySlots  int    `yaml:"priority_slots,omitempty"`
-	SlotExhaustion string `yaml:"slot_exhaustion,omitempty"`
+	MaxConcurrent int `yaml:"max_concurrent,omitempty"`
+	PrioritySlots int `yaml:"priority_slots,omitempty"`
+	// ForegroundSlots reserves capacity for foreground (interactive)
+	// thoughts, first-with-spill (ADR 0050 decision 4). Together with
+	// PrioritySlots it may not exceed MaxConcurrent.
+	ForegroundSlots int    `yaml:"foreground_slots,omitempty"`
+	SlotExhaustion  string `yaml:"slot_exhaustion,omitempty"`
 }
 
 // ToolCapsConfig tunes tool-level caps and egress policy (NAVI-272):
@@ -358,6 +362,17 @@ func (rc RuntimeConfig) Validate() error {
 		}
 		if tq.PrioritySlots < 0 {
 			return fmt.Errorf("config: thought_queue.priority_slots %d must be >= 0", tq.PrioritySlots)
+		}
+		if tq.ForegroundSlots < 0 {
+			return fmt.Errorf("config: thought_queue.foreground_slots %d must be >= 0", tq.ForegroundSlots)
+		}
+		// The reservation sum is a self-contained invariant when the block
+		// names max_concurrent; a partial block that leaves max_concurrent
+		// unset is composed with the build layer first and re-checked by
+		// thought.NewQueue on the effective config.
+		if tq.MaxConcurrent > 0 && tq.ForegroundSlots+tq.PrioritySlots > tq.MaxConcurrent {
+			return fmt.Errorf("config: thought_queue.foreground_slots + priority_slots (%d + %d) must be <= max_concurrent (%d)",
+				tq.ForegroundSlots, tq.PrioritySlots, tq.MaxConcurrent)
 		}
 		if tq.SlotExhaustion != "" && tq.SlotExhaustion != "queue" && tq.SlotExhaustion != "reject" {
 			return fmt.Errorf("config: thought_queue.slot_exhaustion %q must be \"queue\" or \"reject\"", tq.SlotExhaustion)

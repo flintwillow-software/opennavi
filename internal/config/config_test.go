@@ -97,6 +97,7 @@ session_db: /data/navi.db
 thought_queue:
   max_concurrent: 4
   priority_slots: 2
+  foreground_slots: 1
   slot_exhaustion: queue
 cron:
   schedules:
@@ -123,7 +124,7 @@ cron:
 	if rc.SessionDB != "/data/navi.db" {
 		t.Fatalf("session db = %q", rc.SessionDB)
 	}
-	if rc.ThoughtQueue == nil || rc.ThoughtQueue.MaxConcurrent != 4 || rc.ThoughtQueue.PrioritySlots != 2 {
+	if rc.ThoughtQueue == nil || rc.ThoughtQueue.MaxConcurrent != 4 || rc.ThoughtQueue.PrioritySlots != 2 || rc.ThoughtQueue.ForegroundSlots != 1 {
 		t.Fatalf("thought queue = %+v", rc.ThoughtQueue)
 	}
 	if rc.Cron == nil || len(rc.Cron.Schedules) != 1 || rc.Cron.Schedules[0].Name != "health-check" {
@@ -143,9 +144,11 @@ func TestRuntimeValidateSelfContained(t *testing.T) {
 		wantErr string
 	}{
 		{"empty ok", RuntimeConfig{}, ""},
-		{"queue ok", RuntimeConfig{ThoughtQueue: &ThoughtQueueConfig{MaxConcurrent: 2, PrioritySlots: 1, SlotExhaustion: "queue"}}, ""},
+		{"queue ok", RuntimeConfig{ThoughtQueue: &ThoughtQueueConfig{MaxConcurrent: 3, PrioritySlots: 1, ForegroundSlots: 1, SlotExhaustion: "queue"}}, ""},
 		{"negative concurrency", RuntimeConfig{ThoughtQueue: &ThoughtQueueConfig{MaxConcurrent: -1}}, "max_concurrent"},
 		{"negative slots", RuntimeConfig{ThoughtQueue: &ThoughtQueueConfig{PrioritySlots: -2}}, "priority_slots"},
+		{"negative foreground slots", RuntimeConfig{ThoughtQueue: &ThoughtQueueConfig{ForegroundSlots: -1}}, "foreground_slots"},
+		{"foreground plus priority exceeds max", RuntimeConfig{ThoughtQueue: &ThoughtQueueConfig{MaxConcurrent: 2, PrioritySlots: 1, ForegroundSlots: 2}}, "foreground_slots + priority_slots"},
 		{"bad exhaustion policy", RuntimeConfig{ThoughtQueue: &ThoughtQueueConfig{SlotExhaustion: "explode"}}, "slot_exhaustion"},
 		{"bad cron", RuntimeConfig{Cron: &CronConfig{Schedules: []CronSchedule{{Name: "a", Expr: "* * * * *"}}}}, "prompt is required"},
 		{"good cron", RuntimeConfig{Cron: &CronConfig{Schedules: []CronSchedule{{Name: "a", Expr: "* * * * *", Prompt: "p"}}}}, ""},
