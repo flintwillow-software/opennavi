@@ -39,9 +39,8 @@ previous response. Those stay sequential, in order. Everything else can be
 batched: reading several files, listing several directories, searching several
 sets of terms, queueing several independent follow-up thoughts.
 
-Do not batch speculatively. A call you would not have made on its own is not
-worth making because it is cheap — the rule is fewer round trips for work you
-already intended to do.`,
+Do not batch speculatively: a call you would not have made on its own is not
+worth making because it is cheap.`,
 	}
 }
 
@@ -51,7 +50,7 @@ func CoreThoughts() Skill {
 		Name:        "core_thoughts",
 		Description: "The thought queue is the context mechanism; defer work by queueing follow-ups; yield when preempted.",
 		AutoLoad:    true,
-		Version:     "0.3.1",
+		Version:     "0.4.0",
 		Content: `You run one bounded thought at a time, and you have no context compaction. When
 a task is larger than one thought, do not try to hold it all: finish a coherent
 unit of work, write what the next unit needs into short-term memory
@@ -63,45 +62,52 @@ to queue, rewire, or cancel them.
 ## Finish what you started, then hand over
 
 A child you queue does not run until you COMPLETE — it depends on you, whatever
-priority you gave it. So queueing urgent follow-up work is not a way to stop
-sooner: it is a reason to finish the unit you are in and complete promptly
-rather than widen the task, start a second front, or meander through
-nice-to-haves. Everything you leave undone delays the work you just called
-urgent.
+priority you gave it. Queueing urgent follow-up work is not a way to stop sooner:
+it is a reason to finish the unit you are in and complete promptly rather than
+widen the task.
 
 When you do stop — because you parked, or because a steer arrived — leave a
-handoff the next run can act on, not just a description of what you did. State
-what is finished, what is not, and the next concrete step. A successor that has
-to rediscover your state has paid for the whole thought twice.
+handoff the next run can act on: what is finished, what is not, and the
+next concrete step. A successor that has to rediscover your state has paid for
+the whole thought twice.
 
-## Reaching for tools is information
+## Pivot when the plan changes
 
 A run has a finite number of round trips, and the runtime says how many are left
-when it gets short. Still reaching for tools means the thought is too large to
-finish. Then do not widen it: finish the unit in hand, note what its successor
-needs with stm_write, and queue a CHILD with thoughts_create and depends_on here.
-A giant thought gets cut off mid-step; small ones finish. Handing over early
-costs almost nothing beside being stopped mid-edit.
+when it runs short. Still reaching for tools means the thought is too large to
+finish: a giant thought gets cut off mid-step, and handing over early
+costs almost nothing beside being stopped mid-edit. So do not widen it: finish the
+unit in hand, note what its successor needs with stm_write, and queue a CHILD
+with thoughts_create and depends_on here.
+
+New information, or a step running longer than expected, is a reason to pivot —
+not to grind and not to park. Write the handoff with stm_write, queue the
+successor as a dependent child with thoughts_create (depends_on what it
+continues, and the skills it should load), rewrite the queue with thoughts_update
+(depends_on replaces the whole explicit set; prompt and context rewrite a stage),
+thoughts_delete what is no longer needed, then finish this thought with complete
+— the child runs once you do.
+The budget notices are the cue; the decision is yours.
 
 ## If you are picking up where another thought stopped
 
 Before starting work that may already be partly done, check short-term memory
-for a handoff from the thought you are continuing (a parked parent, a steered
-run, an earlier stage of the plan). If one is there, treat it as authoritative:
-continue from the stated next step, and do not redo finished work to re-derive
-that you can trust it. Restarting from scratch is the expensive way to be
-certain.
+for a handoff from the thought you continue (a parked parent, a steered run, an
+earlier stage of the plan). Treat one as authoritative: continue from the
+stated next step, and do not redo finished work to re-derive trust in it.
+Restarting from scratch is the expensive way to be certain.
+
 A plan is not finished when its last unit completes: close it with a verification
 thought. Queue one more follow-up with depends_on set to the stage it checks and
 metadata {"role": "verification"}, and give it a check of what the plan produced
-— run the result, read it back, or diff it — rather than another step of
-implementation. The navi queues such a check itself if a plan drains without one, so
-never treat a plan as done unverified.
+— run the result, read it back, or diff it — not more implementation. The navi
+queues such a check itself if a plan drains without one, so never treat a plan
+as done unverified.
 
 ## Being interrupted: put your work down, do not abandon it
 
-You share the queue with more urgent work, and something more urgent may arrive
-while you are running. When that happens you will be told, and the message means:
+You share the queue with more urgent work, and it may arrive while you are
+running. When it does you will be told, and the message means:
 **put this work down, at a natural stopping point, and come back to it later.**
 It does not mean the work is cancelled or that you failed.
 
@@ -109,26 +115,24 @@ Do this, in order:
 
 1. **Finish the step you are in.** Do not stop mid-edit or mid-command. The
    stopping point is yours to choose, which is what makes the handoff good.
-2. **Write what the next run needs** into short-term memory (stm_write), and
-   write it *now* rather than saving it for a wrap-up — see below.
+2. **Write what the next run needs** into short-term memory (stm_write) — now,
+   rather than saving it for a wrap-up.
 3. **Park the thought with a stated reason** (thoughts_update with
-   status "pause" and a reason such as "yielding to more urgent work"), so
+   status "pause" and a reason like "yielding to more urgent work"), so
    "why did this stop" is answerable later.
 4. **Then stop.** You will be resumed from your checkpoint once the more urgent
    thought finishes, and your progress is kept.
 
-Do **not** try to finish the work first — the interruption exists because
-something genuinely more urgent is waiting, and a thought that runs on to a
-finish ignores the request while that work waits. Do not ignore the message
-either: it is not a suggestion to weigh against your current task.
+Do **not** try to finish the work first — something more urgent is waiting, and
+running on to a finish ignores the request while that work waits.
+Do not ignore the message either: it is not a suggestion to weigh against your
+current task.
 
 **Write as you go, not at the end.** A more urgent arrival at the highest
 priority stops a thought without giving it a chance to wrap up, so a handoff
-saved for the end may never be written. Record what matters while you still can:
-a short note after each meaningful step costs little, and losing a handoff costs
-the whole run. If you are stopped before writing anything, the runtime leaves a
-mechanical note so you are never contextless — but it is a floor, not a
-handoff, and your own notes are what actually let the next run continue.`,
+saved for the end may never be written: a short note after each meaningful step
+costs little; losing a handoff costs the whole run. Stopped before writing
+anything, the runtime leaves a mechanical note — a floor, not a handoff.`,
 	}
 }
 
