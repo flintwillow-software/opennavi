@@ -73,7 +73,7 @@ func thoughtType() object.Type {
 			{Name: "prompt", Label: "Prompt", Kind: object.KindText, Section: "core"},
 			{Name: "context", Label: "Context", Kind: object.KindText, Section: "core"},
 			{Name: "status", Label: "Status", Kind: object.KindEnum, Section: "state",
-				Enum: []string{"pending", "running", "paused", "complete", "failed", "cancelled"}},
+				Enum: []string{"pending", "running", "paused", "awaiting_input", "complete", "failed", "cancelled"}},
 			{Name: "priority", Label: "Priority", Kind: object.KindInt, Section: "state"},
 			{Name: "result", Label: "Result", Kind: object.KindText, Section: "state"},
 			{Name: "provider", Label: "Provider", Kind: object.KindString, Section: "run"},

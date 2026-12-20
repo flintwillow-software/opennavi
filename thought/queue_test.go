@@ -205,12 +205,13 @@ func TestEnqueueDefaultsSelfScheduledPriority(t *testing.T) {
 
 func TestTransitionMatrix(t *testing.T) {
 	valid := map[ThoughtStatus][]ThoughtStatus{
-		ThoughtPending:   {ThoughtRunning, ThoughtCancelled},
-		ThoughtRunning:   {ThoughtPaused, ThoughtComplete, ThoughtFailed},
-		ThoughtPaused:    {ThoughtRunning, ThoughtCancelled},
-		ThoughtFailed:    {ThoughtPending},
-		ThoughtComplete:  {},
-		ThoughtCancelled: {},
+		ThoughtPending:       {ThoughtRunning, ThoughtCancelled},
+		ThoughtRunning:       {ThoughtPaused, ThoughtComplete, ThoughtFailed, ThoughtAwaitingInput},
+		ThoughtPaused:        {ThoughtRunning, ThoughtCancelled},
+		ThoughtAwaitingInput: {ThoughtPending, ThoughtComplete},
+		ThoughtFailed:        {ThoughtPending},
+		ThoughtComplete:      {},
+		ThoughtCancelled:     {},
 	}
 	for from, tos := range valid {
 		for _, to := range tos {
@@ -224,9 +225,14 @@ func TestTransitionMatrix(t *testing.T) {
 	invalid := []struct{ from, to ThoughtStatus }{
 		{ThoughtPending, ThoughtComplete},
 		{ThoughtPending, ThoughtPaused},
+		{ThoughtPending, ThoughtAwaitingInput},
 		{ThoughtComplete, ThoughtPending},
 		{ThoughtCancelled, ThoughtPending},
 		{ThoughtRunning, ThoughtPending}, // retry only via Retry()
+		{ThoughtAwaitingInput, ThoughtRunning},
+		{ThoughtAwaitingInput, ThoughtPaused},
+		{ThoughtAwaitingInput, ThoughtFailed},
+		{ThoughtAwaitingInput, ThoughtCancelled},
 	}
 	for _, c := range invalid {
 		tt := &Thought{ID: "x", Status: c.from}

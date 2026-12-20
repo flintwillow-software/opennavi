@@ -495,3 +495,222 @@ func TestDeletedCounterIncrements(t *testing.T) {
 		t.Fatalf("cancelled = %v, want 0", got)
 	}
 }
+
+// ── foreground conversation lifecycle accounting (NAVI-664) ─────────────
+
+// byStatus reads every by_status gauge from the exposition and returns the
+// values keyed by status plus their sum.
+func byStatus(t *testing.T, c *Collector) (map[string]float64, float64) {
+	t.Helper()
+	body := c.Render()
+	got := map[string]float64{}
+	var sum float64
+	for _, s := range []string{"pending", "running", "paused", "awaiting_input", "complete", "failed", "cancelled"} {
+		v := valueOf(t, body, `opennavi_thoughts_by_status{status="`+s+`"}`)
+		got[s] = v
+		sum += v
+	}
+	return got, sum
+}
+
+// checkConversationGauges asserts the full by_status distribution, the
+// in_queue gauge, and the invariant that the by_status sum equals the number
+// of thoughts in the collector.
+func checkConversationGauges(t *testing.T, c *Collector, step string, want map[string]float64, wantInQueue, total float64) {
+	t.Helper()
+	got, sum := byStatus(t, c)
+	for _, s := range []string{"pending", "running", "paused", "awaiting_input", "complete", "failed", "cancelled"} {
+		if got[s] != want[s] {
+			t.Errorf("%s: by_status{%s} = %v, want %v (all: %v)", step, s, got[s], want[s], got)
+		}
+	}
+	if sum != total {
+		t.Errorf("%s: sum of by_status gauges = %v, want %v (all: %v)", step, sum, total, got)
+	}
+	if inq := valueOf(t, c.Render(), "opennavi_thoughts_in_queue"); inq != wantInQueue {
+		t.Errorf("%s: in_queue = %v, want %v", step, inq, wantInQueue)
+	}
+}
+
+// startedCount reports how many in-flight start entries the collector holds.
+func startedCount(c *Collector) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.started)
+}
+
+// TestConversationLifecycleAccounting steps a single conversation through
+// pending → running → awaiting_input → Respond → pending → running →
+// awaiting_input → Respond → running → complete and asserts exact gauges at
+// every step: the awaiting rest must leave the running gauge, the Respond
+// wake must not decrement paused, and an awaiting turn must not be observed
+// in the duration histogram.
+func TestConversationLifecycleAccounting(t *testing.T) {
+	c := newTestCollector()
+	const total = 1
+
+	send(c, thought.EventEnqueued, "conv", "")
+	checkConversationGauges(t, c, "enqueue", map[string]float64{"pending": 1}, 1, total)
+
+	send(c, thought.EventStarted, "conv", "")
+	checkConversationGauges(t, c, "first claim", map[string]float64{"running": 1}, 0, total)
+
+	// Turn ends with no new input: the conversation rests in awaiting_input.
+	send(c, thought.EventAwaitingInput, "conv", "")
+	checkConversationGauges(t, c, "awaiting rest", map[string]float64{"awaiting_input": 1}, 1, total)
+	if n := startedCount(c); n != 0 {
+		t.Errorf("awaiting rest left %d stale start entries, want 0", n)
+	}
+
+	// Respond wake: awaiting_input → pending, paused untouched.
+	send(c, thought.EventResumed, "conv", thought.DetailResponded)
+	checkConversationGauges(t, c, "respond wake", map[string]float64{"pending": 1}, 1, total)
+
+	send(c, thought.EventStarted, "conv", "")
+	checkConversationGauges(t, c, "second claim", map[string]float64{"running": 1}, 0, total)
+
+	// Rest again, wake again, then finish the conversation through Complete.
+	send(c, thought.EventAwaitingInput, "conv", "")
+	checkConversationGauges(t, c, "second awaiting rest", map[string]float64{"awaiting_input": 1}, 1, total)
+	send(c, thought.EventResumed, "conv", thought.DetailResponded)
+	checkConversationGauges(t, c, "second respond wake", map[string]float64{"pending": 1}, 1, total)
+	send(c, thought.EventStarted, "conv", "")
+	checkConversationGauges(t, c, "final claim", map[string]float64{"running": 1}, 0, total)
+
+	advance(2 * time.Second)
+	send(c, thought.EventCompleted, "conv", "")
+	checkConversationGauges(t, c, "complete", map[string]float64{"complete": 1}, 0, total)
+
+	body := c.Render()
+	if got := valueOf(t, body, "opennavi_thought_processing_seconds_count"); got != 1 {
+		t.Errorf("histogram count = %v, want 1 (awaiting turns are not terminal runs)", got)
+	}
+	if got := valueOf(t, body, "opennavi_thought_processing_seconds_sum"); got != 2 {
+		t.Errorf("histogram sum = %v, want 2", got)
+	}
+}
+
+// TestConversationAutoContinueAccounting covers the turn-end auto-continue
+// path (running → awaiting_input → pending in one step): the collector must
+// see the turn end, move running → pending, return to in_queue, and drop the
+// turn's start entry without observing a duration.
+func TestConversationAutoContinueAccounting(t *testing.T) {
+	c := newTestCollector()
+	const total = 1
+
+	send(c, thought.EventEnqueued, "conv", "")
+	send(c, thought.EventStarted, "conv", "")
+	checkConversationGauges(t, c, "claim", map[string]float64{"running": 1}, 0, total)
+
+	send(c, thought.EventResumed, "conv", thought.DetailAutoContinued)
+	checkConversationGauges(t, c, "auto-continue", map[string]float64{"pending": 1}, 1, total)
+	if n := startedCount(c); n != 0 {
+		t.Errorf("auto-continue left %d stale start entries, want 0", n)
+	}
+
+	// The next turn claims, runs, and completes: only that run is observed.
+	send(c, thought.EventStarted, "conv", "")
+	advance(3 * time.Second)
+	send(c, thought.EventCompleted, "conv", "")
+	checkConversationGauges(t, c, "complete", map[string]float64{"complete": 1}, 0, total)
+
+	body := c.Render()
+	if got := valueOf(t, body, "opennavi_thought_processing_seconds_count"); got != 1 {
+		t.Errorf("histogram count = %v, want 1", got)
+	}
+	if got := valueOf(t, body, "opennavi_thought_processing_seconds_sum"); got != 3 {
+		t.Errorf("histogram sum = %v, want 3", got)
+	}
+}
+
+// TestWireQueueTracksConversationLifecycle drives a real thought queue
+// through the full conversation lifecycle (recovered awaiting row → Respond
+// → claim → mid-run input auto-continue → claim → awaiting rest → Respond →
+// claim → Complete) and asserts the collector's gauges are exact at every
+// step, including the seeded snapshot and the by_status sum invariant.
+func TestWireQueueTracksConversationLifecycle(t *testing.T) {
+	st := newMemStore()
+	if err := st.SaveThought(&thought.Thought{
+		ID:         "conv",
+		Prompt:     "chat",
+		Priority:   4,
+		Status:     thought.ThoughtAwaitingInput,
+		Foreground: true,
+		Metadata:   map[string]string{thought.MetadataRole: thought.RoleConversation},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	q, err := thought.NewQueue(thought.Config{
+		MaxConcurrent:     1,
+		ReconcileInterval: -1,
+		FlushInterval:     -1,
+	}, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c := newTestCollector()
+	c.WireQueue(q)
+	const total = 1
+
+	checkConversationGauges(t, c, "seed", map[string]float64{"awaiting_input": 1}, 1, total)
+
+	if err := q.Respond("conv", "hello"); err != nil {
+		t.Fatalf("Respond: %v", err)
+	}
+	checkConversationGauges(t, c, "respond wake", map[string]float64{"pending": 1}, 1, total)
+
+	if _, ok := q.Dequeue(); !ok {
+		t.Fatal("woken conversation not claimable")
+	}
+	checkConversationGauges(t, c, "claim", map[string]float64{"running": 1}, 0, total)
+
+	// Mid-run input arrives; the turn ends with unconsumed input: auto-continue.
+	if err := q.RouteMessage("conv", "more"); err != nil {
+		t.Fatalf("RouteMessage mid-run: %v", err)
+	}
+	if err := q.EndTurn("conv", "answer 1"); err != nil {
+		t.Fatalf("EndTurn auto-continue: %v", err)
+	}
+	checkConversationGauges(t, c, "auto-continue", map[string]float64{"pending": 1}, 1, total)
+
+	if _, ok := q.Dequeue(); !ok {
+		t.Fatal("auto-continued conversation not claimable")
+	}
+	// No new input during this turn: it rests in awaiting_input.
+	if err := q.EndTurn("conv", "answer 2"); err != nil {
+		t.Fatalf("EndTurn awaiting: %v", err)
+	}
+	checkConversationGauges(t, c, "awaiting rest", map[string]float64{"awaiting_input": 1}, 1, total)
+
+	if err := q.Respond("conv", "last"); err != nil {
+		t.Fatalf("second Respond: %v", err)
+	}
+	if _, ok := q.Dequeue(); !ok {
+		t.Fatal("re-woken conversation not claimable")
+	}
+	if err := q.Complete("conv", "done"); err != nil {
+		t.Fatalf("Complete: %v", err)
+	}
+	checkConversationGauges(t, c, "complete", map[string]float64{"complete": 1}, 0, total)
+}
+
+// TestDeletedAwaitingInputAccounting: deleting an awaiting conversation (the
+// delete ack's Detail carries the prior status) decrements the awaiting_input
+// gauge and in_queue, not paused.
+func TestDeletedAwaitingInputAccounting(t *testing.T) {
+	c := newTestCollector()
+	send(c, thought.EventEnqueued, "conv", "")
+	send(c, thought.EventStarted, "conv", "")
+	send(c, thought.EventAwaitingInput, "conv", "")
+	send(c, thought.EventDeleted, "conv", string(thought.ThoughtAwaitingInput))
+
+	checkConversationGauges(t, c, "delete awaiting", map[string]float64{}, 0, 0)
+	body := c.Render()
+	if got := valueOf(t, body, "opennavi_thoughts_deleted_total"); got != 1 {
+		t.Errorf("deleted_total = %v, want 1", got)
+	}
+	if got := valueOf(t, body, "opennavi_thoughts_parked_total"); got != 0 {
+		t.Errorf("parked_total = %v, want 0 (awaiting is not a park)", got)
+	}
+}

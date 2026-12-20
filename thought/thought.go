@@ -25,12 +25,17 @@ import (
 type ThoughtStatus string
 
 const (
-	ThoughtPending   ThoughtStatus = "pending"
-	ThoughtRunning   ThoughtStatus = "running"
-	ThoughtPaused    ThoughtStatus = "paused"
-	ThoughtComplete  ThoughtStatus = "complete"
-	ThoughtFailed    ThoughtStatus = "failed"
-	ThoughtCancelled ThoughtStatus = "cancelled"
+	ThoughtPending ThoughtStatus = "pending"
+	ThoughtRunning ThoughtStatus = "running"
+	ThoughtPaused  ThoughtStatus = "paused"
+	// ThoughtAwaitingInput is a conversation's dormant state: the turn
+	// finished and there is nothing to do until the user speaks (ADR 0050
+	// decision 2). It is deliberately outside the paused/park path, holds no
+	// slot, and is claimable only from pending.
+	ThoughtAwaitingInput ThoughtStatus = "awaiting_input"
+	ThoughtComplete      ThoughtStatus = "complete"
+	ThoughtFailed        ThoughtStatus = "failed"
+	ThoughtCancelled     ThoughtStatus = "cancelled"
 )
 
 // Thought is one piece of the navi's reasoning queue: a discrete task
@@ -276,6 +281,11 @@ const (
 	// under budget. The runtime never queues a cleanup of a cleanup, so the
 	// tag bounds the mechanism (decision 5's no-recursion rule).
 	RoleMemoryCleanup = "memory_cleanup"
+	// RoleConversation marks a foreground conversation (ADR 0050 decision 9):
+	// a thought whose lifecycle cycles through awaiting_input instead of
+	// completing after one turn. It is a marker, not a new type or slot
+	// class — a conversation is a foreground thought with this role.
+	RoleConversation = "conversation"
 	// MetadataPlan carries the synthesized verification's plan id.
 	MetadataPlan = "plan"
 	// MetadataCleanupScope names the short-term scope an over-budget cleanup
@@ -307,6 +317,14 @@ func (t *Thought) IsMemoryCleanup() bool {
 // (metadata role verification, ADR 0016).
 func (t *Thought) IsVerification() bool {
 	return t != nil && t.Metadata[MetadataRole] == RoleVerification
+}
+
+// IsConversation reports whether the thought is a foreground conversation
+// (metadata role conversation, ADR 0050 decision 9). A conversation's
+// lifecycle includes awaiting_input: its turn ends between pending and
+// awaiting_input rather than completing.
+func (t *Thought) IsConversation() bool {
+	return t != nil && t.Metadata[MetadataRole] == RoleConversation
 }
 
 // SelfScheduledHighBound is the priority a self-scheduled thought gets when
@@ -358,12 +376,16 @@ var validTransitions = map[ThoughtStatus][]ThoughtStatus{
 	// whose dependency failed or was cancelled can never become
 	// claimable, so it is failed (retryable once the dependency is
 	// retried) rather than left blocked forever.
-	ThoughtPending:   {ThoughtRunning, ThoughtFailed, ThoughtCancelled},
-	ThoughtRunning:   {ThoughtComplete, ThoughtPaused, ThoughtFailed},
-	ThoughtPaused:    {ThoughtRunning, ThoughtPending, ThoughtCancelled},
-	ThoughtFailed:    {ThoughtPending}, // retry
-	ThoughtComplete:  {},
-	ThoughtCancelled: {},
+	ThoughtPending: {ThoughtRunning, ThoughtFailed, ThoughtCancelled},
+	ThoughtRunning: {ThoughtComplete, ThoughtPaused, ThoughtFailed, ThoughtAwaitingInput},
+	ThoughtPaused:  {ThoughtRunning, ThoughtPending, ThoughtCancelled},
+	// A conversation's dormant state (ADR 0050 decision 2): Respond wakes it
+	// to pending, and close (CloseAwaiting) completes it. It is never a
+	// park reason and never cancelled (ADR 0050 decisions 8 and 10).
+	ThoughtAwaitingInput: {ThoughtPending, ThoughtComplete},
+	ThoughtFailed:        {ThoughtPending}, // retry
+	ThoughtComplete:      {},
+	ThoughtCancelled:     {},
 }
 
 // Note on paused → pending: resume re-queues a paused thought; the
@@ -496,14 +518,18 @@ func (t *Thought) Due(now time.Time) bool {
 type EventKind string
 
 const (
-	EventEnqueued  EventKind = "enqueued"
-	EventStarted   EventKind = "started"
-	EventPaused    EventKind = "paused"
-	EventResumed   EventKind = "resumed"
-	EventCompleted EventKind = "completed"
-	EventFailed    EventKind = "failed"
-	EventCancelled EventKind = "cancelled"
-	EventPreempted EventKind = "preempted"
+	EventEnqueued EventKind = "enqueued"
+	EventStarted  EventKind = "started"
+	EventPaused   EventKind = "paused"
+	// EventAwaitingInput fires when a conversation's turn ends with no new
+	// input and the thought comes to rest in awaiting_input
+	// (running → awaiting_input, ADR 0050 decision 5).
+	EventAwaitingInput EventKind = "awaiting_input"
+	EventResumed       EventKind = "resumed"
+	EventCompleted     EventKind = "completed"
+	EventFailed        EventKind = "failed"
+	EventCancelled     EventKind = "cancelled"
+	EventPreempted     EventKind = "preempted"
 	// EventMessageRouted is the routing delivery ack,
 	// carrying the injection path in Delivery.
 	EventMessageRouted EventKind = "message_routed"
@@ -517,6 +543,20 @@ const (
 	// EventPersistFailed fires when a worker cannot persist a thought
 	// transition — in-memory and stored state may have diverged.
 	EventPersistFailed EventKind = "persist_failed"
+)
+
+// EventResumed details that distinguish an awaiting_input conversation's
+// wake or auto-continue from a paused thought's resume (NAVI-664). Observers
+// that apply exact status deltas (the metrics collector) key on these so an
+// awaiting_input → pending move is never mistaken for paused → pending.
+const (
+	// DetailResponded is the EventResumed detail for a conversation woken from
+	// awaiting_input by Respond or a routed message (awaiting_input → pending).
+	DetailResponded = "responded"
+	// DetailAutoContinued is the EventResumed detail for a conversation whose
+	// turn ended with unconsumed input and auto-continued to pending
+	// (running → pending, ADR 0050 decision 5).
+	DetailAutoContinued = "auto-continued"
 )
 
 // Event is one observation on the thought-system stream.

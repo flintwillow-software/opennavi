@@ -52,12 +52,13 @@ const DefaultRecentCap = 100
 
 // statusCounts mirrors the queue's live thought distribution.
 type statusCounts struct {
-	pending   float64
-	running   float64
-	paused    float64
-	complete  float64
-	failed    float64
-	cancelled float64
+	pending       float64
+	running       float64
+	paused        float64
+	awaitingInput float64
+	complete      float64
+	failed        float64
+	cancelled     float64
 }
 
 // Collector accumulates queue metrics and renders Prometheus text
@@ -72,7 +73,7 @@ type Collector struct {
 	preemptedTotal float64
 	persistFailed  float64
 	deletedTotal   float64
-	inQueue        float64 // pending + paused (claimable or parked work)
+	inQueue        float64 // pending + paused + awaiting_input (claimable, parked, or waiting work)
 	status         statusCounts
 	histogram      *histogram
 	started        map[string]time.Time // thought_id → claim time (in-flight)
@@ -144,6 +145,8 @@ func (c *Collector) seed(q thought.ThoughtSystem) {
 			counts.running++
 		case thought.ThoughtPaused:
 			counts.paused++
+		case thought.ThoughtAwaitingInput:
+			counts.awaitingInput++
 		case thought.ThoughtComplete:
 			counts.complete++
 		case thought.ThoughtFailed:
@@ -155,7 +158,7 @@ func (c *Collector) seed(q thought.ThoughtSystem) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.status = counts
-	c.inQueue = counts.pending + counts.paused
+	c.inQueue = counts.pending + counts.paused + counts.awaitingInput
 	c.seeded = true
 }
 
@@ -201,12 +204,41 @@ func (c *Collector) observeEvent(ev thought.Event) {
 		// the histogram measures terminal runs; the resumed run
 		// re-times from its own claim.
 		c.dropStartLocked(ev.ThoughtID)
+	case thought.EventAwaitingInput:
+		// A conversation's turn ended with no new input: it rests in
+		// awaiting_input (running → awaiting_input). Like a parked
+		// thought it is back in the queue (not claimable, no slot held),
+		// and its turn is a partial run — the start entry is dropped
+		// without observing; the next claim re-times from its own start.
+		c.status.running--
+		c.status.awaitingInput++
+		c.inQueue++
+		c.dropStartLocked(ev.ThoughtID)
 	case thought.EventResumed:
-		c.status.paused--
-		c.status.pending++
-		delete(c.pausedSet, ev.ThoughtID)
-		c.resumedTotal++
-		// paused → pending: both sides of in_queue, net zero.
+		switch ev.Detail {
+		case thought.DetailResponded:
+			// Conversation woken from awaiting_input (Respond or a routed
+			// message): awaiting_input → pending, net zero in_queue.
+			c.status.awaitingInput--
+			c.status.pending++
+			delete(c.pausedSet, ev.ThoughtID)
+		case thought.DetailAutoContinued:
+			// Conversation auto-continued from a turn with unconsumed
+			// input (running → pending inside EndTurn): the turn ended
+			// without resting in awaiting_input, so the running gauge
+			// decrements and the partial run's start entry is dropped.
+			c.status.running--
+			c.status.pending++
+			c.inQueue++
+			c.dropStartLocked(ev.ThoughtID)
+			delete(c.pausedSet, ev.ThoughtID)
+		default:
+			// paused → pending: both sides of in_queue, net zero.
+			c.status.paused--
+			c.status.pending++
+			delete(c.pausedSet, ev.ThoughtID)
+			c.resumedTotal++
+		}
 	case thought.EventCompleted:
 		c.status.running--
 		c.status.complete++
@@ -247,6 +279,8 @@ func (c *Collector) observeEvent(ev thought.Event) {
 			delete(c.pausedSet, ev.ThoughtID)
 		case string(thought.ThoughtPending):
 			c.status.pending--
+		case string(thought.ThoughtAwaitingInput):
+			c.status.awaitingInput--
 		default:
 			// Unexpected prior status — clamp keeps gauges honest.
 		}
@@ -320,6 +354,7 @@ func (c *Collector) clampStatusLocked() {
 	c.status.pending = clampZero(c.status.pending)
 	c.status.running = clampZero(c.status.running)
 	c.status.paused = clampZero(c.status.paused)
+	c.status.awaitingInput = clampZero(c.status.awaitingInput)
 	c.status.complete = clampZero(c.status.complete)
 	c.status.failed = clampZero(c.status.failed)
 	c.status.cancelled = clampZero(c.status.cancelled)
