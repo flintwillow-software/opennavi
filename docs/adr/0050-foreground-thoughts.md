@@ -216,8 +216,10 @@ are sized so they can be implemented from this record.
    not mishandled: `recover()` and `reconcileOnce` must adopt an
    `awaiting_input` row as an awaiting conversation (dormant, no slot) rather
    than falling through to the default branch that resurrects unknown states
-   as `pending`; `Cancel` must not be a conversation's close path; and the
-   transition matrix must reject every transition not listed in decision 2.
+   as `pending`; `Cancel` must not be a conversation's close path (an explicit
+   end closes via `complete`, and an active cancel stops inference rather than
+   closing); and the transition matrix must reject every transition not listed
+   in decision 2.
 
 9. **A conversation is marked, not inferred.** The per-thought marker is
    `Metadata[MetadataRole] = RoleConversation`, with `IsConversation()`
@@ -228,27 +230,46 @@ are sized so they can be implemented from this record.
    with no conversation role; the marker is the difference, not a new type or
    slot class.
 
-10. **Closing a conversation: an explicit portal end, and never
-    `cancelled`.** A conversation is ended only by an **explicit end from a
-    portal** — closing the chat or marking the conversation complete is a
-    portal action, and portals bind to that close action. **There is no
-    agent-callable end-conversation tool**: the navi must not be able to
-    prematurely close out a chat; only a human-facing portal ends a
-    conversation. There is **no idle sweep and no auto-close**: a conversation
-    sits in `awaiting_input` until a portal explicitly closes it.
+10. **Three distinct portal gestures: window close, active cancel, and
+    explicit end — and a conversation is never closed as `cancelled`.** The
+    portal's gestures mean different things and must not be conflated:
 
-    Closing transitions the thought to **`complete`**, which fires the normal
-    post-thought pipeline: planclose (ADR 0016), cleanup (ADR 0039), and
-    attribution (ADR 0027), and the object surface observes a normal
-    completion. A conversation is **never `cancelled`** — it is waiting, and
-    an explicit close finishes it as completed work, not as dead work.
+    - **Closing the chat window is not ending the conversation.** A user who
+      closes the portal or chat window leaves the thought running naturally —
+      the navi keeps its current turn and the user is notified when the reply
+      lands. A window close is a **no-op on the thought**. This lets a user
+      send the conversation a message, let it do its thing, and receive the
+      notification when the reply is sent.
+    - **Actively cancelling the conversation stops inference.** A stop/cancel
+      gesture in the portal stops the running turn's inference — the turn is
+      actually stopped, not merely recorded for the turn boundary. What state
+      the conversation lands in after that stop, and how the stopped turn's
+      partial output is recorded, is still unresolved (open question 2).
+    - **Ending / marking a conversation complete is the explicit portal close
+      action.** For an `awaiting_input` conversation, the portal's explicit
+      end calls `CloseAwaiting(id)` → `complete`, distinct from a window close
+      and from an active cancel.
+
+    A conversation is ended only by that **explicit end from a portal**, and
+    portals bind to the action. **There is no agent-callable
+    end-conversation tool**: the navi must not be able to prematurely close
+    out a chat; only a human-facing portal ends a conversation. There is **no
+    idle sweep and no auto-close**: a conversation sits in `awaiting_input`
+    until a portal explicitly closes it.
+
+    The explicit end transitions the thought to **`complete`**, which fires
+    the normal post-thought pipeline: planclose (ADR 0016), cleanup (ADR
+    0039), and attribution (ADR 0027), and the object surface observes a
+    normal completion. The explicit close path **never** produces `cancelled`
+    — it finishes the conversation as completed work, not as dead work (what
+    an active cancel lands in is open question 2).
 
     The queue method is `CloseAwaiting(id)`: validate that the thought is in
     `awaiting_input`, transition it to `complete`, `markDirty`, and emit
     `EventCompleted`; stamp metadata `closed_by` with its source (the portal)
     so the record says how the conversation ended. `CloseAwaiting` requires
-    the awaiting state, so it cannot tear down a running turn; ending a
-    running conversation is deferred (see Open questions).
+    the awaiting state, so the explicit end does not tear down a running
+    turn; stopping a running turn is the active-cancel gesture above.
 
 11. **Naming: *foreground thoughts*, not *chat thoughts*.** The primitive is
     the foreground lane with a conversation role; "chat thought" would name a
@@ -258,7 +279,9 @@ are sized so they can be implemented from this record.
 12. **Surfaces follow the state.** The portal TUI shows `awaiting_input` as
     its own state in the current-thought view (distinct from `paused`), sends
     a message to an awaiting conversation through `Respond()` rather than
-    `Enqueue`, and offers an explicit end gesture. `awaiting_input` joins the
+    `Enqueue`, and offers the three distinct gestures of decision 10 — close
+    window (no effect on the thought), active cancel (stops the running
+    turn's inference), and explicit end. `awaiting_input` joins the
     thought status enum in `navi/objecttypes.go` and the TUI filter, so
     `object.Query.Filter` can select awaiting conversations. `awaiting_input`
     thoughts also **appear in the thought-queue DAG** with their own state,
@@ -270,8 +293,9 @@ are sized so they can be implemented from this record.
     **UX note:** a chat can be an object like a thought — a user opens a chat
     or sends a message, and the navi opens a foreground thought to respond;
     the chat view is that thought's transcript, its state in the DAG says
-    whether it is running, waiting for the user, or complete, and closing the
-    chat ends it (decision 10).
+    whether it is running, waiting for the user, or complete, and the portal's
+    explicit end closes it (decision 10 — closing the chat window does not:
+    the conversation keeps running and notifies when the reply lands).
 
 ## Consequences
 
@@ -305,6 +329,11 @@ are sized so they can be implemented from this record.
   `pending` at its own priority and follows the regular priority rules; being
   interrupted and waiting does not promote it, and anything more urgent goes
   first.
+- **A closed chat window does not kill a reply.** Closing the portal or chat
+  window is a no-op on the thought: the conversation keeps its current turn
+  running and the user is notified when the reply lands, so a user can fire
+  off a message and come back to the answer. An active cancel is the gesture
+  that stops inference; an explicit end is the gesture that marks complete.
 - **Only a portal can end a chat.** There is no agent-callable
   end-conversation tool, so the navi cannot prematurely close out a chat; an
   explicit end is a human-facing portal action and records `closed_by`. That
@@ -332,8 +361,8 @@ are sized so they can be implemented from this record.
   not only to the queue.
 - **Only one new runtime knob.** `foreground_slots` joins `ThoughtQueueConfig`
   and `applyQueueConfig`; `Respond`, `CloseAwaiting`, the status, and the
-  role are queue/thought API additions, and the portal close hook is the only
-  new surface.
+  role are queue/thought API additions, and the portal's close and cancel
+  gestures are the only new surfaces.
 
 ## Alternatives considered
 
@@ -359,10 +388,12 @@ are sized so they can be implemented from this record.
 - **An agent-callable end-conversation tool.** Rejected by ruling: the navi
   must not be able to prematurely close out a chat; ending a conversation is
   bound to a portal action only.
-- **Cancel on close.** Rejected: `cancelled` fails dependents and skips the
-  post-thought pipeline; `complete` fires planclose, cleanup, and attribution,
-  which a finished conversation should have. The reason it ended is metadata
-  (`closed_by`), not a terminal status.
+- **Treat a window close as ending or cancelling the conversation.**
+  Rejected by ruling: closing the chat window is not ending the conversation
+  — the thought keeps running and the user is notified when the reply lands;
+  ending is an explicit portal action and active cancel is a separate
+  gesture. The reason an explicit end happened is metadata (`closed_by`), not
+  a terminal status.
 - **Preserve the foreground-slot preemption guard and let a conversation
   wait out its preemptor.** Rejected: a p0 outage should not be blocked by an
   interactive thought, and the reserved slot is a reservation against
@@ -373,9 +404,12 @@ are sized so they can be implemented from this record.
   waiting chat starve work; victims are released on entering
   `awaiting_input`, while the conversation's children remain blocked behind
   it.
-- **Close a running conversation by cancelling it.** Rejected: a running turn
-  has in-flight work and no `CloseAwaiting` state to validate; what explicit
-  end does mid-turn is deferred rather than answered by cancellation.
+- **Honour the close gesture only at the turn boundary (or refuse it until
+  `awaiting_input`).** Rejected by ruling: the portal has distinct gestures —
+  window close is a no-op on the thought, and an active cancel must stop the
+  running turn's inference rather than merely be recorded for the turn
+  boundary. What state the thread lands in afterwards is the remaining open
+  question.
 
 ## Open questions
 
@@ -383,10 +417,11 @@ are sized so they can be implemented from this record.
    A portal-bound end may optionally state why the conversation was closed;
    whether a reason is required, and whether it lands in metadata alongside
    `closed_by` or in a dedicated field, is undecided.
-2. **Explicit end while a conversation is running.** Whether an end request
-   during a turn is refused until the thought is `awaiting_input`, recorded
-   and honoured at the turn boundary (as unconsumed input is), or handled as
-   a dedicated turn-end outcome.
+2. **What state an actively cancelled conversation lands in.** An active
+   cancel during a running turn stops the inference, but whether the
+   conversation returns to `awaiting_input` (so the thread stays open), is
+   `paused`, or is `complete`, and how the stopped turn's partial output is
+   recorded, is not yet decided.
 3. **Preemption priority for foreground work.** Whether a foreground
    conversation that is repeatedly preempted by non-foreground arrivals needs
    any protection beyond the slot reservation (related to ADR 0035's plan
