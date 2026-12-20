@@ -43,8 +43,21 @@ type queueFilter struct {
 }
 
 // allStatuses is the lifecycle vocabulary the status filter cycles over. It
-// mirrors the thought type's declared status enum.
-var allStatuses = []string{"pending", "running", "paused", "complete", "failed", "cancelled"}
+// mirrors the thought type's declared status enum, including a conversation's
+// dormant awaiting_input state (ADR 0050 decision 12) so the filter can select
+// waiting conversations on their own.
+var allStatuses = []string{"pending", "running", "paused", "awaiting_input", "complete", "failed", "cancelled"}
+
+// statusCellLabel is the short label a fixed-width status cell renders.
+// awaiting_input is wider than the lifecycle column (`statusW`) fits, and a
+// truncated `awaiting_…` is not a state a reader can read, so the cell shows
+// `awaiting`; the raw value remains the state and filter vocabulary.
+func statusCellLabel(status string) string {
+	if status == "awaiting_input" {
+		return "awaiting"
+	}
+	return status
+}
 
 // active reports whether any filter is set — the condition for showing the
 // filter indicator in the header. A filter that is silently in force is the
@@ -374,7 +387,10 @@ func statusGroup(display, declared string) int {
 		return 0
 	case "pending":
 		return 1
-	case "blocked", "paused", "preempted":
+	case "blocked", "paused", "preempted", "awaiting_input":
+		// Awaiting conversations are active work that is stopped (waiting for
+		// the operator), not runnable and not history — the same band as
+		// paused, but rendered as its own state.
 		return 2
 	}
 	return 3

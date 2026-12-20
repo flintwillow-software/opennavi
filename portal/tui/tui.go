@@ -915,6 +915,10 @@ func displayStatus(kind string) string {
 		return "running"
 	case "paused", "preempted":
 		return "paused"
+	case "awaiting_input":
+		// A conversation resting in awaiting_input is its own state (ADR 0050
+		// decision 12), never collapsed into paused.
+		return "awaiting_input"
 	case "completed":
 		return "complete"
 	case "failed":
@@ -933,7 +937,11 @@ func (m *tuiModel) ackEvent(ev portal.Event) {
 		// rejected delivery stays a status/rejection line.
 		if ev.Delivery != "" && ((m.mode == ModeLive && ev.ThoughtID == m.liveID) ||
 			(m.mode == ModeCurrent && ev.ThoughtID == m.currentID)) {
-			m.addTurn(turn{role: TurnUser, text: "(steered — " + ev.Delivery + ")"})
+			label := "steered"
+			if ev.Delivery == string(thought.PathRespond) {
+				label = "replied"
+			}
+			m.addTurn(turn{role: TurnUser, text: "(" + label + " — " + ev.Delivery + ")"})
 		}
 		if ev.Delivery == "" {
 			m.status = fmt.Sprintf("✗ %s: %s", ev.ThoughtID, ev.Detail)
@@ -1404,7 +1412,7 @@ func (m *tuiModel) key(k tea.KeyMsg) bool {
 // (`s`) from "start writing a word containing s" — the action letters are
 // reserved while blurred, and any other rune resumes typing.
 func (m *tuiModel) isActionLetter(k tea.KeyMsg) bool {
-	return matchesAny(k, m.keys.Pause, m.keys.Resume, m.keys.Cancel,
+	return matchesAny(k, m.keys.Pause, m.keys.Resume, m.keys.Cancel, m.keys.End,
 		m.keys.Retry, m.keys.RisePri, m.keys.DropPri)
 }
 
@@ -1412,6 +1420,13 @@ func (m *tuiModel) isActionLetter(k tea.KeyMsg) bool {
 // the shared tail of the keymap: the same letters mean the same thing on the
 // queue, in detail, and on a conversation whose input is blurred.
 func (m *tuiModel) actionKey(k tea.KeyMsg) bool {
+	// `end` is the explicit portal close of an awaiting conversation (ADR 0050
+	// decision 10), read from the declared binding so the footer and the
+	// dispatch cannot disagree.
+	if matchesAny(k, m.keys.End) {
+		m.actOnFocused("end")
+		return false
+	}
 	switch k.String() {
 	case "p", "P":
 		id, ok := m.focused()
@@ -1607,15 +1622,42 @@ func (m *tuiModel) goHome() {
 }
 
 // submitConversation handles enter on a conversation screen. The input is
-// CONTEXTUAL (ADR 0038 decision 3): a steer box when a thought is running, an
-// enqueue box when none is — so there is never a steer field with no target.
+// CONTEXTUAL (ADR 0038 decision 3): a message box when there is a live target
+// (pending, running, paused or an awaiting conversation), an enqueue box when
+// there is none — so there is never a message field with no target.
 func (m *tuiModel) submitConversation() {
-	if m.homeID != "" || m.mode == ModeLive {
+	if m.mode == ModeCurrent && m.stage > 0 {
+		// The staged enqueue flow owns the box right now (prompt -> priority
+		// -> defer), including when it was started from `current`.
+		m.enqueueStep()
+		return
+	}
+	switch m.mode {
+	case ModeLive:
+		if m.liveID != "" {
+			m.sendSteer()
+			return
+		}
+	case ModeCurrent:
+		// The `current` tab's thought is the target — including an awaiting
+		// conversation, whose reply must wake it via Respond rather than
+		// enqueueing a new thought (ADR 0050 decision 12). A finished thought
+		// has no box to send from.
+		if m.currentID != "" && m.currentIsSteerable() {
+			m.sendSteer()
+			return
+		}
+		if m.currentID == "" && m.homeID == "" {
+			// No target at all: enqueue inline, reusing the staged flow rather
+			// than a second input path.
+			m.enqueueStep()
+		}
+		return
+	}
+	if m.homeID != "" {
 		m.sendSteer()
 		return
 	}
-	// Nothing running: home's empty state enqueues inline, reusing the staged
-	// prompt -> priority -> defer flow rather than a second input path.
 	m.enqueueStep()
 }
 
@@ -1686,9 +1728,10 @@ func (m *tuiModel) actionsFor(t object.Type, id string) []view.Action {
 	out := make([]view.Action, 0, len(t.Actions))
 	seen := make(map[string]bool, len(t.Actions))
 	for _, a := range t.Actions {
-		// `steer` is deliberately absent: the persistent input IS its UI, and
-		// its natural letter collides with `s` pause.
-		if a.Name == "steer" {
+		// `steer` and `respond` are deliberately absent: the persistent input IS
+		// their UI, and their natural letters collide with `s` pause and `r`
+		// resume.
+		if a.Name == "steer" || a.Name == "respond" {
 			continue
 		}
 		if !actionApplies(a.Name, m.statusOf(id)) {
@@ -1718,10 +1761,16 @@ func actionApplies(action, status string) bool {
 		return status == "paused"
 	case "cancel":
 		return status == "pending" || status == "paused"
+	case "end":
+		// The explicit portal close applies only to an awaiting conversation;
+		// stopping a running turn is a different gesture (ADR 0050 decision 10).
+		return status == "awaiting_input"
 	case "retry":
 		return status == "failed"
 	case "steer":
 		return status == "running"
+	case "respond":
+		return status == "awaiting_input"
 	}
 	return true
 }
@@ -1753,6 +1802,8 @@ func menuLetter(name string) string {
 		return "r"
 	case "cancel":
 		return "c"
+	case "end":
+		return "e"
 	case "retry":
 		return "R"
 	case "bump":
@@ -1785,15 +1836,38 @@ func (m *tuiModel) sendSteer() {
 	if target == "" {
 		return
 	}
-	if err := m.act(target, "steer", map[string]any{"message": msg}); err != nil {
-		m.status = "steer failed: " + err.Error()
+	action := m.messageAction(target)
+	if err := m.act(target, action, map[string]any{"message": msg}); err != nil {
+		m.status = action + " failed: " + err.Error()
 		return
 	}
 	// The buffer clears on send, not on the ack: the ack arrives on the stream
 	// and lands as a turn, and holding the text until then would let a slow
 	// round trip block the next message.
-	m.status = "steered " + target
+	m.status = m.messageStatus(action, target)
 	m.input = m.input.Reset()
+}
+
+// messageAction picks the delivery action for a message addressed to id by the
+// thought's state: a message to an awaiting conversation wakes it through
+// Respond (path respond), while every other live state routes through steer
+// (RouteMessage's lifecycle-dependent delivery — Context append for pending,
+// steering for running, resume-with-message for paused). The choice is made
+// here on the surface action path so a remote client and an in-process one
+// both get the Respond semantics (ADR 0050 decision 6).
+func (m *tuiModel) messageAction(id string) string {
+	if m.statusOf(id) == string(thought.ThoughtAwaitingInput) {
+		return "respond"
+	}
+	return "steer"
+}
+
+// messageStatus is the confirmation line for a delivered message.
+func (m *tuiModel) messageStatus(action, id string) string {
+	if action == "respond" {
+		return "replied to " + id
+	}
+	return "steered " + id
 }
 
 // submitInput handles enter in input mode: an attach-message flow steers
@@ -1802,10 +1876,11 @@ func (m *tuiModel) sendSteer() {
 func (m *tuiModel) submitInput() {
 	if m.inputID != "" {
 		if strings.TrimSpace(m.input.String()) != "" {
-			if err := m.act(m.inputID, "steer", map[string]any{"message": m.input.String()}); err != nil {
-				m.status = "steer failed: " + err.Error()
+			action := m.messageAction(m.inputID)
+			if err := m.act(m.inputID, action, map[string]any{"message": m.input.String()}); err != nil {
+				m.status = action + " failed: " + err.Error()
 			} else {
-				m.status = fmt.Sprintf("steered %s", m.inputID)
+				m.status = m.messageStatus(action, m.inputID)
 			}
 		}
 		m.mode = ModeList
@@ -2051,11 +2126,12 @@ func (m *tuiModel) render() string {
 	// with no target.
 	// The editor is the `current` tab's (and a pushed live conversation's).
 	// Home is a chain grid with no text field (NAVI-661), and the box appears
-	// only for a thought that can still be steered — pending, running, or
-	// paused — so there is never a steer field with no live target.
+	// only for a thought that still takes a message — pending, running, paused,
+	// or an awaiting conversation — so there is never a steer field with no live
+	// target.
 	switch {
 	case m.mode == ModeLive || (m.mode == ModeCurrent && m.currentIsSteerable()):
-		f.inputPrompt = "steer ›"
+		f.inputPrompt = m.conversationInputPrompt()
 	case m.mode == ModeCurrent && m.stage > 0:
 		// The staged enqueue flow is running (prompt -> priority -> defer), so
 		// the label names the field it is asking for. It is keyed on `stage`
@@ -2446,8 +2522,9 @@ func (m *tuiModel) bodyActionMenu(f frame) []string {
 // reachable as its own page, so nothing is lost.
 const minSidebarWidth = 28
 
-// statusW is the width of the sidebar's status column. It fits the longest
-// lifecycle word (`cancelled`) so the column never reflows as states change.
+// statusW is the width of a compact row's status column. It fits the longest
+// rendered lifecycle word (`cancelled`, `awaiting` for awaiting_input) so the
+// column never reflows as states change.
 const statusW = 9
 
 // queuePane renders the queue as a sidebar: a titled list of the thoughts in
@@ -2497,7 +2574,7 @@ func (m *tuiModel) queuePane(w, rows int) []string {
 		// never count toward the width). Pre-fitting here padded twice and
 		// made the coloured and uncoloured renders differ in width.
 		line := mark + " " + fit(prompt, room) + " " +
-			m.theme.Status(status, status, statusW, alignRight)
+			m.theme.Status(status, statusCellLabel(status), statusW, alignRight)
 		out = append(out, truncate(line, w, "…"))
 	}
 	return out
@@ -2734,13 +2811,16 @@ func (g grid) row(th theme, m *tuiModel, i int, row view.Row) []string {
 			line += th.Subtle(" " + colSep + " ")
 		}
 		value := cellValue(row, c.column.Field)
+		display := value
 		if c.column.Field == "status" {
 			value = m.statusOf(row.ID)
+			display = statusCellLabel(value)
 			if b.blocked {
 				value = "blocked"
+				display = value
 			}
 		}
-		raw := sanitizeLine(value)
+		raw := sanitizeLine(display)
 		if c.column.Field == "id" {
 			raw = truncateLeft(raw, c.width, "…")
 		}
@@ -3288,6 +3368,17 @@ func (m *tuiModel) chatStatus() string {
 	return status
 }
 
+// conversationInputPrompt labels the editor on a conversation screen. An
+// awaiting conversation's box is a REPLY that wakes the thought through Respond
+// (ADR 0050 decision 12), not a steer into running work, so the label says so;
+// the other live states keep the steer label.
+func (m *tuiModel) conversationInputPrompt() string {
+	if id := m.conversationID(); id != "" && m.statusOf(id) == string(thought.ThoughtAwaitingInput) {
+		return "reply ›"
+	}
+	return "steer ›"
+}
+
 // conversationID is the thought the open conversation is showing: the tracked
 // one on home, the opened one in live. Empty when neither.
 func (m *tuiModel) conversationID() string {
@@ -3314,6 +3405,10 @@ func (m *tuiModel) conversationStatus(id string) string {
 		return "queued"
 	case "paused":
 		return "paused"
+	case "awaiting_input":
+		// Its own state, distinct from paused: the conversation is dormant and
+		// waiting for the operator's reply (ADR 0050 decision 12).
+		return "awaiting input"
 	case "complete":
 		return "complete"
 	case "failed":

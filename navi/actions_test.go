@@ -219,3 +219,109 @@ func thoughtStatus(t *testing.T, n *Navi, id string) thought.ThoughtStatus {
 	}
 	return got.Status
 }
+
+// TestActThoughtRespondAndEndActions: the portal/TUI foreground-thought
+// actions (NAVI-668, ADR 0050 decisions 6, 10, 12). `respond` wakes an
+// awaiting conversation through Queue.Respond (Context append + pending at its
+// own priority), `end` closes it through Queue.CloseAwaiting (complete, never
+// cancelled, with closed_by), and the thought type declares both — the end
+// action marked Confirm like cancel. The awaiting conversation is also
+// selectable through the surface's Query.Filter.
+func TestActThoughtRespondAndEndActions(t *testing.T) {
+	n, s := objectNavi(t)
+	now := time.Now().UTC()
+	if err := n.Thoughts.Enqueue(&thought.Thought{
+		ID: "conv", Prompt: "chat with the operator", Priority: 3,
+		Status:    thought.ThoughtPending,
+		CreatedAt: now, UpdatedAt: now,
+		Metadata: map[string]string{thought.MetadataRole: thought.RoleConversation},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := n.Thoughts.Dequeue(); !ok {
+		t.Fatal("no claim")
+	}
+	if err := n.Thoughts.EndTurn("conv", "turn one"); err != nil {
+		t.Fatalf("EndTurn: %v", err)
+	}
+
+	// The descriptor exposes both actions, and `end` asks for confirmation.
+	types, err := s.Types()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var foundRespond, foundEnd bool
+	for _, ty := range types {
+		if ty.Name != TypeThought {
+			continue
+		}
+		if _, ok := ty.Action("respond"); ok {
+			foundRespond = true
+		}
+		if a, ok := ty.Action("end"); ok {
+			foundEnd = true
+			if !a.Confirm {
+				t.Error("the end action is not declared Confirm")
+			}
+		}
+	}
+	if !foundRespond || !foundEnd {
+		t.Fatalf("thought type actions: respond=%v end=%v, want both", foundRespond, foundEnd)
+	}
+
+	// awaiting_input participates in the surface's Query.Filter.
+	listed, _, err := s.List(TypeThought, object.Query{Filter: map[string]any{"status": string(thought.ThoughtAwaitingInput)}})
+	if err != nil {
+		t.Fatalf("List(filter awaiting_input): %v", err)
+	}
+	if len(listed) != 1 || listed[0].ID != "conv" {
+		t.Fatalf("filter status=awaiting_input returned %v, want [conv]", listed)
+	}
+
+	// respond validates its message schema before dispatching.
+	if err := s.Act(TypeThought, "conv", "respond", map[string]any{}); !errors.Is(err, object.ErrInvalidArgs) {
+		t.Fatalf("respond without message = %v, want ErrInvalidArgs", err)
+	}
+	if err := s.Act(TypeThought, "conv", "respond", map[string]any{"message": "follow-up"}); err != nil {
+		t.Fatalf("respond: %v", err)
+	}
+	got, err := n.Thoughts.GetThought("conv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != thought.ThoughtPending {
+		t.Errorf("status after respond = %q, want pending", got.Status)
+	}
+	if got.Priority != 3 {
+		t.Errorf("priority after respond = %d, want 3 (kept, not promoted)", got.Priority)
+	}
+	if !strings.Contains(got.Context, "follow-up") {
+		t.Errorf("respond did not append to Context: %q", got.Context)
+	}
+
+	// end requires awaiting_input: it refuses to tear down a pending thought.
+	if err := s.Act(TypeThought, "conv", "end", nil); err == nil {
+		t.Fatal("end closed a pending conversation; CloseAwaiting requires awaiting_input")
+	}
+
+	// Finish the woken turn, then end: complete (never cancelled) and closed_by.
+	if got, ok := n.Thoughts.Dequeue(); !ok || got.ID != "conv" {
+		t.Fatalf("claim after respond = %+v, %v", got, ok)
+	}
+	if err := n.Thoughts.EndTurn("conv", "turn two"); err != nil {
+		t.Fatalf("EndTurn: %v", err)
+	}
+	if err := s.Act(TypeThought, "conv", "end", nil); err != nil {
+		t.Fatalf("end: %v", err)
+	}
+	got, err = n.Thoughts.GetThought("conv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != thought.ThoughtComplete {
+		t.Errorf("status after end = %q, want complete", got.Status)
+	}
+	if got.Metadata[thought.MetadataClosedBy] != "portal" {
+		t.Errorf("closed_by = %q, want portal", got.Metadata[thought.MetadataClosedBy])
+	}
+}

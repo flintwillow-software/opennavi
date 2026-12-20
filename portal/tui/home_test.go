@@ -726,6 +726,7 @@ func TestConversationStatusNamesTheLifecycle(t *testing.T) {
 		{"running", "live"},
 		{"pending", "queued"},
 		{"paused", "paused"},
+		{"awaiting_input", "awaiting input"},
 		{"complete", "complete"},
 		{"failed", "failed"},
 		{"cancelled", "cancelled"},

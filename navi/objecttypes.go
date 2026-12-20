@@ -122,9 +122,20 @@ func thoughtType() object.Type {
 				"properties": {"message": {"type": "string", "description": "Message to deliver to the running thought"}},
 				"required": ["message"]
 			}`)},
+			// respond is the awaiting-conversation delivery path (ADR 0050
+			// decision 6): the message wakes the conversation instead of
+			// enqueueing a new thought.
+			{Name: "respond", Label: "Respond", Args: rawSchema(`{
+				"type": "object",
+				"properties": {"message": {"type": "string", "description": "Message to wake the awaiting conversation with"}},
+				"required": ["message"]
+			}`)},
 			{Name: "pause", Label: "Pause"},
 			{Name: "resume", Label: "Resume"},
 			{Name: "cancel", Label: "Cancel", Confirm: true},
+			// end is the explicit portal close of an awaiting conversation
+			// (ADR 0050 decision 10): complete, never cancelled.
+			{Name: "end", Label: "End conversation", Confirm: true},
 			{Name: "bump", Label: "Bump priority", Args: rawSchema(`{
 				"type": "object",
 				"properties": {"priority": {"type": "integer", "minimum": 1, "maximum": 10}},
