@@ -130,23 +130,82 @@ func TestTurnNoticeCountsDownAndNeverSaysZero(t *testing.T) {
 }
 
 // TestTurnNoticeIsAdvisoryNotCancellation guards the wording constraint from
-// NAVI-662: the notice asks for a handoff and must not read as a failure or an
-// abort. It borrows core_thoughts' vocabulary deliberately.
+// NAVI-662, extended by NAVI-678 (ADR 0052 decision 3): the notice names the
+// pivot path — stm_write handoff, dependent child, thoughts_update rewire,
+// thoughts_delete cleanup, finish with complete — and must not read as a
+// failure or an abort. It borrows core_thoughts' vocabulary deliberately.
 func TestTurnNoticeIsAdvisoryNotCancellation(t *testing.T) {
 	requests := toolHeavyRun(t, 8)
 	text := noticeText(requests[len(requests)-1])
 	if text == "" {
 		t.Fatal("no notice to inspect")
 	}
-	for _, want := range []string{"stm_write", "thoughts_create", "depends_on"} {
+	for _, want := range []string{
+		"stm_write", "thoughts_create", "depends_on",
+		"thoughts_update", "thoughts_delete", "complete", "pivot",
+	} {
 		if !strings.Contains(text, want) {
-			t.Errorf("notice does not name the handoff mechanism %q", want)
+			t.Errorf("notice does not name the pivot path %q", want)
 		}
+	}
+	if !strings.Contains(text, "move-on") {
+		t.Error("notice should describe a pivot as a deliberate move-on, not a stop")
 	}
 	for _, unwanted := range []string{"cancelled", "canceled", "failed", "aborting", "terminating"} {
 		if strings.Contains(strings.ToLower(text), unwanted) {
 			t.Errorf("notice reads as %q; it is a handoff cue, not a failure report", unwanted)
 		}
+	}
+}
+
+// TestTurnNoticeIsAdvisoryAndTakesNoAction is the no-runtime-threshold guard
+// (ADR 0052 decision 3): the notice is text on the LLM-facing copy and nothing
+// else. A run that sees it issues no extra tool call of its own, the executor
+// is reached only by the model's scripted calls, the stored transcript gains
+// no notice, and the run's terminal state is the same cap outcome it always
+// was — the notice neither completes, parks nor cancels the thought.
+func TestTurnNoticeIsAdvisoryAndTakesNoAction(t *testing.T) {
+	const maxTurns = 8
+	a := NewAgent(AgentConfig{Provider: "mock", Model: "m", MaxTurns: maxTurns})
+	responses := make([][]Event, 0, maxTurns+1)
+	for range maxTurns + 1 {
+		responses = append(responses,
+			[]Event{{Type: EventToolCall, Tool: &ToolUpdate{Name: "work"}}, {Type: EventStop}})
+	}
+	mp := &mockProvider{responses: responses}
+	a.Provider = mp
+
+	var executed []string
+	a.Executor.RegisterTool(AgentTool{Name: "work"}, func(map[string]any) (string, error) {
+		executed = append(executed, "work")
+		return "done", nil
+	})
+	if err := a.Prompt("grind", nil); err != nil {
+		t.Fatal(err)
+	}
+	a.WaitForIdle()
+
+	// Exactly the model's own scripted calls ran: the notice asked for a
+	// handoff but did not make one itself.
+	if len(executed) != maxTurns {
+		t.Fatalf("executor saw %d calls, want the %d scripted ones", len(executed), maxTurns)
+	}
+	for _, name := range executed {
+		if name != "work" {
+			t.Fatalf("the notice triggered a tool call %q; it is advice only", name)
+		}
+	}
+	// The stored transcript keeps its own shape — only the LLM-facing copy
+	// ever carried the notice, so no state was rewritten by it.
+	for _, m := range a.State().Messages {
+		if strings.Contains(m.Content, "[turn ") {
+			t.Fatal("the turn notice leaked into the stored transcript")
+		}
+	}
+	// The only thing that stopped the run is the cap, unchanged by the notice.
+	st := a.State()
+	if st.Status != StatusError || st.Error == nil || !strings.Contains(st.Error.Error(), "exceeded MaxTurns") {
+		t.Fatalf("run ended as %v (%v); the notice must not alter the cap outcome", st.Status, st.Error)
 	}
 }
 

@@ -5,13 +5,20 @@ package agent
 const defaultBudgetWarning = 0.8
 
 // budgetNotice is injected once when a run approaches its context budget.
-// There is no compaction (ADR 0013): the way to keep working is to defer into
-// a follow-up thought, carrying the handoff in short-term memory.
+// There is no compaction (ADR 0013): the way to keep working is to pivot into
+// a follow-up thought — a stm_write handoff, a dependent successor queued with
+// thoughts_create, the plan rewritten with thoughts_update/thoughts_delete, and
+// this thought finished with complete (ADR 0052 decision 3). It is advice
+// only: the runtime does not pivot a thought by itself.
 const budgetNotice = "System notice: this thought is approaching its context budget. " +
-	"Finish a coherent unit of work now. Write what the next thought needs into " +
-	"short-term memory with stm_write, and queue follow-up thoughts with " +
-	"thoughts_create, declaring the skills each should load. Do not try to hold " +
-	"the whole task in this thought."
+	"Finish a coherent unit of work now and pivot rather than grind: write the " +
+	"handoff with stm_write, queue the successor as a dependent child with " +
+	"thoughts_create (depends_on what it continues, and the skills it should " +
+	"load), rewrite the queue with thoughts_update (depends_on replaces the whole " +
+	"explicit set; prompt and context rewrite a stage), and delete what is no " +
+	"longer needed with thoughts_delete. Then finish this thought with complete — " +
+	"the child runs once you do. A pivot is a deliberate move-on, not a park. Do " +
+	"not try to hold the whole task in this thought."
 
 func resolveBudgetWarning(f float64) float64 {
 	if f <= 0 {

@@ -73,8 +73,13 @@ func resolvePerTurnHooks(hooks []PerTurnHook) PerTurnHook {
 // turnBudgetNotice builds the advisory injected during the last quarter of a
 // run's round trips. Wording matters more than it looks: this is not a
 // cancellation and not a failure report — the thought still has real work in
-// flight and a real successor waiting. It names what is left, says what to do
-// with it, and borrows core_thoughts' vocabulary for handing over (NAVI-662).
+// flight and a real successor waiting. It names what is left and names the
+// pivot path ADR 0052 decision 3 settled on: on new information or an
+// over-long step the model deliberately moves on (a handoff written with
+// stm_write, a dependent child queued with thoughts_create, the queue rewritten
+// with thoughts_update and thoughts_delete) and finishes the thought with
+// complete rather than grinding to the cap or parking. The trigger stays the
+// model's decision; the runtime only supplies the signal.
 //
 // The cap is baked into the sentence rather than templated elsewhere so the
 // notice is self-contained: a reader of the transcript can see the fraction it
@@ -86,12 +91,16 @@ func turnBudgetNotice(tc TurnCounter) string {
 	}
 	return fmt.Sprintf("[turn %d of %d] You have %d model round trip%s left before this run stops. ",
 		tc.Turn, tc.MaxTurns, frac, plural(frac)) +
-		"Finish the unit of work you are in rather than opening a new front: write " +
-		"what the next thought needs into short-term memory with stm_write, and queue " +
-		"the remainder with thoughts_create, declaring the skills each should load and " +
-		"a depends_on link back to this thought. Batch independent tool calls into one " +
-		"turn — each round trip you save is one you keep. Stopping early to hand off " +
-		"is not a failure; being cut off mid-step is."
+		"If what you have learned changes the plan, or this step is taking longer " +
+		"than expected, pivot rather than grind: write the handoff with stm_write, " +
+		"queue the successor as a dependent child with thoughts_create (depends_on " +
+		"what it continues, and the skills it should load), rewrite the queue with " +
+		"thoughts_update (depends_on replaces the whole explicit set; prompt and " +
+		"context rewrite a stage), delete what is no longer needed with " +
+		"thoughts_delete, then finish this thought with complete — the child runs " +
+		"once you do. A pivot is a deliberate move-on, not a park and not a failure; " +
+		"being cut off mid-step is. Batch independent tool calls into one turn — " +
+		"each round trip you save is one you keep."
 }
 
 // turnWarningThreshold is the fraction of a run's round trips past which the
