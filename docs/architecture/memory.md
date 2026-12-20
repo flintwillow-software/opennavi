@@ -1,7 +1,7 @@
 ---
 status: draft
 created: '2026-09-26'
-updated: '2026-12-19'
+updated: '2026-12-20'
 tags:
   - architecture
   - memory
@@ -284,6 +284,18 @@ Reversing that later means publishing a public handle.
 ([runtime.md](./runtime.md)), so injection happens per thought. This is a
 deliberate change from the original design, which injected at session start: per
 thought is what makes a write during thought *N* visible in thought *N+1*.
+
+**A conversation is one thought whose turns share an assembled context.** A
+foreground conversation ([ADR 0050](../adr/0050-foreground-thoughts.md)) is
+assembled once at creation and cycles through `pending → running →
+awaiting_input → pending`; each later turn (`Respond`, or auto-continue after
+mid-run input) is a fresh agent run over the same `Assembled` context, with the
+messages appended to `Context` across turns. So the short-term memory block
+injected at creation is fixed for the conversation's lifetime — a write made
+during one turn is visible to subsequent thoughts, not re-injected into the
+same conversation's next turn — and the conversation's `Context` carries its
+message history across turns. The durable transcript is written per turn from
+that turn's agent run.
 
 **Per-subject too.** What is injected is the navi-wide common bucket plus,
 when the thought acts for a principal with a partition of its own, that
