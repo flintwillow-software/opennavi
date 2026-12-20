@@ -520,20 +520,35 @@ func readSession(ts thought.ThoughtSystem, logger *logging.Logger) {
 
 // ── config → navi helpers ───────────────────────────────────────────────
 
+// queueConfig maps the runtime config's thought_queue block onto the
+// build-time queue config. The config file is the deployment layer, so its
+// foreground_slots (like max_concurrent and priority_slots) is read here
+// and also re-applied by navi/runtime.go's applyQueueConfig; the file wins
+// over any build-time value, and an omitted field leaves it alone.
 func queueConfig(rc config.RuntimeConfig, foreground bool) thought.Config {
 	cfg := thought.Config{
-		MaxConcurrent:  thoughtQueueMax(rc),
-		PrioritySlots:  thoughtPrioritySlots(rc),
-		SlotExhaustion: thought.PolicyQueue,
+		MaxConcurrent:   thoughtQueueMax(rc),
+		PrioritySlots:   thoughtPrioritySlots(rc),
+		ForegroundSlots: thoughtForegroundSlots(rc),
+		SlotExhaustion:  thought.PolicyQueue,
 	}
 	if foreground {
 		if cfg.MaxConcurrent < 2 {
 			cfg.MaxConcurrent = 2
 		}
-		if cfg.PrioritySlots+1 > cfg.MaxConcurrent {
-			cfg.PrioritySlots = cfg.MaxConcurrent - 1
+		// An interactive run reserves one foreground slot by default;
+		// an explicit foreground_slots in the runtime config wins.
+		if cfg.ForegroundSlots == 0 {
+			cfg.ForegroundSlots = 1
 		}
-		cfg.ForegroundSlots = 1
+		if cfg.ForegroundSlots > cfg.MaxConcurrent {
+			cfg.ForegroundSlots = cfg.MaxConcurrent
+		}
+		// Priority slots yield to the foreground reservation so the
+		// foreground sum stays within max_concurrent.
+		if cfg.PrioritySlots+cfg.ForegroundSlots > cfg.MaxConcurrent {
+			cfg.PrioritySlots = cfg.MaxConcurrent - cfg.ForegroundSlots
+		}
 	}
 	return cfg
 }
@@ -548,6 +563,13 @@ func thoughtQueueMax(rc config.RuntimeConfig) int {
 func thoughtPrioritySlots(rc config.RuntimeConfig) int {
 	if rc.ThoughtQueue != nil {
 		return rc.ThoughtQueue.PrioritySlots
+	}
+	return 0
+}
+
+func thoughtForegroundSlots(rc config.RuntimeConfig) int {
+	if rc.ThoughtQueue != nil {
+		return rc.ThoughtQueue.ForegroundSlots
 	}
 	return 0
 }

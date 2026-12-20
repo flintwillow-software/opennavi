@@ -300,3 +300,82 @@ func TestNoQueueConfigLeavesDefault(t *testing.T) {
 		t.Fatalf("unconfigured queue changed: %d slots, want the default 2", got)
 	}
 }
+
+// foregroundSlotCount counts the queue's foreground-reserved slots.
+func foregroundSlotCount(q interface{ Slots() []thought.Slot }) (total, fg int) {
+	slots := q.Slots()
+	for _, s := range slots {
+		if s.Foreground {
+			fg++
+		}
+	}
+	return len(slots), fg
+}
+
+// TestQueueConfigForegroundSlotsFromRuntimeFile pins ADR 0050 decision 4:
+// foreground_slots in the runtime config's thought_queue block reaches the
+// queue the navi runs.
+func TestQueueConfigForegroundSlotsFromRuntimeFile(t *testing.T) {
+	clearProviderEnv(t)
+	path := writeConfig(t, "thought_queue:\n  max_concurrent: 4\n  foreground_slots: 2\n")
+
+	n := testNavi(t, WithRuntimeConfig(path))
+	if err := n.assemble(); err != nil {
+		t.Fatal(err)
+	}
+	total, fg := foregroundSlotCount(n.Thoughts)
+	if total != 4 || fg != 2 {
+		t.Fatalf("slots = %d total / %d foreground, want 4 / 2", total, fg)
+	}
+}
+
+// TestQueueConfigForegroundSlotsOnlyBlock: a block naming only
+// foreground_slots must not be swallowed by applyQueueConfig's "nothing set"
+// early return (ADR 0050 decision 4).
+func TestQueueConfigForegroundSlotsOnlyBlock(t *testing.T) {
+	clearProviderEnv(t)
+	path := writeConfig(t, "thought_queue:\n  foreground_slots: 1\n")
+
+	n := testNavi(t, WithRuntimeConfig(path))
+	if err := n.assemble(); err != nil {
+		t.Fatal(err)
+	}
+	total, fg := foregroundSlotCount(n.Thoughts)
+	if total != 2 || fg != 1 {
+		t.Fatalf("slots = %d total / %d foreground, want the default 2 / 1", total, fg)
+	}
+}
+
+// TestQueueConfigForegroundSlotsPrecedence pins the precedence for the new
+// field: the config file is the deployment layer and overrides a build-time
+// WithQueueConfig foreground reservation, while a partial block that does not
+// name foreground_slots keeps the build-time value (matching max_concurrent
+// and priority_slots).
+func TestQueueConfigForegroundSlotsPrecedence(t *testing.T) {
+	clearProviderEnv(t)
+	path := writeConfig(t, "thought_queue:\n  max_concurrent: 5\n  foreground_slots: 2\n")
+	n := testNavi(t,
+		WithRuntimeConfig(path),
+		WithQueueConfig(thought.Config{MaxConcurrent: 4, ForegroundSlots: 1, SlotExhaustion: thought.PolicyQueue}),
+	)
+	if err := n.assemble(); err != nil {
+		t.Fatal(err)
+	}
+	total, fg := foregroundSlotCount(n.Thoughts)
+	if total != 5 || fg != 2 {
+		t.Fatalf("slots = %d total / %d foreground, want 5 / 2 (file wins)", total, fg)
+	}
+
+	partialPath := writeConfig(t, "thought_queue:\n  max_concurrent: 5\n")
+	n2 := testNavi(t,
+		WithRuntimeConfig(partialPath),
+		WithQueueConfig(thought.Config{MaxConcurrent: 4, ForegroundSlots: 1, SlotExhaustion: thought.PolicyQueue}),
+	)
+	if err := n2.assemble(); err != nil {
+		t.Fatal(err)
+	}
+	total, fg = foregroundSlotCount(n2.Thoughts)
+	if total != 5 || fg != 1 {
+		t.Fatalf("slots = %d total / %d foreground, want 5 / 1 (partial block keeps build-time foreground_slots)", total, fg)
+	}
+}

@@ -490,14 +490,21 @@ func (r *routeRecorder) list() []Event {
 	return append([]Event(nil), r.acks...)
 }
 
-// ── preemption across the foreground boundary (review #288) ─────────
+// ── preemption across the foreground boundary (ADR 0050 decision 7) ──
+//
+// The old review-#288 guard skipped foreground-slot victims for
+// non-foreground preemptors because the freed slot seemed unclaimable. ADR
+// 0050 decision 7 reverses it: a strictly-higher-priority non-foreground
+// thought may preempt a lower-priority foreground thought, and preemption is
+// exempt from the slot-type reservation for the preemptor's one claim (on
+// the claim path, not in findSlotFor).
 
-func TestPreemptSkipsForegroundSlotForNonForegroundPreemptor(t *testing.T) {
-	// Reviewer trace: MaxConcurrent=2, ForegroundSlots=1. Daemon prio 4
-	// holds the normal slot; interactive prio 5 holds the foreground
-	// slot. A high-priority NON-foreground thought must not preempt the
-	// foreground victim — it can never claim the freed slot, so the
-	// interactive thought would pause for nothing.
+func TestNonForegroundPreemptorMayPickForegroundVictim(t *testing.T) {
+	// MaxConcurrent=2, ForegroundSlots=1. Daemon prio 4 holds the normal
+	// slot; interactive prio 5 holds the foreground slot. A p1
+	// non-foreground preemptor may pick the foreground victim: it is the
+	// lowest-priority running thought, and slot type no longer excludes
+	// it from preemption.
 	q, _ := NewQueue(Config{MaxConcurrent: 2, ForegroundSlots: 1}, NewMemoryStore())
 	_ = q.Enqueue(&Thought{ID: "d1", Prompt: "daemon", Priority: 4, Status: ThoughtPending})
 	_ = q.Enqueue(&Thought{ID: "fg-low", Prompt: "interactive", Priority: 5, Status: ThoughtPending, Foreground: true})
@@ -508,16 +515,13 @@ func TestPreemptSkipsForegroundSlotForNonForegroundPreemptor(t *testing.T) {
 		t.Fatal("second claim failed")
 	}
 
-	// Direct probe: the foreground victim is invisible to a
-	// non-foreground preemptor — it picks the normal-slot victim
-	// instead (prio 4), whose freed slot it can actually use.
 	urgent := &Thought{ID: "urgent", Prompt: "urgent", Priority: 1, Status: ThoughtPending}
-	if victim := q.preemptCandidate(urgent); victim != "d1" {
-		t.Fatalf("non-foreground preemptor picked %q, want d1 (normal slot; foreground slot is unusable to it)", victim)
+	if victim := q.preemptCandidate(urgent); victim != "fg-low" {
+		t.Fatalf("non-foreground preemptor picked %q, want fg-low (lowest priority; foreground slots are preemptable)", victim)
 	}
 
-	// A foreground preemptor of the same priority CAN take it (fg → fg
-	// is type-compatible).
+	// A foreground preemptor of the same priority picks the same (lowest
+	// priority) victim.
 	urgentFG := &Thought{ID: "urgent-fg", Prompt: "interactive urgent", Priority: 1, Status: ThoughtPending, Foreground: true}
 	if victim := q.preemptCandidate(urgentFG); victim != "fg-low" {
 		t.Fatalf("foreground preemptor picked %q, want fg-low", victim)
@@ -564,17 +568,14 @@ func TestPreemptForegroundTakesFreedSlot(t *testing.T) {
 	}
 }
 
-// TestPreemptNoNormalCapacityStaysPending: a non-foreground
-// high-priority thought does NOT preempt a foreground thought
-// occupying its reserved slot when no normal capacity is free — the
-// capacity genuinely belongs to the interactive session, so urgent
-// work stays pending rather than parking the interactive thought for
-// a slot it can never claim.
-func TestPreemptNoNormalCapacityStaysPending(t *testing.T) {
+// TestNonForegroundPreemptsForegroundWhenNoNormalCapacity: ADR 0050
+// decision 7 reverses the old "stays pending" trace. A p1 non-foreground
+// thought arrives while a p5 foreground thought holds the reserved slot and
+// an equal-priority p1 peer holds the normal slot: the equal-priority peer is
+// not a candidate (equal never preempts), but the p5 foreground thought IS —
+// and because the preemptor is p1, the preemption is a steer, not a cancel.
+func TestNonForegroundPreemptsForegroundWhenNoNormalCapacity(t *testing.T) {
 	q, _ := NewQueue(Config{MaxConcurrent: 2, ForegroundSlots: 1}, NewMemoryStore())
-	// Foreground thought holds the reserved slot; the normal slot is
-	// occupied by an equal-priority (non-preemptable) thought — so no
-	// normal capacity is free AND no claimable victim exists.
 	_ = q.Enqueue(&Thought{ID: "fg", Prompt: "interactive", Priority: 5, Status: ThoughtPending, Foreground: true})
 	_ = q.Enqueue(&Thought{ID: "peer", Prompt: "equal priority", Priority: 1, Status: ThoughtPending})
 	if _, ok := q.Dequeue(); !ok { // fg → foreground slot
@@ -585,17 +586,22 @@ func TestPreemptNoNormalCapacityStaysPending(t *testing.T) {
 	}
 
 	urgent := &Thought{ID: "urgent", Prompt: "urgent", Priority: 1, Status: ThoughtPending}
-	if victim := q.preemptCandidate(urgent); victim != "" {
-		t.Fatalf("no-capacity trace picked victim %q — must stay pending (fg slot unusable, peer not strictly lower priority)", victim)
+	if victim := q.preemptCandidate(urgent); victim != "fg" {
+		t.Fatalf("preemptCandidate = %q, want fg (peer is equal priority; fg is strictly lower)", victim)
 	}
-	// End-to-end: enqueue → no cooperative preemption of the
-	// interactive thought; urgent waits per PolicyQueue.
 	if err := q.Enqueue(urgent); err != nil {
 		t.Fatalf("Enqueue: %v", err)
 	}
-	got, _ := q.GetThought("fg")
-	if got.PreemptRequested {
-		t.Fatal("interactive thought preempted despite unclaimable freed slot")
+	fg, _ := q.GetThought("fg")
+	if fg.PreemptRequested {
+		t.Fatal("a p1 preemption must steer, not cancel")
+	}
+	if !fg.SteerRequested || fg.PreemptedBy != "urgent" {
+		t.Fatalf("p1 non-foreground did not steer the p5 foreground thought: %+v", fg)
+	}
+	peer, _ := q.GetThought("peer")
+	if peer.PreemptRequested || peer.SteerRequested || peer.PreemptedBy != "" {
+		t.Fatalf("equal-priority peer must not be preempted: %+v", peer)
 	}
 }
 

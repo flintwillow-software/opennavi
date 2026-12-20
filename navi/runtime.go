@@ -160,7 +160,10 @@ func (n *Navi) assemble() error {
 	// known — after the datastore is bound so the new queue recovers the
 	// same persisted work. An explicit WithQueueConfig is the build-time
 	// layer and a non-zero file value overrides it, matching the
-	// env > config > build precedence the rest of assembly uses.
+	// env > config > build precedence the rest of assembly uses; this
+	// includes foreground_slots (ADR 0050 decision 4), so a file value
+	// overrides a build-time reservation (the reference binary's
+	// hardcoded ForegroundSlots = 1) and an absent field keeps it.
 	if err := n.applyQueueConfig(file); err != nil {
 		return err
 	}
@@ -325,6 +328,14 @@ func (n *Navi) assembleDatastore(file *config.RuntimeConfig) error {
 // so an unconfigured navi keeps the queue New built (framework defaults or
 // an explicit WithQueueConfig).
 //
+// Precedence for every field (max_concurrent, priority_slots,
+// foreground_slots, slot_exhaustion): the config file is the deployment
+// layer and wins over the build-time WithQueueConfig; a partial block
+// changes only the fields it names, and 0/absent means "not named" (so a
+// build-time foreground reservation survives unless the file states one).
+// ForegroundSlots joins the early return: a block naming only
+// foreground_slots must not be ignored (ADR 0050 decision 4).
+//
 // The queue has no reconfigure seam, and rebuilding is safe here because
 // assembly runs before serving: the queue is empty apart from recovery,
 // and the store is a stable handle, so the replacement sees the same
@@ -334,7 +345,7 @@ func (n *Navi) applyQueueConfig(file *config.RuntimeConfig) error {
 		return nil
 	}
 	tq := file.ThoughtQueue
-	if tq.MaxConcurrent == 0 && tq.PrioritySlots == 0 && tq.SlotExhaustion == "" {
+	if tq.MaxConcurrent == 0 && tq.PrioritySlots == 0 && tq.ForegroundSlots == 0 && tq.SlotExhaustion == "" {
 		return nil
 	}
 
@@ -355,6 +366,9 @@ func (n *Navi) applyQueueConfig(file *config.RuntimeConfig) error {
 	}
 	if tq.PrioritySlots > 0 {
 		cfg.PrioritySlots = tq.PrioritySlots
+	}
+	if tq.ForegroundSlots > 0 {
+		cfg.ForegroundSlots = tq.ForegroundSlots
 	}
 	if tq.SlotExhaustion != "" {
 		cfg.SlotExhaustion = thought.SlotExhaustionPolicy(tq.SlotExhaustion)

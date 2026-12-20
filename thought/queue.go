@@ -25,10 +25,13 @@ type Slot struct {
 	ThoughtID string
 	Reserved  bool // reserved for high-priority thoughts
 	// Foreground marks a slot held for the binary run's interactive
-	// thought: only foreground-tagged thoughts may claim
-	// it, so interactive work never starves behind daemon backlog.
-	// Foreground thoughts may still use open slots, and preemption
-	// applies to them like everything else (same priority rules).
+	// thought: only foreground-tagged thoughts may claim it during
+	// ordinary scheduling, so interactive work never starves behind
+	// daemon backlog. Foreground thoughts may still use open slots.
+	// The one exception is a strictly-higher-priority non-foreground
+	// PREEMPTOR claiming the foreground slot its victim vacated for that
+	// one run (ADR 0050 decision 7), so preemption still applies to
+	// foreground thoughts like everything else (same priority rules).
 	Foreground bool
 }
 
@@ -47,10 +50,13 @@ type Config struct {
 	MaxConcurrent int
 	PrioritySlots int
 	// ForegroundSlots reserves capacity for the binary run's
-	// interactive thought: foreground-tagged thoughts claim
-	// these first (they may also use open slots), and non-foreground
-	// thoughts never occupy them. Same priority/preemption rules as
-	// every other slot. Disjoint from PrioritySlots.
+	// interactive thought: foreground-tagged thoughts claim these first
+	// (they may also use open slots), and non-foreground thoughts never
+	// claim them during ordinary scheduling. The only exception is a
+	// non-foreground preemptor claiming the slot its foreground victim
+	// vacated, for that run only (ADR 0050 decision 7). Same
+	// priority/preemption rules as every other slot. Disjoint from
+	// PrioritySlots.
 	ForegroundSlots int
 	// ReconcileInterval is the store-reconcile cadence (NAVI-336):
 	// the loop adopts externally-persisted thoughts (navi enqueue from
@@ -118,6 +124,18 @@ type Queue struct {
 	// preemption-emitting path.
 	pendingSteers []string
 
+	// preemptClaims is the narrow claim-path exemption from the foreground
+	// slot reservation (ADR 0050 decision 7): a non-foreground thought that
+	// preempted a foreground victim may claim the one foreground slot that
+	// victim vacated, for that run only. Maps preemptor thought ID → the
+	// vacated slot ID. Recorded when the victim actually parks (the moment
+	// the slot is vacated), consumed by the preemptor's claim in Dequeue,
+	// and dropped when the slot is taken by someone else or the preemptor
+	// leaves the queue. Guarded by q.mu. Deliberately NOT in findSlotFor —
+	// widening that would let any non-foreground thought claim reserved
+	// capacity and the reservation would stop being a reservation.
+	preemptClaims map[string]string
+
 	// reconcile loop lifecycle (NAVI-336): reconcileStop guards the
 	// single loop per queue (StartReconcile is idempotent).
 	reconcileMu   sync.Mutex
@@ -183,6 +201,7 @@ func NewQueue(cfg Config, store Store) (*Queue, error) {
 		dirty:           make(map[string]*Thought),
 		dirtyIDs:        make(map[string]*Thought),
 		unconsumedInput: make(map[string]bool),
+		preemptClaims:   make(map[string]string),
 	}
 	if err := q.recover(); err != nil {
 		return nil, err
@@ -636,6 +655,11 @@ func (q *Queue) Dequeue() (*Thought, bool) {
 		}
 		slotID := q.findSlotFor(t)
 		if slotID == "" {
+			// ADR 0050 decision 7: a non-foreground preemptor may claim
+			// the foreground slot its victim vacated, this run only.
+			slotID = q.preemptClaimSlotFor(t)
+		}
+		if slotID == "" {
 			continue
 		}
 		if err := t.Transition(ThoughtRunning); err != nil {
@@ -645,6 +669,9 @@ func (q *Queue) Dequeue() (*Thought, bool) {
 		// any stale unconsumed mark from a prior interrupted turn is cleared
 		// here; only input that arrives AFTER the claim is unconsumed.
 		delete(q.unconsumedInput, t.ID)
+		// The preemption claim exemption is spent on this claim: a later
+		// resume of the same thought is ordinary scheduling again.
+		delete(q.preemptClaims, t.ID)
 		q.claimSlot(t, slotID)
 		q.pending = append(q.pending[:i], q.pending[i+1:]...)
 		q.running = append(q.running, t)
@@ -786,6 +813,18 @@ func (q *Queue) parkLocked(id string, checkpoint []byte, reason ParkReason, with
 	}
 	delete(q.unconsumedInput, id)
 	q.freeSlot(id)
+	// A preemption park that vacates a foreground slot grants the
+	// non-foreground preemptor a one-run claim exemption for that slot
+	// (ADR 0050 decision 7). Recorded at the park — the moment the slot is
+	// actually freed — so the exemption exists only for the vacated slot,
+	// only while the preemptor is pending, and only for a preemption park.
+	if t.IsPreemptionPark() && t.SlotID != "" {
+		if slot := q.slotBy(t.SlotID); slot != nil && slot.Foreground {
+			if by, ok := q.findByID(t.PreemptedBy); ok && by.Status == ThoughtPending && !by.Foreground {
+				q.preemptClaims[by.ID] = t.SlotID
+			}
+		}
+	}
 	t.SlotID = ""
 	t.WorkerID = ""
 	t.PreemptRequested = false
@@ -889,6 +928,7 @@ func (q *Queue) cancelLocked(id string, evts *[]Event) error {
 		}
 		q.pending = append(q.pending[:idx], q.pending[idx+1:]...)
 		q.running = append(q.running, t) // terminal: kept for inspection
+		delete(q.preemptClaims, id)
 		collect(evts, EventCancelled, id, "")
 		// NAVI-338: dirty mark.
 		q.markDirty(t)
@@ -1221,6 +1261,9 @@ func (q *Queue) Fail(id string, detail string) error {
 //
 // Caller holds q.mu.
 func (q *Queue) resumeVictimsOf(preemptorID string, evts *[]Event) {
+	// The preemptor is done (or its victims are released), so any unspent
+	// foreground claim exemption it held is void.
+	delete(q.preemptClaims, preemptorID)
 	for _, t := range append(append([]*Thought{}, q.paused...), q.pending...) {
 		if t.PreemptedBy != preemptorID || !t.IsPreemptionPark() {
 			continue
@@ -1248,6 +1291,7 @@ func (q *Queue) resumeVictimsOf(preemptorID string, evts *[]Event) {
 // so the edge is cleared and the victim is resumed rather than stranded
 // (ADR 0035 decision 7). Caller holds q.mu.
 func (q *Queue) clearVictimEdges(preemptorID string, evts *[]Event) {
+	delete(q.preemptClaims, preemptorID)
 	for _, t := range append(append([]*Thought{}, q.paused...), q.pending...) {
 		if t.PreemptedBy != preemptorID {
 			continue
@@ -1347,6 +1391,28 @@ func (q *Queue) findSlotFor(t *Thought) string {
 	return normalFree
 }
 
+// preemptClaimSlotFor returns the vacated foreground slot a non-foreground
+// preemptor may claim for this run (ADR 0050 decision 7). It is the narrow
+// claim-path exemption from the foreground reservation: only a thought that
+// preempted a foreground victim, only the slot that victim vacated, and only
+// until that claim is made. findSlotFor itself is untouched, so ordinary
+// scheduling never hands reserved capacity to non-foreground work.
+// Caller holds q.mu.
+func (q *Queue) preemptClaimSlotFor(t *Thought) string {
+	if t.Foreground {
+		return "" // findSlotFor already serves foreground thoughts
+	}
+	slotID, ok := q.preemptClaims[t.ID]
+	if !ok {
+		return ""
+	}
+	slot := q.slotBy(slotID)
+	if slot == nil || !slot.Foreground || slot.ThoughtID != "" {
+		return ""
+	}
+	return slotID
+}
+
 // preemptCandidate picks the running thought the given thought may preempt.
 //
 // The rule is strictly-higher-wins and nothing else (ADR 0035 decision 2):
@@ -1362,15 +1428,16 @@ func (q *Queue) findSlotFor(t *Thought) string {
 // decision 10): a p0 with a free slot runs alongside a running p0; with no
 // free slot it queues behind.
 //
-// Slot-type rule (foreground reservation): a victim whose slot
-// the preemptor could not claim must not be picked — preemption frees
-// the victim's slot for the preemptor, and freeing a slot the
-// preemptor can never use (a foreground slot, for a non-foreground
-// preemptor) would park the interactive thought for nothing. The
-// victim's occupied slot is resolved by r.SlotID (running thoughts
-// carry their claim); foreground-slot victims are preemptable only by
-// foreground preemptors, normal-slot victims by anyone meeting the
-// priority rule (same priority/preemption rules as everything else).
+// Slot-type rule (foreground reservation, ADR 0050 decision 7): a
+// foreground-slot victim is NOT protected from a strictly-higher-priority
+// non-foreground preemptor. The old guard skipped foreground victims for
+// non-foreground preemptors because the freed slot seemed unclaimable; that
+// is reversed — a p0 outage must not wait behind an interactive thought. The
+// freed foreground slot is usable by the preemptor through a one-run claim
+// exemption recorded at the victim's park (see preemptClaims), not by
+// widening findSlotFor, so the reservation still holds for ordinary
+// scheduling. The victim is still chosen by the strict priority rule alone:
+// equal or lower priority never preempts.
 func (q *Queue) preemptCandidate(t *Thought) string {
 	victimID := ""
 	victimPrio := 0
@@ -1378,15 +1445,34 @@ func (q *Queue) preemptCandidate(t *Thought) string {
 		if r.EffectivePriority() <= t.EffectivePriority() {
 			continue // can only preempt strictly lower priority
 		}
-		if slot := q.slotBy(r.SlotID); slot != nil && slot.Foreground && !t.Foreground {
-			continue // would free a slot the preemptor can never claim
-		}
-		if victimID == "" || r.EffectivePriority() > victimPrio {
+		if victimID == "" || r.EffectivePriority() > victimPrio ||
+			(r.EffectivePriority() == victimPrio && q.preferNormalSlotVictim(t, r, victimID)) {
 			victimID = r.ID
 			victimPrio = r.EffectivePriority()
 		}
 	}
 	return victimID
+}
+
+// preferNormalSlotVictim breaks a tie between two equally-low-priority victims:
+// a non-foreground preemptor prefers a victim on a normal slot, whose freed
+// slot it can claim by ordinary scheduling, over one on a foreground slot
+// (which it only reaches through the cross-lane claim exemption). It is a
+// preference, not a guard — a foreground victim stays eligible either way.
+// Caller holds q.mu.
+func (q *Queue) preferNormalSlotVictim(t, candidate *Thought, currentID string) bool {
+	if t.Foreground {
+		return false
+	}
+	current, ok := q.findByID(currentID)
+	if !ok {
+		return false
+	}
+	candSlot := q.slotBy(candidate.SlotID)
+	curSlot := q.slotBy(current.SlotID)
+	candForeground := candSlot != nil && candSlot.Foreground
+	curForeground := curSlot != nil && curSlot.Foreground
+	return curForeground && !candForeground
 }
 
 // preempt makes a running victim yield to a strictly-higher-priority
@@ -1421,6 +1507,11 @@ func (q *Queue) preempt(victimID string, by *Thought, evts *[]Event) {
 	// The release edge and the park reason are stamped for BOTH bands, so a
 	// victim's park is legibly a preemption park however it yields, and the
 	// queue knows what to resume when the preemptor finishes.
+	if t.PreemptedBy != "" && t.PreemptedBy != by.ID {
+		// Latest preemptor wins; any unspent claim exemption the previous
+		// preemptor held is void.
+		delete(q.preemptClaims, t.PreemptedBy)
+	}
 	t.PreemptedBy = by.ID
 	t.ParkReason = ParkPreempted
 
@@ -1489,6 +1580,13 @@ func (q *Queue) claimSlot(t *Thought, slotID string) {
 			q.slots[i].WorkerID = fmt.Sprintf("worker-%s", strings.TrimPrefix(slotID, "slot-"))
 			t.SlotID = slotID
 			t.WorkerID = q.slots[i].WorkerID
+			// A preemption claim exemption is for the vacated slot only;
+			// once another thought holds that slot the exemption is dead.
+			for id, sid := range q.preemptClaims {
+				if sid == slotID && id != t.ID {
+					delete(q.preemptClaims, id)
+				}
+			}
 			break
 		}
 	}
@@ -1738,6 +1836,7 @@ func (q *Queue) Delete(id string) error {
 		At:        time.Now().UTC(),
 	})
 	delete(q.unconsumedInput, id)
+	delete(q.preemptClaims, id)
 	// A removed thought can never complete, so its dependents are failed
 	// rather than left blocked on a record that no longer exists.
 	q.failDependents(id, "deleted", &evts)
