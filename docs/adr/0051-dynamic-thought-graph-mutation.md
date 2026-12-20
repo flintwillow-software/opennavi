@@ -269,6 +269,16 @@ the closure of `DependsOn` at render time.
     when a stage turns out wrong, rewire it with `thoughts_update` rather than
     cancelling and re-creating it.
 
+11. **A rewire leaves no history.** A mutation moves `UpdatedAt` and emits
+    `EventGraphChanged`; the prior `DependsOn` (or any other previous field
+    value) is not recorded, and that is by design rather than a gap. The
+    record states the plan as it stands — nothing reads a previous edge set,
+    since `thought.Plan` and plan close read the current edges — and the
+    change is observable where it happens: `EventGraphChanged` at the time,
+    and the transcript of the tool call that made it as the record of what
+    changed and why. A per-thought version history would be a second store to
+    keep in step with the queue and to carry across restarts, for no reader.
+
 ## Consequences
 
 - **A thought can pivot instead of cancelling.** The navi that discovers an
@@ -300,10 +310,11 @@ the closure of `DependsOn` at render time.
 - **One new `EventKind` in the vocabulary** (`EventGraphChanged`, additive), and
   an edit emits after unlock like every other event. Observers that only
   listen for completion will not see a pure rewire.
-- **There is no history of what the edges were.** A rewire moves `UpdatedAt`
-  and fires an event; the old `DependsOn` is not recorded, so "what did this
-  stage wait on before?" is answerable only from the transcript of the tool
-  call that changed it.
+- **A rewire keeps no history, deliberately.** A rewire moves `UpdatedAt`
+  and fires `EventGraphChanged`; the prior `DependsOn` is not recorded. The
+  record is the plan as it stands, not a log of how it got there: whatever
+  needs to know what a stage waited on before reads the transcript of the
+  tool call that changed it.
 - **No `ThoughtSystem` change**, so components are unaffected and a connector
   cannot rewire a plan; the tool path reaches the seam through `*Queue`.
 - **Docs and diagrams follow in NAVI-675** — `docs/architecture/runtime.md`,
@@ -364,11 +375,6 @@ the closure of `DependsOn` at render time.
    an animation is optional polish: whether to animate the transition, and how
    a cursor or a tile behaves across an in-flight redraw, is left to the TUI
    work.
-3. **Whether a rewire leaves a history.** A rewire moves `UpdatedAt` and fires
-   `EventGraphChanged`; the previous `DependsOn` is not recorded, so "what did
-   this stage wait on before?" is answerable only from the transcript of the
-   tool call that changed it. Whether the queue should keep the prior edge set
-   is open.
 
 ## Related
 
