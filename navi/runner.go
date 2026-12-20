@@ -251,6 +251,14 @@ func userPrompt(t *thought.Thought) string {
 	if t.HandoffNote != "" {
 		body += "\n\n--- handoff from the previous run (it was interrupted) ---\n" + t.HandoffNote
 	}
+	// A thought whose first step split it into children runs as the plan's
+	// head (ADR 0052 decision 1): tell it what it heads so it writes the
+	// handoff and completes rather than duplicating the children's work. The
+	// children are locked behind this thought by their implicit creator edge
+	// (ADR 0052 decision 7), so they run only after it completes.
+	if ids := t.Metadata[thought.MetadataPlanChildren]; ids != "" {
+		body += "\n\n--- plan head (runtime) ---\nThis thought is the head of a plan: before it started, the runtime queued its children (" + ids + "). They wait for this thought to complete and then run. Finish this unit, write the handoff with stm_write, and complete — do not duplicate the children's work."
+	}
 	return body
 }
 
@@ -462,6 +470,13 @@ func (n *Navi) workLoop(ctx context.Context) {
 
 // runOne executes a thought and records its terminal state.
 func (n *Navi) runOne(ctx context.Context, t *thought.Thought) {
+	// Planning is the thought's first step inside the thought (ADR 0052
+	// decision 1): a deterministic heuristic over the prompt, gated against
+	// the requesting principal's compiled policy and mode per child, run
+	// before the model does any work. It makes no provider call.
+	if ctx.Err() == nil {
+		n.planFirstStep(t)
+	}
 	err := n.runner.Run(ctx, t)
 	if err == nil {
 		// EndTurn is the turn-end decision (ADR 0050 decision 5): a
