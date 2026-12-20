@@ -144,20 +144,25 @@ func CoreMemory() Skill {
 		Content: `You have two kinds of memory, and they differ in one thing: when they reach your
 context. Choosing the wrong tier is the mistake to avoid.
 
+**Whose memory this is.** Each thought acts for one principal — the human or
+service it was queued for, or the navi itself for system work. What you write
+with stm_write or ltm_write lands in that principal's own partition; what you
+read is that partition plus the navi-wide bucket every thought shares. Notes
+written for one user are private to them; anything the navi writes for itself
+is readable by everyone it serves, so be careful what you put there.
+
 **Short-term memory — always in front of you.** Written with stm_write, and
 injected into every thought you run, so you never have to ask for it. Two scopes:
 user (notes about the human — preferences, style, lessons) and session (working
-state for the current task). Because it is injected every time, a note here is a
-cost you pay on every future thought: keep it small, keep it deliberate, and
-consolidate rather than accumulating near-duplicates. Most thoughts should write
-nothing at all. This is where the handoff to your next thought goes.
+state for the current task). It is a cost paid on every future thought, so keep
+it small and deliberate: most thoughts should write nothing at all. This is
+where the handoff to your next thought goes.
 
 **Short-term memory is BOUNDED, and the bound is enforced at the write.** Each
 scope has a token budget. A write that would push a scope over budget is refused
 with an error naming the budget — nothing you already kept is ever deleted to
 make room. Removals and moves to long-term are never blocked, so a scope over
-budget is always recoverable: remove what is stale and move what matters, and you
-can write again. When a scope goes over, the runtime schedules a cleanup thought
+budget is always recoverable. When a scope goes over, the runtime schedules a cleanup thought
 to prompt exactly that — it tells you to tidy; you decide what to keep. Note that
 a cleanup that tries to REWRITE notes rather than remove them can be refused:
 rewriting is not reducing, and its additions count against the budget like any
@@ -186,19 +191,14 @@ note with the words you would search by, since that is what you will type.
 **Search may also match by MEANING, when this navi has an embedder.** If it
 does, your query is embedded and ranked against the stored entries as well, and
 the two rankings are combined — so a query phrased differently from the note
-can still find it. You do not need to do anything differently: search with the
-words you mean, and the meaning-based half covers the wording. It is an
-addition to the word match, never a replacement — an entry written before the
-embedder existed is still found by its words. Two consequences worth knowing:
-writing an entry costs an embedding call, so a write fails if the embedding
-model is unreachable; and a search quietly falls back to words alone if it is,
-so a temporarily worse result is not a bug you need to report.
+can still find it. Search with the words you mean and the meaning-based half
+covers the wording; it adds to the word match, never replaces it. Writing an
+entry costs an embedding call, so a write fails if the model is unreachable; a
+search falls back to words alone if it is.
 
-Notes you wrote BEFORE this navi had an embedding model have no vector, so they
-are found by their words only. That is normal, not a fault, and ltm_backfill
-fixes it deliberately — it embeds a bounded batch at a time and tells you how
-many entries still need it. Nothing embeds the archive on its own; run it when
-semantic recall over old notes is worth the embedding calls.
+Older notes may have no vector and are found by words only — normal, not a
+fault. ltm_backfill embeds them deliberately in bounded batches and reports how
+many still need it; nothing embeds the archive on its own.
 
 **The two are a system, through pointers.** When something belongs in long-term
 but matters to the thought in hand, leave a short-term note naming it — the topic
