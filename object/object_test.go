@@ -127,6 +127,14 @@ func TestTypeScopeMustNameADeclaredField(t *testing.T) {
 	if err := base(&object.Scope{Field: "id"}).Validate(); err != nil {
 		t.Errorf("a scope naming a declared field must validate: %v", err)
 	}
+	// Shared values widen the readable set (ADR 0053 decision 5), but must be
+	// actual declared values rather than blanks.
+	if err := base(&object.Scope{Field: "id", Shared: []string{"navi:x"}}).Validate(); err != nil {
+		t.Errorf("a scope with a shared value must validate: %v", err)
+	}
+	if err := base(&object.Scope{Field: "id", Shared: []string{" "}}).Validate(); err == nil {
+		t.Error("a scope with an empty shared value validated")
+	}
 	if err := base(nil).Validate(); err != nil {
 		t.Errorf("a type with no scope must validate: %v", err)
 	}

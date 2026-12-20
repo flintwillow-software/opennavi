@@ -3,6 +3,7 @@ package memory
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/flintwillow-software/opennavi/datastore"
@@ -22,7 +23,11 @@ import (
 // nothing and would risk a long-term entry leaking into the always-loaded set —
 // the exact context cost the tier boundary exists to avoid.
 type LongTerm struct {
-	memory   datastore.Memory
+	memory datastore.Memory
+	// subject is the navi's own service principal, navi:<name>: the navi-wide
+	// common bucket, readable by every principal and written only by
+	// navi-originated thoughts (ADR 0053 decision 3). Every other partition is
+	// addressed by the subject each call supplies.
 	subject  principal.Ref
 	embedder model.Embedder
 	// vectors is the backend's optional vector capability, or nil when the
@@ -94,9 +99,74 @@ func LongTermScopes() []datastore.Scope {
 	return out
 }
 
-// Write stores an entry in the archive. The subject is forced to the navi's own
-// principal: an archive entry is the navi's knowledge, and letting a caller
-// name another subject would let one navi's thought write into another's notes.
+// readSubjects is the readable set for an acting subject (ADR 0053 decision 3):
+// its own archive and the navi-wide common bucket. A zero subject has no
+// readable set — a call with no resolved subject fails closed.
+func (l *LongTerm) readSubjects(subject principal.Ref) []principal.Ref {
+	if subject.IsZero() {
+		return nil
+	}
+	if subject == l.subject {
+		return []principal.Ref{subject}
+	}
+	return []principal.Ref{subject, l.subject}
+}
+
+// recall runs one query against each of the subjects, merging the results in
+// the store's own order (importance then recency). The datastore contract
+// carries one Subject per query, so the two-partition read is two queries
+// rather than a contract change.
+func (l *LongTerm) recall(subjects []principal.Ref, q datastore.RecallQuery) ([]datastore.MemoryRecord, error) {
+	var out []datastore.MemoryRecord
+	seen := map[string]bool{}
+	for _, subject := range subjects {
+		q.Subject = subject
+		recs, err := l.memory.Recall(q)
+		if err != nil {
+			return nil, err
+		}
+		for _, r := range recs {
+			if seen[r.ID] {
+				continue
+			}
+			seen[r.ID] = true
+			out = append(out, r)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Importance != out[j].Importance {
+			return out[i].Importance > out[j].Importance
+		}
+		return out[i].UpdatedAt.After(out[j].UpdatedAt)
+	})
+	return out, nil
+}
+
+// readOwn returns one long-term entry by id from the acting subject's own
+// partition only. A missing id — including one that lives in another
+// partition — is ErrMemoryNotFound, not a refusal (ADR 0053 decision 3).
+func (l *LongTerm) readOwn(subject principal.Ref, id string) (datastore.MemoryRecord, error) {
+	if subject.IsZero() {
+		return datastore.MemoryRecord{}, ErrNoSubject
+	}
+	recs, err := l.memory.Recall(datastore.RecallQuery{ID: id, Subject: subject})
+	if err != nil {
+		return datastore.MemoryRecord{}, err
+	}
+	for _, r := range recs {
+		if r.ID == id && IsLongTermScope(r.Scope) {
+			return r, nil
+		}
+	}
+	return datastore.MemoryRecord{}, fmt.Errorf("memory: %w (id %s)", datastore.ErrMemoryNotFound, id)
+}
+
+// Write stores an entry in the acting subject's own archive partition. The
+// subject comes per call and is forced onto the record — a caller-supplied
+// Subject is ignored, and a write never crosses into another principal's
+// partition (ADR 0053 decisions 1-3). A supplied id that already belongs to a
+// different partition is answered NOT FOUND, so a non-navi principal cannot
+// overwrite anything in the common bucket or in another principal's archive.
 //
 // When an embedder and a vector index are both available the entry's embedding
 // is written alongside it (ADR 0040 decision 4). Embedding on write rather than
@@ -113,13 +183,27 @@ func LongTermScopes() []datastore.Scope {
 //
 // A navi with no embedder writes the entry as before; the archive is
 // heterogeneous by design (decision 5).
-func (l *LongTerm) Write(rec datastore.MemoryRecord) (datastore.MemoryRecord, error) {
+func (l *LongTerm) Write(subject principal.Ref, rec datastore.MemoryRecord) (datastore.MemoryRecord, error) {
+	if subject.IsZero() {
+		return datastore.MemoryRecord{}, ErrNoSubject
+	}
 	if !IsLongTermScope(rec.Scope) {
 		return datastore.MemoryRecord{}, fmt.Errorf(
 			"memory: scope %q is not long-term memory (want navi or memories) — use stm_write for short-term notes",
 			rec.Scope)
 	}
-	rec.Subject = l.subject
+	if rec.ID != "" {
+		existing, err := l.memory.Recall(datastore.RecallQuery{ID: rec.ID})
+		if err != nil {
+			return datastore.MemoryRecord{}, err
+		}
+		for _, r := range existing {
+			if r.ID == rec.ID && (r.Subject != subject || !IsLongTermScope(r.Scope)) {
+				return datastore.MemoryRecord{}, fmt.Errorf("memory: %w (id %s)", datastore.ErrMemoryNotFound, rec.ID)
+			}
+		}
+	}
+	rec.Subject = subject
 
 	// Embed BEFORE storing the entry. If the embedder is down the write fails
 	// and nothing is persisted, rather than an entry landing with no vector
@@ -149,16 +233,24 @@ func (l *LongTerm) Write(rec datastore.MemoryRecord) (datastore.MemoryRecord, er
 	return stored, nil
 }
 
-// Remove deletes an archive entry by id.
+// Remove deletes an archive entry by id from the acting subject's own
+// partition. An id in another partition — the common bucket included, for a
+// non-navi subject — is answered NOT FOUND, not refused (ADR 0053 decision 3).
 //
 // The entry's vector is deleted explicitly rather than relying on the backend's
 // foreign key: the SQLite row cascades, but the contract does not promise a
 // cascade, so a backend without one would otherwise accumulate vectors for
 // entries that no longer exist. A delete of a vector that was never stored is
 // not an error (the archive is heterogeneous).
-func (l *LongTerm) Remove(id string) error {
+func (l *LongTerm) Remove(subject principal.Ref, id string) error {
+	if subject.IsZero() {
+		return ErrNoSubject
+	}
 	if strings.TrimSpace(id) == "" {
 		return fmt.Errorf("memory: an id is required")
+	}
+	if _, err := l.readOwn(subject, id); err != nil {
+		return err
 	}
 	if l.vectors != nil {
 		if err := l.vectors.DeleteVector(id); err != nil {
@@ -171,16 +263,21 @@ func (l *LongTerm) Remove(id string) error {
 // Read returns one entry by id, so a search hit can be read in full without
 // re-deriving the query (ADR 0037 decision 3: a search returns enough of each
 // entry to judge relevance, and the full text is a second, deliberate call).
-func (l *LongTerm) Read(id string) (datastore.MemoryRecord, error) {
+// The read covers the acting subject's archive and the navi-wide common bucket
+// (ADR 0053 decision 3); a foreign id is reported as not found.
+func (l *LongTerm) Read(subject principal.Ref, id string) (datastore.MemoryRecord, error) {
+	if subject.IsZero() {
+		return datastore.MemoryRecord{}, ErrNoSubject
+	}
 	if strings.TrimSpace(id) == "" {
 		return datastore.MemoryRecord{}, fmt.Errorf("memory: an id is required")
 	}
-	recs, err := l.memory.Recall(datastore.RecallQuery{ID: id, Subject: l.subject})
+	recs, err := l.recall(l.readSubjects(subject), datastore.RecallQuery{ID: id})
 	if err != nil {
 		return datastore.MemoryRecord{}, err
 	}
 	for _, r := range recs {
-		// The subject filter already scopes this to the navi's own archive;
+		// The subject filter already scopes this to the readable partitions;
 		// the scope check keeps a short-term row out of a long-term read even
 		// if a caller passes its id.
 		if r.ID == id && IsLongTermScope(r.Scope) {
@@ -204,7 +301,9 @@ type SearchQuery struct {
 	Tags []string
 }
 
-// Search returns archive entries matching the query, most relevant first.
+// Search returns archive entries matching the query, most relevant first. The
+// subject scopes the readable set to its own archive plus the navi-wide common
+// bucket, and never another principal's partition (ADR 0053 decision 3).
 //
 // Two paths contribute when both are available, and their results are fused by
 // reciprocal rank fusion (ADR 0040 decision 6):
@@ -227,15 +326,25 @@ type SearchQuery struct {
 // searched rather than injected, so paying the full scan here is the tier's own
 // trade (ADR 0037 decision 6); the BOUND the caller sees is applied by the tool
 // layer, after the ranking.
-func (l *LongTerm) Search(q SearchQuery) ([]datastore.MemoryRecord, error) {
+func (l *LongTerm) Search(subject principal.Ref, q SearchQuery) ([]datastore.MemoryRecord, error) {
+	if subject.IsZero() {
+		return nil, ErrNoSubject
+	}
+	return l.search(l.readSubjects(subject), q)
+}
+
+// search runs a search over an explicit set of subjects: the readable set for
+// Search, the acting subject's own partition alone for Prune and Backfill
+// (mutations and backfill are confined to the acting subject's, ADR 0053
+// decision 3).
+func (l *LongTerm) search(subjects []principal.Ref, q SearchQuery) ([]datastore.MemoryRecord, error) {
 	if q.Scope != "" && !IsLongTermScope(q.Scope) {
 		return nil, fmt.Errorf("memory: scope %q is not long-term memory (want navi or memories)", q.Scope)
 	}
-	recs, err := l.memory.Recall(datastore.RecallQuery{
-		Scope:   q.Scope,
-		Subject: l.subject,
-		Query:   q.Query,
-		Tags:    q.Tags,
+	recs, err := l.recall(subjects, datastore.RecallQuery{
+		Scope: q.Scope,
+		Query: q.Query,
+		Tags:  q.Tags,
 	})
 	if err != nil {
 		return nil, err
@@ -337,8 +446,11 @@ type BackfillResult struct {
 // A failure on one entry does not abandon the batch — the failures are collected
 // and reported, because an archive is embedded over time and a single
 // unreachable moment should not lose the rest of the work.
-func (l *LongTerm) Backfill(limit int) (BackfillResult, error) {
+func (l *LongTerm) Backfill(subject principal.Ref, limit int) (BackfillResult, error) {
 	res := BackfillResult{Failed: map[string]error{}}
+	if subject.IsZero() {
+		return res, ErrNoSubject
+	}
 	if !l.Semantic() {
 		return res, fmt.Errorf("memory: backfill requires both an embedder and a vector index")
 	}
@@ -346,9 +458,11 @@ func (l *LongTerm) Backfill(limit int) (BackfillResult, error) {
 		return res, fmt.Errorf("memory: backfill requires a positive limit")
 	}
 
-	// Every archive entry, unranked: the candidates are "what has no vector",
-	// which is a property of the archive rather than of a query.
-	recs, err := l.Search(SearchQuery{})
+	// The acting subject's own archive entries, unranked: the candidates are
+	// "what has no vector", which is a property of the partition rather than
+	// of a query. Backfill is confined to the acting subject's partition (ADR
+	// 0053 decision 3), so a non-navi principal cannot embed the common bucket.
+	recs, err := l.search([]principal.Ref{subject}, SearchQuery{})
 	if err != nil {
 		return res, err
 	}
@@ -411,7 +525,10 @@ type PruneFilter struct {
 // Prune deletes the entries the filter selects. It requires at least one
 // constraint: an unconstrained prune would empty the archive, which is never
 // what a deliberate act means, so it is refused rather than honoured.
-func (l *LongTerm) Prune(f PruneFilter) ([]datastore.MemoryRecord, error) {
+func (l *LongTerm) Prune(subject principal.Ref, f PruneFilter) ([]datastore.MemoryRecord, error) {
+	if subject.IsZero() {
+		return nil, ErrNoSubject
+	}
 	if f.Scope != "" && !IsLongTermScope(f.Scope) {
 		return nil, fmt.Errorf("memory: scope %q is not long-term memory (want navi or memories)", f.Scope)
 	}
@@ -422,9 +539,12 @@ func (l *LongTerm) Prune(f PruneFilter) ([]datastore.MemoryRecord, error) {
 	var victims []datastore.MemoryRecord
 	if len(f.IDs) > 0 {
 		for _, id := range f.IDs {
-			rec, err := l.Read(id)
+			// Prune is confined to the acting subject's own partition: an id in
+			// another partition (the common bucket included) is not found and
+			// skipped, never removed (ADR 0053 decision 3).
+			rec, err := l.readOwn(subject, id)
 			if err != nil {
-				continue // already gone: prune is idempotent
+				continue // already gone or out of reach: prune is idempotent
 			}
 			if f.Scope != "" && rec.Scope != f.Scope {
 				continue
@@ -432,7 +552,7 @@ func (l *LongTerm) Prune(f PruneFilter) ([]datastore.MemoryRecord, error) {
 			victims = append(victims, rec)
 		}
 	} else {
-		recs, err := l.Search(SearchQuery{Scope: f.Scope, Query: f.Query, Tags: f.Tags})
+		recs, err := l.search([]principal.Ref{subject}, SearchQuery{Scope: f.Scope, Query: f.Query, Tags: f.Tags})
 		if err != nil {
 			return nil, err
 		}

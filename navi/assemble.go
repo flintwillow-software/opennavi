@@ -67,7 +67,11 @@ func (n *Navi) assembleThought(t *thought.Thought) error {
 	prompt = joinBlocks(prompt, skills)
 
 	if n.shortMemory != nil {
-		prompt = joinBlocks(prompt, n.shortMemory.Inject())
+		// Injection reads the same resolved subject tool dispatch does
+		// (ADR 0053 decision 2): the navi-wide common bucket plus, when the
+		// thought acts for a principal with its own partition, that
+		// principal's notes — never another principal's.
+		prompt = joinBlocks(prompt, n.shortMemory.Inject(n.actingSubject(t)))
 	}
 
 	t.Assembled = n.truncateContext(prompt)

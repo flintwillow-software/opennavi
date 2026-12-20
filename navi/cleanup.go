@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/flintwillow-software/opennavi/datastore"
+	"github.com/flintwillow-software/opennavi/internal/memory"
+	"github.com/flintwillow-software/opennavi/principal"
 	"github.com/flintwillow-software/opennavi/thought"
 )
 
@@ -49,8 +51,9 @@ type cleanup struct {
 	navi *Navi
 
 	mu sync.Mutex
-	// overBudget holds scopes found over budget since the last sweep.
-	overBudget map[datastore.Scope]bool
+	// overBudget holds partitions (scope, subject) found over budget since the
+	// last sweep (ADR 0053 decision 4).
+	overBudget map[memory.Partition]bool
 	// completed holds thought ids completed since the last sweep, for the
 	// plan-closed trigger.
 	completed map[string]bool
@@ -60,18 +63,18 @@ type cleanup struct {
 func newCleanup(n *Navi) *cleanup {
 	return &cleanup{
 		navi:       n,
-		overBudget: map[datastore.Scope]bool{},
+		overBudget: map[memory.Partition]bool{},
 		completed:  map[string]bool{},
 		wake:       make(chan struct{}, 1),
 	}
 }
 
-// signalOverBudget records a scope found over budget. It never blocks and
-// never touches the queue (it runs from the memory service, which may be on
-// the write path).
-func (c *cleanup) signalOverBudget(scope datastore.Scope) {
+// signalOverBudget records a partition (scope, subject) found over budget. It
+// never blocks and never touches the queue (it runs from the memory service,
+// which may be on the write path).
+func (c *cleanup) signalOverBudget(partition memory.Partition) {
 	c.mu.Lock()
-	c.overBudget[scope] = true
+	c.overBudget[partition] = true
 	c.mu.Unlock()
 	c.wakeup()
 }
@@ -108,53 +111,63 @@ func (c *cleanup) run(ctx context.Context) {
 
 func (c *cleanup) sweep() {
 	c.mu.Lock()
-	scopes := make([]datastore.Scope, 0, len(c.overBudget))
-	for s := range c.overBudget {
-		scopes = append(scopes, s)
+	partitions := make([]memory.Partition, 0, len(c.overBudget))
+	for p := range c.overBudget {
+		partitions = append(partitions, p)
 	}
 	ids := make([]string, 0, len(c.completed))
 	for id := range c.completed {
 		ids = append(ids, id)
 	}
-	c.overBudget = map[datastore.Scope]bool{}
+	c.overBudget = map[memory.Partition]bool{}
 	c.completed = map[string]bool{}
 	c.mu.Unlock()
 
-	sort.Slice(scopes, func(i, j int) bool { return scopes[i] < scopes[j] })
+	sort.Slice(partitions, func(i, j int) bool {
+		if partitions[i].Scope != partitions[j].Scope {
+			return partitions[i].Scope < partitions[j].Scope
+		}
+		return partitions[i].Subject.String() < partitions[j].Subject.String()
+	})
 	sort.Strings(ids) // deterministic within a sweep
 
 	snapshot := c.navi.Thoughts.GetThoughts()
-	for _, scope := range scopes {
-		c.scheduleOverBudget(scope, snapshot)
+	for _, p := range partitions {
+		c.scheduleOverBudget(p, snapshot)
 	}
 	for _, id := range ids {
 		c.schedulePlanClosed(id, snapshot)
 	}
 }
 
-// scheduleOverBudget queues a cleanup for a scope that is over budget, unless
-// one is already queued for it. The thought's brief is to REDUCE the tier
-// (decision 8): clear what is known stale, prefer removal and long-term
+// scheduleOverBudget queues a cleanup for a partition that is over budget,
+// unless one is already queued for it. The thought's brief is to REDUCE the
+// tier (decision 8): clear what is known stale, prefer removal and long-term
 // transition over rewriting — rewriting is not reducing, and its additions
 // count against the budget like any other write.
-func (c *cleanup) scheduleOverBudget(scope datastore.Scope, snapshot []*thought.Thought) {
-	id := cleanupIDPrefix + "over-" + string(scope)
+//
+// The cleanup acts as the partition's subject (ADR 0053 decision 2): a
+// partition is private to its principal, so a navi-originated thought could
+// not touch a user's notes. The runtime synthesized this thought for that
+// subject's own partition, so it carries that subject as its origin.
+func (c *cleanup) scheduleOverBudget(p memory.Partition, snapshot []*thought.Thought) {
+	id := cleanupIDPrefix + "over-" + string(p.Scope) + "-" + p.Subject.String()
 	if cleanupQueued(snapshot, id) {
 		return
 	}
-	used, budget := c.navi.shortMemory.Usage(scope)
+	used, budget := c.navi.shortMemory.Usage(p.Scope, p.Subject)
 	prompt := fmt.Sprintf(
 		"Short-term memory is over budget and new notes are being refused.\n\n"+
-			"The %s scope holds %d tokens against a budget of %d. Bring it back under budget.\n\n"+
+			"The %s scope of %s holds %d tokens against a budget of %d. Bring it back under budget.\n\n"+
 			"Remove notes that are no longer true or no longer needed, and move what matters but is "+
 			"too large or too situational to carry in every thought into long-term memory with ltm_write "+
 			"(leave a short pointer if the tier should still know it exists). Prefer REMOVING and MOVING "+
 			"over rewriting: a rewritten note still counts against the budget, and its additions can be "+
 			"refused just like any other write. Do not schedule another cleanup — this one either brings "+
 			"the tier under budget or records why it could not.",
-		scope, used, budget)
+		p.Scope, p.Subject, used, budget)
 
-	c.enqueue(scope, id, thought.CleanupOverBudget, prompt, nil, snapshot)
+	c.enqueue(p.Scope, p.Subject, p.Subject, id, thought.CleanupOverBudget, prompt, nil, snapshot)
 }
 
 // schedulePlanClosed queues a cleanup when a plan drained, depending on the
@@ -209,7 +222,11 @@ func (c *cleanup) schedulePlanClosed(id string, snapshot []*thought.Thought) {
 		"Notes that are still needed by work in flight stay where they are. Do not schedule another " +
 		"cleanup — this one either tidies the chain's residue or records why it could not."
 
-	c.enqueue(datastore.ScopeSession, cleanupID, thought.CleanupPlanClosed, prompt, sinks, snapshot)
+	// The cleanup acts as the plan's originator (ADR 0053 decision 2), so it
+	// reaches the partition the chain wrote its working state into; system
+	// work resolves to the navi's own bucket.
+	origin := c.navi.actingSubject(subject)
+	c.enqueue(datastore.ScopeSession, origin, origin, cleanupID, thought.CleanupPlanClosed, prompt, sinks, snapshot)
 }
 
 // cleanupQueued reports whether a cleanup with this id is already in the
@@ -225,25 +242,32 @@ func cleanupQueued(snapshot []*thought.Thought, id string) bool {
 
 // enqueue builds and queues a cleanup thought. It sets DependsOn for the
 // plan-closed trigger so the cleanup runs after the plan's sinks; the
-// over-budget trigger has no dependency (it must run promptly).
-func (c *cleanup) enqueue(scope datastore.Scope, id, trigger, prompt string, dependsOn []string, snapshot []*thought.Thought) {
+// over-budget trigger has no dependency (it must run promptly). origin, when
+// non-zero, is the subject the synthesized thought acts for — the partition's
+// own subject for an over-budget cleanup (ADR 0053 decision 2).
+func (c *cleanup) enqueue(scope datastore.Scope, subject, origin principal.Ref, id, trigger, prompt string, dependsOn []string, snapshot []*thought.Thought) {
 	if c.navi.Thoughts == nil {
 		return
 	}
 	now := time.Now().UTC()
+	metadata := map[string]string{
+		thought.MetadataOrigin:         thought.OriginSelf,
+		thought.MetadataRole:           thought.RoleMemoryCleanup,
+		thought.MetadataCleanupScope:   string(scope),
+		thought.MetadataCleanupTrigger: trigger,
+	}
+	if !subject.IsZero() {
+		metadata[thought.MetadataCleanupSubject] = subject.String()
+	}
 	ct := &thought.Thought{
 		ID:        id,
 		Prompt:    prompt,
 		Priority:  thought.SelfScheduledDefault, // p1: housekeeping steers, it does not cancel
 		Status:    thought.ThoughtPending,
 		DependsOn: dependsOn,
+		Origin:    origin,
 		Skills:    []string{"core_memory"},
-		Metadata: map[string]string{
-			thought.MetadataOrigin:         thought.OriginSelf,
-			thought.MetadataRole:           thought.RoleMemoryCleanup,
-			thought.MetadataCleanupScope:   string(scope),
-			thought.MetadataCleanupTrigger: trigger,
-		},
+		Metadata:  metadata,
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
@@ -254,5 +278,5 @@ func (c *cleanup) enqueue(scope datastore.Scope, id, trigger, prompt string, dep
 		c.navi.log.Debug("memory cleanup: thought not queued", "id", id, "err", err)
 		return
 	}
-	c.navi.log.Info("memory cleanup scheduled", "scope", scope, "trigger", trigger, "id", id)
+	c.navi.log.Info("memory cleanup scheduled", "scope", scope, "subject", subject.String(), "trigger", trigger, "id", id)
 }

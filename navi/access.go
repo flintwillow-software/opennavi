@@ -138,6 +138,19 @@ func (n *Navi) principalFor(ref principal.Ref) (*Principal, error) {
 	return n.trust.Resolve(ref)
 }
 
+// actingSubject is the principal a thought's memory acts as (ADR 0053
+// decision 2): its recorded origin when non-zero, otherwise the navi's own
+// service principal for system-originated work — the same rule originActor
+// applies (ADR 0022 decision 3, ADR 0021 decision 10). It is resolved once per
+// thought and rides the per-thought BaseCtx so tool dispatch and assembly
+// injection read one subject and cannot drift.
+func (n *Navi) actingSubject(t *thought.Thought) principal.Ref {
+	if t != nil && !t.Origin.IsZero() {
+		return t.Origin
+	}
+	return n.serviceRef()
+}
+
 // originActor is the actor a thought's recorded origin describes: the
 // principal that caused it, and the request facts the binding supplied at the
 // door. A thought with no recorded origin is system-originated and acts as the

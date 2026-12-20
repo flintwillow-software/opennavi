@@ -291,6 +291,10 @@ const (
 	// MetadataCleanupScope names the short-term scope an over-budget cleanup
 	// targets, so the transcript says which tier was full (decision 8).
 	MetadataCleanupScope = "cleanup_scope"
+	// MetadataCleanupSubject names the subject whose partition an over-budget
+	// cleanup targets (ADR 0053 decision 4): the budget is measured on
+	// (scope, subject), so the cleanup brief says whose notes are full.
+	MetadataCleanupSubject = "cleanup_subject"
 	// MetadataCleanupTrigger records WHY the cleanup exists — "over_budget"
 	// or "plan_closed" — so the two briefs are distinguishable in the
 	// transcript (decision 8).

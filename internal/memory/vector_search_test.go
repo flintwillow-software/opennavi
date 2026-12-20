@@ -58,6 +58,9 @@ func (s *memVectors) Vectors(ids []string, dims int) (map[string][]float64, erro
 	return out, nil
 }
 
+// archiveSubject is the archive's own service principal in this file.
+var archiveSubject = principal.MustParse("navi:test")
+
 func newArchive(t *testing.T, emb *mapEmbedder) (*LongTerm, *memVectors) {
 	t.Helper()
 	vs := &memVectors{}
@@ -77,7 +80,7 @@ func TestWriteStoresTheEmbedding(t *testing.T) {
 	emb := &mapEmbedder{dims: 3, vecs: map[string][]float64{"a note": {1, 0, 0}}}
 	lt, vs := newArchive(t, emb)
 
-	rec, err := lt.Write(datastore.MemoryRecord{Scope: datastore.ScopeMemories, Content: "a note"})
+	rec, err := lt.Write(archiveSubject, datastore.MemoryRecord{Scope: datastore.ScopeMemories, Content: "a note"})
 	if err != nil {
 		t.Fatalf("Write: %v", err)
 	}
@@ -95,12 +98,12 @@ func TestWriteFailsWhenTheEmbedderIsDown(t *testing.T) {
 	emb := &mapEmbedder{dims: 3, err: sentinel}
 	lt, vs := newArchive(t, emb)
 
-	_, err := lt.Write(datastore.MemoryRecord{Scope: datastore.ScopeMemories, Content: "a note"})
+	_, err := lt.Write(archiveSubject, datastore.MemoryRecord{Scope: datastore.ScopeMemories, Content: "a note"})
 	if !errors.Is(err, sentinel) {
 		t.Fatalf("err = %v, want the embedder's error", err)
 	}
 	// Nothing was persisted: the write failed before the entry landed.
-	recs, _ := lt.Search(SearchQuery{})
+	recs, _ := lt.Search(archiveSubject, SearchQuery{})
 	if len(recs) != 0 {
 		t.Fatalf("a failed embed must not persist the entry, got %d", len(recs))
 	}
@@ -116,7 +119,7 @@ func TestWriteWithoutEmbedderStillWorks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := lt.Write(datastore.MemoryRecord{Scope: datastore.ScopeMemories, Content: "a note"}); err != nil {
+	if _, err := lt.Write(archiveSubject, datastore.MemoryRecord{Scope: datastore.ScopeMemories, Content: "a note"}); err != nil {
 		t.Fatalf("Write without an embedder: %v", err)
 	}
 }
@@ -129,11 +132,11 @@ func TestSearchWithoutEmbedderIsKeywordOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, c := range []string{"deploy notes", "unrelated", "deploy again"} {
-		if _, err := lt.Write(datastore.MemoryRecord{Scope: datastore.ScopeMemories, Content: c}); err != nil {
+		if _, err := lt.Write(archiveSubject, datastore.MemoryRecord{Scope: datastore.ScopeMemories, Content: c}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	got, err := lt.Search(SearchQuery{Query: "deploy"})
+	got, err := lt.Search(archiveSubject, SearchQuery{Query: "deploy"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,14 +176,14 @@ func TestSearchFusesVectorAndKeyword(t *testing.T) {
 		{"deploy bravo", 0.5},
 		{"deploy gamma", 0.1},
 	} {
-		if _, err := lt.Write(datastore.MemoryRecord{
+		if _, err := lt.Write(archiveSubject, datastore.MemoryRecord{
 			Scope: datastore.ScopeMemories, Content: c.content, Importance: c.importance,
 		}); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	got, err := lt.Search(SearchQuery{Query: "deploy"})
+	got, err := lt.Search(archiveSubject, SearchQuery{Query: "deploy"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -219,18 +222,18 @@ func TestSearchVectorPathLiftsAnEntryTheKeywordPathRankedLower(t *testing.T) {
 	}
 	lt, _ := newArchive(t, emb)
 	// alpha is more important, so the keyword path ranks it first.
-	if _, err := lt.Write(datastore.MemoryRecord{
+	if _, err := lt.Write(archiveSubject, datastore.MemoryRecord{
 		Scope: datastore.ScopeMemories, Content: "deploy alpha", Importance: 0.9,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := lt.Write(datastore.MemoryRecord{
+	if _, err := lt.Write(archiveSubject, datastore.MemoryRecord{
 		Scope: datastore.ScopeMemories, Content: "deploy gamma", Importance: 0.1,
 	}); err != nil {
 		t.Fatal(err)
 	}
 
-	got, err := lt.Search(SearchQuery{Query: "deploy"})
+	got, err := lt.Search(archiveSubject, SearchQuery{Query: "deploy"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -254,13 +257,13 @@ func TestSearchVectorPathLiftsAnEntryTheKeywordPathRankedLower(t *testing.T) {
 func TestSearchDegradesWhenTheEmbedderIsDown(t *testing.T) {
 	emb := &mapEmbedder{dims: 3, vecs: map[string][]float64{"deploy notes": {1, 0, 0}}}
 	lt, _ := newArchive(t, emb)
-	if _, err := lt.Write(datastore.MemoryRecord{Scope: datastore.ScopeMemories, Content: "deploy notes"}); err != nil {
+	if _, err := lt.Write(archiveSubject, datastore.MemoryRecord{Scope: datastore.ScopeMemories, Content: "deploy notes"}); err != nil {
 		t.Fatal(err)
 	}
 
 	// Now the embedder breaks.
 	emb.err = errors.New("down")
-	got, err := lt.Search(SearchQuery{Query: "deploy"})
+	got, err := lt.Search(archiveSubject, SearchQuery{Query: "deploy"})
 	if err != nil {
 		t.Fatalf("a search must not fail when the embedder is down: %v", err)
 	}
@@ -274,13 +277,13 @@ func TestSearchDegradesWhenTheEmbedderIsDown(t *testing.T) {
 func TestSearchWithNoStoredVectorsIsKeywordOnly(t *testing.T) {
 	emb := &mapEmbedder{dims: 3, vecs: map[string][]float64{}}
 	lt, vs := newArchive(t, emb)
-	if _, err := lt.Write(datastore.MemoryRecord{Scope: datastore.ScopeMemories, Content: "deploy notes"}); err != nil {
+	if _, err := lt.Write(archiveSubject, datastore.MemoryRecord{Scope: datastore.ScopeMemories, Content: "deploy notes"}); err != nil {
 		t.Fatal(err)
 	}
 	// Simulate a pre-embedder entry by clearing its vector.
 	vs.put = map[string][]float64{}
 
-	got, err := lt.Search(SearchQuery{Query: "deploy"})
+	got, err := lt.Search(archiveSubject, SearchQuery{Query: "deploy"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -294,16 +297,16 @@ func TestSearchWithNoStoredVectorsIsKeywordOnly(t *testing.T) {
 func TestSearchWithEmptyQueryDoesNotEmbed(t *testing.T) {
 	emb := &mapEmbedder{dims: 3, err: errors.New("must not be called")}
 	lt, _ := newArchive(t, emb)
-	if _, err := lt.Write(datastore.MemoryRecord{Scope: datastore.ScopeMemories, Content: "a note"}); err != nil {
+	if _, err := lt.Write(archiveSubject, datastore.MemoryRecord{Scope: datastore.ScopeMemories, Content: "a note"}); err != nil {
 		// The write embeds, so clear the error to let it through.
 		emb.err = nil
-		if _, err := lt.Write(datastore.MemoryRecord{Scope: datastore.ScopeMemories, Content: "a note"}); err != nil {
+		if _, err := lt.Write(archiveSubject, datastore.MemoryRecord{Scope: datastore.ScopeMemories, Content: "a note"}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	emb.err = errors.New("must not be called for an empty query")
 
-	got, err := lt.Search(SearchQuery{})
+	got, err := lt.Search(archiveSubject, SearchQuery{})
 	if err != nil {
 		t.Fatalf("Search with no query: %v", err)
 	}
@@ -317,11 +320,11 @@ func TestSearchWithEmptyQueryDoesNotEmbed(t *testing.T) {
 func TestRemoveDeletesTheVector(t *testing.T) {
 	emb := &mapEmbedder{dims: 3, vecs: map[string][]float64{"a note": {1, 0, 0}}}
 	lt, vs := newArchive(t, emb)
-	rec, err := lt.Write(datastore.MemoryRecord{Scope: datastore.ScopeMemories, Content: "a note"})
+	rec, err := lt.Write(archiveSubject, datastore.MemoryRecord{Scope: datastore.ScopeMemories, Content: "a note"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := lt.Remove(rec.ID); err != nil {
+	if err := lt.Remove(archiveSubject, rec.ID); err != nil {
 		t.Fatalf("Remove: %v", err)
 	}
 	if _, ok := vs.put[rec.ID]; ok {
@@ -356,7 +359,7 @@ func TestStoredVectorSurvivesASearchRoundTrip(t *testing.T) {
 	want := []float64{0.25, -0.5, 0.75}
 	emb := &mapEmbedder{dims: 3, vecs: map[string][]float64{"target text": want}}
 	lt, vs := newArchive(t, emb)
-	rec, err := lt.Write(datastore.MemoryRecord{Scope: datastore.ScopeMemories, Content: "target text"})
+	rec, err := lt.Write(archiveSubject, datastore.MemoryRecord{Scope: datastore.ScopeMemories, Content: "target text"})
 	if err != nil {
 		t.Fatal(err)
 	}
