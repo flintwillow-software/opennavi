@@ -554,14 +554,18 @@ func New(name string, opts ...Option) *Navi {
 			n.observation.Publish(portal.QueueEvent(ev))
 		})
 	}
-	// The closing check (ADR 0016) listens for completions and sweeps on
-	// its own goroutine — never here: the queue emits some events under its
-	// own lock, so a listener that enqueued synchronously would deadlock.
+	// The closing check (ADR 0016) listens for completions and graph changes
+	// (ADR 0051 decision 9) and sweeps on its own goroutine — never here:
+	// the queue emits some events under its own lock, so a listener that
+	// enqueued synchronously would deadlock.
 	if n.Thoughts != nil && n.planCloseCheck {
 		n.planClose = newPlanClose(n)
 		n.Thoughts.OnEvent(func(ev thought.Event) {
-			if ev.Kind == thought.EventCompleted {
+			switch ev.Kind {
+			case thought.EventCompleted:
 				n.planClose.signal(ev.ThoughtID)
+			case thought.EventGraphChanged:
+				n.planClose.signalGraphChange()
 			}
 		})
 	}

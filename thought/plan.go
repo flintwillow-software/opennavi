@@ -18,7 +18,7 @@ func implicitCreator(t *Thought) string {
 	if t == nil {
 		return ""
 	}
-	creator := t.Metadata["implicit_dep"]
+	creator := t.Metadata[MetadataImplicitDep]
 	if creator == "" {
 		return ""
 	}
@@ -53,7 +53,7 @@ func isSplitRoot(t *Thought) bool {
 // keeps the implicit edge out of the plan as before. An unresolvable
 // creator is not a known root, so its edge stays excluded.
 func isPlanEdge(child *Thought, dep string, byID map[string]*Thought) bool {
-	if child.Metadata["implicit_dep"] != dep {
+	if child.Metadata[MetadataImplicitDep] != dep {
 		return true
 	}
 	return isSplitRoot(byID[dep])
@@ -67,7 +67,7 @@ func isPlanEdge(child *Thought, dep string, byID map[string]*Thought) bool {
 // resolve are skipped: an unknown dependency cannot join a plan here.
 //
 // Explicit dependencies are plan stage edges. An implicit creator edge
-// (metadata "implicit_dep") is not, except as the head edge of a root
+// (MetadataImplicitDep) is not, except as the head edge of a root
 // split (ADR 0052 decision 8, NAVI-679): when the creator is the root of
 // the split, the child joins the creator's component and the creator is
 // the plan's head stage, so a single-child split is a two-stage plan that
