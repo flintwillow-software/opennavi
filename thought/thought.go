@@ -295,6 +295,11 @@ const (
 	// or "plan_closed" — so the two briefs are distinguishable in the
 	// transcript (decision 8).
 	MetadataCleanupTrigger = "cleanup_trigger"
+	// MetadataClosedBy records how an awaiting conversation was ended: the
+	// source named by the portal that explicitly closed it (CloseAwaiting,
+	// ADR 0050 decision 10). Only an explicit end stamps it; a conversation
+	// closed without this key predates the close path or never had one.
+	MetadataClosedBy = "closed_by"
 )
 
 // Cleanup triggers (MetadataCleanupTrigger values).
@@ -557,6 +562,11 @@ const (
 	// turn ended with unconsumed input and auto-continued to pending
 	// (running → pending, ADR 0050 decision 5).
 	DetailAutoContinued = "auto-continued"
+	// DetailClosed is the EventCompleted detail for an awaiting_input
+	// conversation ended by an explicit portal close (CloseAwaiting, ADR 0050
+	// decision 10). Observers that track exact status gauges key on it so
+	// awaiting_input → complete is never mistaken for running → complete.
+	DetailClosed = "closed"
 )
 
 // Event is one observation on the thought-system stream.

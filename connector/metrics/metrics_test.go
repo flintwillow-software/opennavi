@@ -623,6 +623,27 @@ func TestConversationAutoContinueAccounting(t *testing.T) {
 	}
 }
 
+// TestConversationExplicitCloseAccounting covers awaiting_input → complete from
+// CloseAwaiting (EventCompleted detail closed, NAVI-665): the awaiting gauge
+// leaves, complete gains, in_queue drops, and no duration is observed because
+// the awaiting state holds no in-flight run.
+func TestConversationExplicitCloseAccounting(t *testing.T) {
+	c := newTestCollector()
+	const total = 1
+
+	send(c, thought.EventEnqueued, "conv", "")
+	send(c, thought.EventStarted, "conv", "")
+	send(c, thought.EventAwaitingInput, "conv", "")
+	checkConversationGauges(t, c, "awaiting rest", map[string]float64{"awaiting_input": 1}, 1, total)
+
+	advance(time.Second)
+	send(c, thought.EventCompleted, "conv", thought.DetailClosed)
+	checkConversationGauges(t, c, "explicit close", map[string]float64{"complete": 1}, 0, total)
+	if got := valueOf(t, c.Render(), "opennavi_thought_processing_seconds_count"); got != 0 {
+		t.Errorf("histogram count = %v, want 0 (awaiting holds no in-flight run)", got)
+	}
+}
+
 // TestWireQueueTracksConversationLifecycle drives a real thought queue
 // through the full conversation lifecycle (recovered awaiting row → Respond
 // → claim → mid-run input auto-continue → claim → awaiting rest → Respond →

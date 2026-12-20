@@ -1002,3 +1002,422 @@ func TestAwaitingConversationKeepsDependentsBlocked(t *testing.T) {
 		t.Fatalf("claimed %q, want child after parent completed", claimed.ID)
 	}
 }
+
+// ── explicit close of an awaiting conversation (NAVI-665, ADR 0050) ─────
+
+// TestCloseAwaitingCompletesConversation covers the explicit portal close
+// contract (ADR 0050 decision 10): awaiting_input → complete (never
+// cancelled), EventCompleted emitted with the closed detail, closed_by
+// stamped and persisted, the record moved to terminal (no longer awaiting and
+// not claimable), and the last turn's Result preserved.
+func TestCloseAwaitingCompletesConversation(t *testing.T) {
+	st := NewMemoryStore()
+	q, err := NewQueue(Config{
+		MaxConcurrent:     1,
+		ForegroundSlots:   1,
+		SlotExhaustion:    PolicyQueue,
+		ReconcileInterval: -1,
+		FlushInterval:     -1, // legacy sync so the markDirty write is observable
+	}, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := q.Enqueue(conversationThought("conv", 4)); err != nil {
+		t.Fatal(err)
+	}
+	claimOne(t, q)
+	awaitInput(t, q, "conv")
+
+	rec := &routeRecorder{}
+	q.OnEvent(rec.record)
+
+	if err := q.CloseAwaiting("conv", "portal"); err != nil {
+		t.Fatalf("CloseAwaiting(awaiting): %v", err)
+	}
+
+	got, err := q.GetThought("conv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != ThoughtComplete {
+		t.Fatalf("status after CloseAwaiting = %q, want complete", got.Status)
+	}
+	if got.Status == ThoughtCancelled {
+		t.Fatal("CloseAwaiting must never produce cancelled")
+	}
+	if got.Metadata[MetadataClosedBy] != "portal" {
+		t.Fatalf("closed_by = %q, want portal", got.Metadata[MetadataClosedBy])
+	}
+	if got.Result != "turn done" {
+		t.Fatalf("Result after CloseAwaiting = %q, want the last turn's result preserved", got.Result)
+	}
+	if got.SlotID != "" || got.WorkerID != "" {
+		t.Fatalf("closed conversation holds a slot/worker: %+v", got)
+	}
+
+	// The closed record is terminal: it still appears in the snapshot as
+	// complete, is gone from awaiting, and Dequeue cannot claim it.
+	var sawComplete, sawAwaiting bool
+	for _, th := range q.GetThoughts() {
+		if th.ID != "conv" {
+			continue
+		}
+		if th.Status == ThoughtComplete {
+			sawComplete = true
+		}
+		if th.Status == ThoughtAwaitingInput {
+			sawAwaiting = true
+		}
+	}
+	if !sawComplete || sawAwaiting {
+		t.Fatalf("snapshot after close: complete=%v awaiting=%v, want complete only", sawComplete, sawAwaiting)
+	}
+	if claimed, ok := q.Dequeue(); ok {
+		t.Fatalf("closed conversation was claimable: %+v", claimed)
+	}
+
+	// Persisted through markDirty: the store row carries status and metadata.
+	persisted, err := st.LoadThought("conv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if persisted.Status != ThoughtComplete || persisted.Metadata[MetadataClosedBy] != "portal" {
+		t.Fatalf("persisted after CloseAwaiting = %+v, want complete with closed_by=portal", persisted)
+	}
+
+	var completed, cancelled bool
+	for _, ev := range rec.allEvents() {
+		if ev.ThoughtID != "conv" {
+			continue
+		}
+		switch ev.Kind {
+		case EventCompleted:
+			completed = true
+			if ev.Detail != DetailClosed {
+				t.Errorf("EventCompleted detail = %q, want %q", ev.Detail, DetailClosed)
+			}
+		case EventCancelled:
+			cancelled = true
+		}
+	}
+	if !completed {
+		t.Error("CloseAwaiting did not emit EventCompleted")
+	}
+	if cancelled {
+		t.Error("CloseAwaiting emitted EventCancelled; close is complete, never cancelled")
+	}
+}
+
+// TestCloseAwaitingRejectedOutsideAwaitingInput: the explicit close requires
+// awaiting_input — every other state is rejected with a lifecycle error
+// naming the state, and the record is not mutated.
+func TestCloseAwaitingRejectedOutsideAwaitingInput(t *testing.T) {
+	cases := []struct {
+		name  string
+		state ThoughtStatus
+		setup func(t *testing.T, q *Queue, id string)
+	}{
+		{
+			name:  "pending",
+			state: ThoughtPending,
+			setup: func(t *testing.T, q *Queue, id string) {
+				t.Helper()
+				if err := q.Enqueue(newThought(id, 4)); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name:  "running",
+			state: ThoughtRunning,
+			setup: func(t *testing.T, q *Queue, id string) {
+				t.Helper()
+				if err := q.Enqueue(newThought(id, 4)); err != nil {
+					t.Fatal(err)
+				}
+				claimOne(t, q)
+			},
+		},
+		{
+			name:  "paused",
+			state: ThoughtPaused,
+			setup: func(t *testing.T, q *Queue, id string) {
+				t.Helper()
+				if err := q.Enqueue(newThought(id, 4)); err != nil {
+					t.Fatal(err)
+				}
+				claimOne(t, q)
+				if err := q.PauseWithCheckpoint(id, nil); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name:  "failed",
+			state: ThoughtFailed,
+			setup: func(t *testing.T, q *Queue, id string) {
+				t.Helper()
+				if err := q.Enqueue(newThought(id, 4)); err != nil {
+					t.Fatal(err)
+				}
+				claimOne(t, q)
+				if err := q.Fail(id, "boom"); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name:  "complete",
+			state: ThoughtComplete,
+			setup: func(t *testing.T, q *Queue, id string) {
+				t.Helper()
+				if err := q.Enqueue(newThought(id, 4)); err != nil {
+					t.Fatal(err)
+				}
+				claimOne(t, q)
+				if err := q.Complete(id, "done"); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name:  "cancelled",
+			state: ThoughtCancelled,
+			setup: func(t *testing.T, q *Queue, id string) {
+				t.Helper()
+				if err := q.Enqueue(newThought(id, 4)); err != nil {
+					t.Fatal(err)
+				}
+				if err := q.Cancel(id); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			q, err := NewQueue(Config{MaxConcurrent: 2, SlotExhaustion: PolicyQueue, ReconcileInterval: -1}, NewMemoryStore())
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.setup(t, q, "t1")
+
+			before, err := q.GetThought("t1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if before.Status != c.state {
+				t.Fatalf("test setup: status = %q, want %q", before.Status, c.state)
+			}
+
+			err = q.CloseAwaiting("t1", "portal")
+			if !errors.Is(err, ErrInvalidTransition) {
+				t.Fatalf("CloseAwaiting from %s: err = %v, want ErrInvalidTransition", c.state, err)
+			}
+			if !strings.Contains(err.Error(), string(c.state)) {
+				t.Fatalf("CloseAwaiting error %q does not name state %q", err.Error(), c.state)
+			}
+
+			after, err := q.GetThought("t1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if after.Status != before.Status {
+				t.Fatalf("rejected CloseAwaiting mutated status: %q -> %q", before.Status, after.Status)
+			}
+			if _, stamped := after.Metadata[MetadataClosedBy]; stamped {
+				t.Fatalf("rejected CloseAwaiting stamped closed_by: %v", after.Metadata)
+			}
+		})
+	}
+
+	t.Run("unknown", func(t *testing.T) {
+		q, err := NewQueue(Config{MaxConcurrent: 2, SlotExhaustion: PolicyQueue, ReconcileInterval: -1}, NewMemoryStore())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := q.CloseAwaiting("ghost", "portal"); !errors.Is(err, ErrThoughtNotFound) {
+			t.Fatalf("CloseAwaiting(unknown): err = %v, want ErrThoughtNotFound", err)
+		}
+	})
+}
+
+// TestCloseAwaitingRequiresSource: the close records who ended the
+// conversation, so a blank source is rejected before any state changes.
+func TestCloseAwaitingRequiresSource(t *testing.T) {
+	q, err := NewQueue(Config{MaxConcurrent: 2, SlotExhaustion: PolicyQueue, ReconcileInterval: -1}, NewMemoryStore())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Enqueue(conversationThought("conv", 4)); err != nil {
+		t.Fatal(err)
+	}
+	claimOne(t, q)
+	awaitInput(t, q, "conv")
+
+	rec := &routeRecorder{}
+	q.OnEvent(rec.record)
+
+	for _, source := range []string{"", "   "} {
+		if err := q.CloseAwaiting("conv", source); err == nil {
+			t.Fatalf("CloseAwaiting with source %q succeeded, want rejection", source)
+		}
+	}
+	got, err := q.GetThought("conv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != ThoughtAwaitingInput {
+		t.Fatalf("status after rejected close = %q, want awaiting_input", got.Status)
+	}
+	if _, stamped := got.Metadata[MetadataClosedBy]; stamped {
+		t.Fatalf("rejected close stamped closed_by: %v", got.Metadata)
+	}
+	for _, ev := range rec.allEvents() {
+		if ev.ThoughtID == "conv" && ev.Kind == EventCompleted {
+			t.Fatal("rejected close emitted EventCompleted")
+		}
+	}
+}
+
+// TestCloseAwaitingReleasesDependents: completing the conversation through
+// CloseAwaiting (not merely awaiting) is what releases its children.
+func TestCloseAwaitingReleasesDependents(t *testing.T) {
+	q, err := NewQueue(Config{MaxConcurrent: 1, SlotExhaustion: PolicyQueue, ReconcileInterval: -1}, NewMemoryStore())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Enqueue(conversationThought("conv", 4)); err != nil {
+		t.Fatal(err)
+	}
+	claimOne(t, q)
+	if err := q.Enqueue(&Thought{
+		ID:        "child",
+		Prompt:    "follow-up",
+		Priority:  4,
+		Status:    ThoughtPending,
+		DependsOn: []string{"conv"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	awaitInput(t, q, "conv")
+	if claimed, ok := q.Dequeue(); ok {
+		t.Fatalf("child claimed while parent is awaiting_input: %+v", claimed)
+	}
+
+	if err := q.CloseAwaiting("conv", "portal"); err != nil {
+		t.Fatalf("CloseAwaiting: %v", err)
+	}
+	if claimed := claimOne(t, q); claimed.ID != "child" {
+		t.Fatalf("claimed %q, want child after CloseAwaiting completed the parent", claimed.ID)
+	}
+}
+
+// TestPoolRunsDependentWhenAwaitingConversationClosed: a real worker pool
+// wakes on the completion CloseAwaiting emits, so a child released by the
+// close runs without any other event (closing happens outside a worker's own
+// turn loop, unlike Complete).
+func TestPoolRunsDependentWhenAwaitingConversationClosed(t *testing.T) {
+	q, err := NewQueue(Config{MaxConcurrent: 1, SlotExhaustion: PolicyQueue, ReconcileInterval: -1}, NewMemoryStore())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	ran := map[string]int{}
+	p := NewPool(q, RunnerFunc(func(_ context0, t *Thought) error {
+		mu.Lock()
+		ran[t.ID]++
+		mu.Unlock()
+		return nil
+	}), 1)
+	p.Start()
+	defer p.StopAndWait()
+
+	if err := q.Enqueue(conversationThought("conv", 4)); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool {
+		got, err := q.GetThought("conv")
+		return err == nil && got.Status == ThoughtAwaitingInput
+	}, "conversation should rest in awaiting_input")
+
+	if err := q.Enqueue(&Thought{
+		ID: "child", Prompt: "follow-up", Priority: 4,
+		Status: ThoughtPending, DependsOn: []string{"conv"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.CloseAwaiting("conv", "portal"); err != nil {
+		t.Fatalf("CloseAwaiting: %v", err)
+	}
+	waitFor(t, func() bool {
+		got, err := q.GetThought("child")
+		mu.Lock()
+		n := ran["child"]
+		mu.Unlock()
+		return err == nil && got.Status == ThoughtComplete && n == 1
+	}, "child should run once CloseAwaiting completes its parent")
+}
+
+// TestAwaitingConversationIsNotSweptByReconcileOrTime: there is NO idle sweep
+// (ADR 0050 decision 10) — an awaiting conversation stays awaiting_input
+// across reconcile ticks and however old the record is, until a portal
+// explicitly closes it.
+func TestAwaitingConversationIsNotSweptByReconcileOrTime(t *testing.T) {
+	st := NewMemoryStore()
+	q, err := NewQueue(Config{
+		MaxConcurrent:     1,
+		SlotExhaustion:    PolicyQueue,
+		ReconcileInterval: 5 * time.Millisecond,
+		FlushInterval:     -1,
+	}, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A conversation created a year ago, as if it had sat idle for a year.
+	conv := conversationThought("conv", 4)
+	conv.CreatedAt = time.Now().UTC().Add(-365 * 24 * time.Hour)
+	if err := q.Enqueue(conv); err != nil {
+		t.Fatal(err)
+	}
+	claimOne(t, q)
+	awaitInput(t, q, "conv")
+
+	rec := &routeRecorder{}
+	q.OnEvent(rec.record)
+
+	// Let the only daemon timer the queue has (the reconcile loop) tick
+	// repeatedly while the conversation sits idle: no pass may close or
+	// resurrect it.
+	stop := q.StartReconcile()
+	time.Sleep(100 * time.Millisecond)
+	stop()
+	q.reconcileOnce()
+
+	got, err := q.GetThought("conv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != ThoughtAwaitingInput {
+		t.Fatalf("status after reconcile ticks = %q, want awaiting_input (no idle sweep)", got.Status)
+	}
+	if _, stamped := got.Metadata[MetadataClosedBy]; stamped {
+		t.Fatalf("an idle pass stamped closed_by: %v", got.Metadata)
+	}
+	if claimed, ok := q.Dequeue(); ok {
+		t.Fatalf("awaiting conversation became claimable: %+v", claimed)
+	}
+	for _, ev := range rec.allEvents() {
+		if ev.ThoughtID != "conv" {
+			continue
+		}
+		if ev.Kind == EventCompleted || ev.Kind == EventCancelled {
+			t.Fatalf("an idle pass emitted terminal event %q for an awaiting conversation", ev.Kind)
+		}
+	}
+	// Only an explicit close ends it.
+	if err := q.CloseAwaiting("conv", "portal"); err != nil {
+		t.Fatalf("CloseAwaiting after idle ticks: %v", err)
+	}
+}

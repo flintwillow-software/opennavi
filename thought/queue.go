@@ -893,6 +893,68 @@ func (q *Queue) Complete(id string, result string) error {
 	return nil
 }
 
+// CloseAwaiting explicitly ends an awaiting conversation (ADR 0050 decision
+// 10). It is the portal's "mark complete" gesture: validate that the thought
+// is in awaiting_input (the lifecycle error names the state otherwise),
+// transition it to complete — never cancelled — move it from q.awaiting to
+// q.terminal, stamp Metadata[MetadataClosedBy] with source (the portal the
+// close came from), dirty-mark it, and emit EventCompleted (detail closed) so
+// the normal post-thought pipeline — planclose (ADR 0016), cleanup (ADR 0039),
+// attribution (ADR 0027) — and the object surface observe a normal completion.
+//
+// The awaiting state holds no slot, so there is no slot to free and no worker
+// to clear; the thought's Result stays as its last turn reported it. source is
+// required: only a human-facing portal ends a conversation, and the record
+// must say how it ended, so a blank source is rejected before any state
+// changes. There is deliberately no idle sweep and no auto-close: a
+// conversation stays in awaiting_input until a portal calls CloseAwaiting.
+func (q *Queue) CloseAwaiting(id, source string) error {
+	source = strings.TrimSpace(source)
+	if source == "" {
+		return fmt.Errorf("thought: close awaiting %s: closed_by source is required", id)
+	}
+	var evts []Event
+
+	q.mu.Lock()
+	t, _, _, ok := q.locate(id)
+	if !ok {
+		q.mu.Unlock()
+		return fmt.Errorf("thought: close awaiting %q: %w", id, ErrThoughtNotFound)
+	}
+	if t.Status != ThoughtAwaitingInput {
+		err := fmt.Errorf("%w: thought %s: %s -> complete (CloseAwaiting requires awaiting_input)", ErrInvalidTransition, id, t.Status)
+		q.mu.Unlock()
+		return err
+	}
+	_, idx := q.findIn(q.awaiting, id)
+	if idx < 0 {
+		q.mu.Unlock()
+		return fmt.Errorf("thought: close awaiting %s: awaiting_input thought not in the awaiting list", id)
+	}
+	if err := t.Transition(ThoughtComplete); err != nil {
+		q.mu.Unlock()
+		return err
+	}
+	q.awaiting = append(q.awaiting[:idx], q.awaiting[idx+1:]...)
+	if t.Metadata == nil {
+		t.Metadata = map[string]string{}
+	}
+	t.Metadata[MetadataClosedBy] = source
+	q.terminal = append(q.terminal, t)
+	delete(q.unconsumedInput, id)
+	// NAVI-338: dirty mark.
+	q.markDirty(t)
+	collect(&evts, EventCompleted, id, DetailClosed)
+	// ADR 0035 decision 7: a terminal thought releases any preemption victims
+	// that still name it. Awaiting already released them at turn end, so this
+	// is normally a no-op; it keeps the terminal path uniform with Complete.
+	q.resumeVictimsOf(id, &evts)
+	q.mu.Unlock()
+
+	q.emit(evts)
+	return nil
+}
+
 // EndTurn finishes a running thought's turn when the runner returns normally.
 //
 // For a one-shot thought it is Complete: the pre-conversation behaviour is
