@@ -1,7 +1,7 @@
 ---
 status: draft
 created: '2026-09-26'
-updated: '2026-10-27'
+updated: '2026-12-19'
 tags:
   - architecture
   - memory
@@ -10,8 +10,12 @@ tags:
 # Memory
 
 > The two-tier memory model: what a navi always has in context, and what it
-> searches for on demand. Recovered from the retired spec tree so the design
-> stops drifting — see [Provenance](#provenance).
+> searches for on demand, segmented by principal. Recovered from the retired
+> spec tree so the design stops drifting — see [Provenance](#provenance).
+> Memory is partitioned by principal
+> ([ADR 0053](../adr/0053-principal-scoped-memory.md)): the navi's own
+> partition is the common bucket every thought reads, and each principal a
+> thought acts for has a partition of its own.
 
 ## What this is for
 
@@ -49,6 +53,203 @@ One rule from the original design is worth keeping in spirit:
 > context, user memory, or session state. This keeps the always-in-context data
 > minimal and focused.
 
+Scope is only one axis of a record's address. The other is its **subject** — the
+principal whose partition it belongs to — and the **partition** is the pair
+`(scope, subject)`. See [Partitioning](#partitioning-scope--subject) below.
+
+## Partitioning: scope × subject
+
+Memory is partitioned by **principal**
+([ADR 0053](../adr/0053-principal-scoped-memory.md)). `scope` names *what kind of
+note it is and when it loads*; `subject` names *whose partition it is*; the two
+are orthogonal and neither is derived from the other. `user` scope in
+`user:alice@example.com`'s partition is notes about alice; `user` scope in the
+navi's own partition is the navi's notes about the humans it serves in general.
+There is no new scope value and no new record field — `Subject` is the column
+`datastore.MemoryRecord` already carried, and pre-principal bare-name rows read
+back as `navi:<name>` (`principal.ParseLegacy`).
+
+A subject is a validated `principal.Ref`: the navi's own service principal
+`navi:<name>` (ADR 0021 decision 10), or any principal a thought can act for —
+`user:alice@example.com`, `service:cli`, `connector:github`, `navi:<peer>`. The
+subject is **never** supplied by the model: no memory tool schema has a
+`subject` argument, a write forces the acting subject onto the record, and a
+call with no resolved subject fails closed (`memory.ErrNoSubject`).
+
+Both tiers are segmented the same way — short-term and long-term are different
+load timings (ADR 0037 decision 1), not different ownership spaces:
+
+```
+                        ┌───────────────────────────┐ ┌───────────────────────────┐
+                        │ navi:<name>               │ │ user:alice@example.com    │
+                        │ the common bucket         │ │ alice's own partition     │
+   ┌────────────────────┼───────────────────────────┼─┼───────────────────────────┤
+   │ short-term         │ scopes: user, session     │ │ scopes: user, session     │
+   │ always injected    │ read:   every thought     │ │ read:   alice's thoughts  │
+   │                    │ write:  navi-originated   │ │ write:  alice's thoughts  │
+   ├────────────────────┼───────────────────────────┼─┼───────────────────────────┤
+   │ long-term          │ scopes: memories, navi    │ │ scopes: memories, navi    │
+   │ searched, bounded  │ read:   every thought     │ │ read:   alice's thoughts  │
+   │                    │ write:  navi-originated   │ │ write:  alice's thoughts  │
+   └────────────────────┴───────────────────────────┴─┴───────────────────────────┘
+```
+
+### Reach: the common bucket and private partitions
+
+Reach is gated at the **memory tool boundary** (the handler and the service),
+not in the policy engine: ownership is a rule about the caller rather than a
+grant with a target, and the closed policy vocabulary cannot carry one grant per
+principal per subject (ADR 0021 decision 11). The policy still owns *whether* a
+principal may call a memory tool at all (`call:stm_write`, `call:ltm_search`,
+enforced per call by `bridge.Options.Authorize`); ownership owns *which
+partition* the call lands in. Two gates, both required, neither substituting.
+
+- **The navi's own partition (`navi:<name>`) is the common bucket.** Every
+  thought reads it — its short-term notes are always injected and its archive
+  is reachable by `ltm_search`/`ltm_read` — and only **navi-originated**
+  thoughts write it (a thought whose acting subject is `navi:<name>`: cron, the
+  plan-closing check, a connector declaring no principal). Because everyone
+  reads it, the navi must be careful what it publishes there.
+- **A principal's own partition is readable and writable only by that
+  principal.** No other principal can read it, write it, remove from it, or
+  learn that a record in it exists.
+- **The read path spans two partitions; the write path one.** Reads (`Inject`,
+  `ltm_search`, `ltm_read`) cover the acting subject's partition *and* the
+  navi-wide bucket; writes (add, replace, remove, prune, backfill) are confined
+  to the acting subject's partition. When the acting subject is the navi, the
+  two are the same partition.
+- **Fallback for a principal with no partition.** A principal with no memory of
+  its own still loads the navi-wide STM and reaches the navi-wide LTM, so an
+  unseen principal is not contextless. One that has a partition loads the
+  navi-wide STM *and* its own STM, and reaches both archives.
+- **A foreign id answers not found, not refused.** An id living in a partition
+  out of reach (`stm_write` remove, `ltm_read`, `ltm_write` remove,
+  `ltm_prune` ids) is `datastore.ErrMemoryNotFound`, because whether the id
+  exists elsewhere is itself not something a principal may learn. Query-driven
+  tools simply match nothing outside their reach. A write may not shadow an id
+  owned by another partition (an id is unique across the datastore).
+
+The two panels below show what a thought sees for a principal with a partition
+and for one without:
+
+```
+   ┌─────────────────────────────────────┐   ┌─────────────────────────────────────┐
+   │ thought acting as user:alice        │   │ thought acting as service:cli       │
+   │                                     │   │ (no partition of its own yet)       │
+   │ injected:                           │   │ injected:                           │
+   │   navi:<name>   user + session      │   │   navi:<name>   user + session      │
+   │   user:alice    user + session      │   │   — nothing of its own              │
+   │                                     │   │                                     │
+   │ ltm_search/read reach:              │   │ ltm_search/read reach:              │
+   │   navi:<name>   memories + navi     │   │   navi:<name>   memories + navi     │
+   │   user:alice    memories + navi     │   │                                     │
+   │                                     │   │                                     │
+   │ writes land in:  user:alice only    │   │ writes land in:  service:cli only   │
+   │ never visible:   bob's partition    │   │ never visible:   alice's partition  │
+   └─────────────────────────────────────┘   └─────────────────────────────────────┘
+```
+
+### How the subject reaches memory
+
+`thought.Thought.Origin` (ADR 0022 decision 2) is the verified principal that
+caused a thought, inherited by follow-ups (`InheritFrom`); the zero reference
+means system-originated work acting as `navi:<name>`. The runtime resolves it
+to one **acting subject** per thought — `t.Origin` when non-zero, otherwise the
+navi's service principal, the same rule `originActor` applies
+(`navi/access.go` `actingSubject`) — and that one value feeds both consumers:
+assembly's `Inject` and the memory tool handlers, so they cannot drift.
+
+Threading rides the per-thought context that already carried the thought id:
+`bindOptions` (`navi/registry.go`) sets `BaseCtx` to a context carrying
+`thought.WithThoughtID` **and** `thought.WithOrigin(baseCtx, n.actingSubject(t))`;
+the handlers read it back with `thought.SubjectFromContext(ctx)` and pass it per
+call to `memory.Service.Write/Remove/Inject` and
+`memory.LongTerm.Write/Search/Read/Remove/Prune/Backfill`. `tool.Handler`'s
+signature is unchanged, and the short-term in-RAM cache is keyed `(subject, id)`
+so one service can hold several partitions.
+
+```
+   thought t   (Origin = user:alice@example.com; zero for system work)
+        │
+        ▼
+   actingSubject(t) = t.Origin if non-zero, else navi:<name>      [navi/access.go]
+        │
+        ├──▶ bindOptions: BaseCtx = WithThoughtID(t.ID) + WithOrigin(subject)
+        │        │                                         [navi/registry.go]
+        │        ▼
+        │    memory tool dispatch (stm_write, ltm_*): handler reads
+        │    thought.SubjectFromContext(ctx) — no `subject` argument exists
+        │        │
+        │        ▼
+        │    memory.Service / memory.LongTerm      (subject passed per call)
+        │
+        └──▶ assembly: shortMemory.Inject(actingSubject(t))  [navi/assemble.go]
+                 │
+                 ▼
+             the thought's assembled system prompt
+
+   reads  (Inject, ltm_search, ltm_read)  ──▶  acting subject's partition + navi:<name>
+   writes (stm_write, ltm_write, remove, prune, backfill)
+                                          ──▶  acting subject's partition only
+```
+
+### The budget is per partition, and tunable
+
+The short-term bound (ADR 0039) is measured on the **partition** `(scope,
+subject)` — `memory.Partition{Scope, Subject}` — not on the scope as a whole,
+so one principal's notes cannot consume another's room: the navi-wide block and
+each principal's block are budgeted separately. `memory.OverBudgetError` names
+the scope, the subject, the budget, the current use, and what the write would
+add. A replacement is still measured as its delta, removals and long-term
+transitions are never gated, and the rule is still *over*, not *at*.
+
+- **Tunable in the SDK, at build time.**
+  `navi.WithShortTermMemoryBudget(scope, tokens)` sets the budget for a scope,
+  applied to each partition of that scope; a scope with no declared budget gets
+  `memory.DefaultShortTermMemoryBudget` (2000 tokens).
+- **There is no runtime-config YAML knob for it in this repo.** A deployment
+  that wants it configurable reads its own environment in `main.go` and passes
+  the value to the SDK option — the reference navi template does exactly that
+  with `NAVI_STM_SESSION_BUDGET` and `NAVI_STM_USER_BUDGET`.
+- **Only the always-loaded scopes are gated** — `user` and `session`.
+  Long-term (`memories`, `navi`) is unbounded; the budgets map holds a scope
+  budget, so a budget declared for a long-term scope is never consulted.
+- **Over budget schedules a cleanup per partition.** `Config.OnOverBudget` is
+  `func(memory.Partition)`; the cleanup thought's id names the scope and the
+  subject (`cleanup-over-<scope>-<subject>`), it carries `cleanup_subject`
+  metadata, and it is enqueued with that subject as its `Origin` so it acts in
+  the partition it was scheduled for (a navi-originated thought could not touch
+  a user's notes). `memory.Service.Usage(scope, subject)` reports one
+  partition's fill.
+
+### The object surface uses the same rule
+
+The `memory` object type declares a row scope of the acting principal's own
+subject **plus** the navi-wide bucket:
+`object.Scope{Field: "subject", Shared: ["navi:<name>"]}`, which the surface
+applies as `subject $in [actor, navi:<name>]` (ADR 0028's single-equality rule
+widened by `object.Scope.Shared` — a closed list of literal values, not an
+expression language), and the provider applies it before paging. A row out of
+reach reads as **absent**, not refused, matching the tool path's not-found
+stance, and `Get` reports it as `object.ErrNotFound`. The `memory` type declares
+no actions, so the object surface is read-only over memory. This is what
+resolves ADR 0053 open question 6: the tool path and the object path enforce one
+ownership rule through two mechanisms, and a test pins that the object path
+does not leak a partition the tool path would refuse.
+
+The row scope covers the read path (`List`, `Get`). The live delta window is
+shared and not row-scoped, so a short-term-memory mutation still publishes its
+projected fields to every connection watching deltas.
+
+### Not yet built
+
+**Granular memory-tool grants (NAVI-607) are not implemented yet.** The
+direction (ADR 0053 decision 6) is per tool and per tier — a role may grant one
+`stm_*` or `ltm_*` tool, or a tier's set, rather than one lump capability — and
+the requirement on that work is that the grant never stands in for reach. Today
+the memory tools are added to the capability ceiling when
+`WithShortTermMemory()` is set.
+
 ## Short-term memory
 
 Always in context. Injected into the prompt for every thought, with no tool call
@@ -83,6 +284,18 @@ Reversing that later means publishing a public handle.
 ([runtime.md](./runtime.md)), so injection happens per thought. This is a
 deliberate change from the original design, which injected at session start: per
 thought is what makes a write during thought *N* visible in thought *N+1*.
+
+**Per-subject too.** What is injected is the navi-wide common bucket plus,
+when the thought acts for a principal with a partition of its own, that
+principal's notes — never another principal's (see
+[Partitioning](#partitioning-scope--subject)).
+
+**And bounded per partition.** The always-loaded scopes carry a token budget,
+measured on `(scope, subject)` and tuned with
+`navi.WithShortTermMemoryBudget`; a write that would push a partition over its
+budget is refused rather than evicting anything
+([ADR 0039](../adr/0039-short-term-memory-is-budgeted-and-self-pruning.md),
+ADR 0053 decision 4).
 
 ### Intentional, not incidental
 
@@ -139,6 +352,13 @@ migration 4, and matches by **word** rather than by fragment: `config` finds
 
 Tracked as NAVI-350.
 
+Like the short-term tier, the archive is partitioned by subject: a search or a
+read covers the acting subject's archive and the navi-wide common bucket, while
+writes, removals, pruning and backfill are confined to the acting subject's own
+archive (ADR 0053 decision 3). The scope vocabulary is unchanged — `memories`
+and `navi` — because scope names what kind of note and when it loads, not whose
+it is.
+
 ### The tiers are a system, not two stores
 
 Short-term memory may record a lightweight **pointer** that relevant information
@@ -174,6 +394,15 @@ when implementing either side.
 > manage. The remaining questions below are still open, plus the ones ADR 0037
 > raises (the short-term bound, the search result shape, the embedder, pointer
 > lifecycle, and prune tooling).
+>
+> **Settled by [ADR 0053](../adr/0053-principal-scoped-memory.md) and
+> [ADR 0039](../adr/0039-short-term-memory-is-budgeted-and-self-pruning.md):**
+> records are partitioned by `(scope, subject)`; the navi's own partition is the
+> common bucket (read by every thought, written only by navi-originated ones); a
+> principal's own partition is private; the short-term budget is measured per
+> partition and tuned with `navi.WithShortTermMemoryBudget`; the object surface
+> applies the same ownership rule through `object.Scope.Shared`. Granular
+> memory-tool grants remain outstanding (NAVI-607).
 
 Recorded rather than silently decided:
 
@@ -229,5 +458,13 @@ document it" — so it drifted. Capturing the model here is the fix.
   not one of the three capability layers, and long-term memory is a tool
 - [ADR 0011](../adr/0011-persistence-is-a-datastore-component.md) — where history
   and memory are persisted, and why the backend is not a read path
+- [ADR 0053](../adr/0053-principal-scoped-memory.md) — principal-scoped
+  memory: partitions, the common bucket, and reach gating
+- [ADR 0039](../adr/0039-short-term-memory-is-budgeted-and-self-pruning.md) —
+  budgeted short-term memory, now measured per partition
+- [ADR 0022](../adr/0022-delegated-authorization.md) — `thought.Origin`, whose
+  acting principal a memory call runs as
+- [ADR 0028](../adr/0028-row-level-read-scoping.md) — row-level read scoping,
+  widened by `object.Scope.Shared` for the common bucket
 - [ADR 0013](../adr/0013-the-thought-queue-is-the-context-mechanism.md) — why the
   queue, not compaction, is how context stays bounded

@@ -196,8 +196,61 @@ The thought queue **is** the context mechanism ([ADR 0013](../adr/0013-the-thoug
 - **The assembled context is recorded with the thought** as its first transcript entry (index 0), so it is readable through the same contract as the rest of the transcript ([ADR 0011](../adr/0011-persistence-is-a-datastore-component.md)) and inspectable by any portal ([ADR 0012](../adr/0012-portals-attach-to-one-navi-stream.md)).
 - **Everything that shapes context is a build-time declaration** — sources, auto-loaded skills, component-derived guidance. Runtime config may only narrow it. The reason is the threat model, not tidiness: if a prompt can reach the assembler, the assembler is an injection surface (see [security.md](./security.md)).
 - **Skills are a menu, not a fetch.** All three loading paths can only select from the compiled-in set, so the worst case of a manipulated request is loading a skill the author already shipped.
-- **Core skills ship with the component types**: authored prose for semantics plus a mechanical inventory derived from component metadata, so the model is never unaware of a capability the binary has. The generated set is bounded by the declared component types and kept compact — it is paid on every thought that loads it. Measured cost of the auto-loaded core set for a 7-tool navi: ~300 tokens (pinned by `TestInventoryTokenCost`).
+- **Core skills ship with the component types**: authored prose for semantics plus a mechanical inventory derived from component metadata, so the model is never unaware of a capability the binary has. The generated set is bounded by the declared component types and kept compact — it is paid on every thought that loads it. Measured cost of the auto-loaded core set for a 7-tool navi: ~1500 tokens (pinned by `TestInventoryTokenCost`, which keeps it under a 1500-token ceiling).
 - **Compaction is gone.** It was removed rather than kept as a fallback (NAVI-370); deferral replaces it.
+
+## Memory wiring
+
+Memory is assembled once, beside the tools, when the navi declares
+`WithShortTermMemory()` ([memory.md](./memory.md), ADR 0053).
+
+- **Both tiers are built over the navi's own service principal.**
+  `assembleMemory` (`navi/runtime.go`) constructs `memory.Service` and
+  `memory.LongTerm` with `navi:<name>` — the common bucket — as the service's
+  `Subject`; every other partition is named by the acting subject each call
+  supplies. Memory requires a bound datastore candidate; declaring it without
+  one fails assembly.
+- **The acting subject is resolved once per thought.** `Navi.actingSubject(t)`
+  (`navi/access.go`) is `t.Origin` when non-zero, otherwise `navi:<name>` for
+  system-originated work — the same rule `originActor` applies for tool
+  authorization, so a memory call acts as the principal it was authorized as.
+  `bindOptions` (`navi/registry.go`) puts it on `BaseCtx` beside the thought id
+  (`thought.WithOrigin` / `thought.SubjectFromContext`), and the memory tool
+  handlers read it from there — no tool schema takes a `subject` argument, and a
+  missing subject fails closed (`memory.ErrNoSubject`).
+- **Assembly injects that same subject.** `assemble.go` calls
+  `shortMemory.Inject(n.actingSubject(t))`, so a thought's always-loaded block
+  is the navi-wide bucket plus, when the principal has a partition, its own
+  notes.
+- **Budgets are per scope, applied per partition.**
+  `WithShortTermMemoryBudget(scope, tokens)` is collected into
+  `memory.Config.Budgets`, and the service measures `(scope, subject)`, so one
+  principal's notes cannot consume another's room; the default is
+  `memory.DefaultShortTermMemoryBudget` (2000). Only the always-loaded scopes
+  (`user`, `session`) are gated — the map stores a scope budget, so a budget
+  declared for a long-term scope is never consulted. There is no runtime-config
+  YAML key for the budget: the reference navi template reads
+  `NAVI_STM_SESSION_BUDGET` / `NAVI_STM_USER_BUDGET` in `main.go` and passes them
+  to the SDK option.
+- **The token counter is shared.** When a tokenizer is declared
+  (`WithTokenizer`) it is the memory budget's counter, the same one assembly
+  truncation and the deferral notice use; with none, the heuristic fallback
+  applies.
+- **Over budget is per partition, and the cleanup acts for that partition.**
+  `Config.OnOverBudget` carries `memory.Partition{Scope, Subject}`; the cleanup
+  scheduler keys and de-duplicates by that partition, synthesizes a `p1`
+  cleanup thought whose id names the scope and subject
+  (`cleanup-over-<scope>-<subject>`), and enqueues it with that subject as its
+  `Origin`, so it can reach the partition it was scheduled for. The plan-closed
+  cleanup likewise acts as the plan's originator (`actingSubject`).
+  `memory.Service.Usage(scope, subject)` reports a partition's fill.
+- **The object surface sees through the same rule.** The `memory` type declares
+  `object.Scope{Field: "subject", Shared: ["navi:<name>"]}`
+  (`navi/objecttypes.go`), so `List`/`Get` for a connection's actor read its own
+  partition plus the common bucket, and any other row reads absent. One limit
+  to know: the live delta window is shared and not row-scoped, so a
+  short-term-memory mutation still publishes its fields to every connection
+  watching deltas.
 
 ## Modes
 
