@@ -1,7 +1,6 @@
 package memory
 
 import (
-	"context"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -35,7 +34,7 @@ func TestLongTermWriteAndSearch(t *testing.T) {
 	write := ltmTool(t, svc, lt, "ltm_write")
 	search := ltmTool(t, svc, lt, "ltm_search")
 
-	out, err := write.Handler(context.Background(), map[string]any{
+	out, err := write.Handler(ctxAs(naviSubject), map[string]any{
 		"content": "the vendor contract renews in March",
 		"scope":   "memories",
 		"tags":    []any{"vendor", "contract"},
@@ -48,11 +47,11 @@ func TestLongTermWriteAndSearch(t *testing.T) {
 	}
 
 	// The tier boundary: a long-term entry must NOT reach the injected context.
-	if block := svc.Inject(); strings.Contains(block, "vendor contract") {
+	if block := svc.Inject(naviSubject); strings.Contains(block, "vendor contract") {
 		t.Fatalf("a long-term entry leaked into the always-injected tier:\n%s", block)
 	}
 
-	found, err := search.Handler(context.Background(), map[string]any{"query": "vendor"})
+	found, err := search.Handler(ctxAs(naviSubject), map[string]any{"query": "vendor"})
 	if err != nil {
 		t.Fatalf("ltm_search: %v", err)
 	}
@@ -60,14 +59,14 @@ func TestLongTermWriteAndSearch(t *testing.T) {
 		t.Fatalf("ltm_search did not find the entry: %s", found)
 	}
 	// Tag filter.
-	found, err = search.Handler(context.Background(), map[string]any{"tags": []any{"contract"}})
+	found, err = search.Handler(ctxAs(naviSubject), map[string]any{"tags": []any{"contract"}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(found, "vendor contract") {
 		t.Fatalf("tag filter missed the entry: %s", found)
 	}
-	found, err = search.Handler(context.Background(), map[string]any{"tags": []any{"nonexistent"}})
+	found, err = search.Handler(ctxAs(naviSubject), map[string]any{"tags": []any{"nonexistent"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,23 +83,23 @@ func TestSTMCannotWriteTheArchiveAndViceVersa(t *testing.T) {
 	ltm := ltmTool(t, svc, lt, "ltm_write")
 
 	// stm_write refuses a long-term scope.
-	if _, err := stm.Handler(context.Background(), map[string]any{
+	if _, err := stm.Handler(ctxAs(naviSubject), map[string]any{
 		"content": "x", "scope": "memories",
 	}); err == nil {
 		t.Fatal("stm_write accepted a long-term scope")
 	}
-	if _, err := stm.Handler(context.Background(), map[string]any{
+	if _, err := stm.Handler(ctxAs(naviSubject), map[string]any{
 		"content": "x", "scope": "navi",
 	}); err == nil {
 		t.Fatal("stm_write accepted a long-term scope")
 	}
 	// ltm_write refuses a short-term scope.
-	if _, err := ltm.Handler(context.Background(), map[string]any{
+	if _, err := ltm.Handler(ctxAs(naviSubject), map[string]any{
 		"content": "x", "scope": "session",
 	}); err == nil {
 		t.Fatal("ltm_write accepted a short-term scope")
 	}
-	if _, err := ltm.Handler(context.Background(), map[string]any{
+	if _, err := ltm.Handler(ctxAs(naviSubject), map[string]any{
 		"content": "x", "scope": "user",
 	}); err == nil {
 		t.Fatal("ltm_write accepted a short-term scope")
@@ -116,13 +115,13 @@ func TestLTMReadReturnsTheWholeEntry(t *testing.T) {
 	read := ltmTool(t, svc, lt, "ltm_read")
 
 	long := strings.Repeat("detail ", 100) // well past the excerpt cap
-	if _, err := write.Handler(context.Background(), map[string]any{
+	if _, err := write.Handler(ctxAs(naviSubject), map[string]any{
 		"content": "prefix " + long,
 	}); err != nil {
 		t.Fatal(err)
 	}
 
-	found, err := search.Handler(context.Background(), map[string]any{"query": "prefix"})
+	found, err := search.Handler(ctxAs(naviSubject), map[string]any{"query": "prefix"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,7 +144,7 @@ func TestLTMReadReturnsTheWholeEntry(t *testing.T) {
 		t.Fatalf("a truncated excerpt should say so: %q", env.Entries[0].Excerpt)
 	}
 
-	got, err := read.Handler(context.Background(), map[string]any{"id": env.Entries[0].ID})
+	got, err := read.Handler(ctxAs(naviSubject), map[string]any{"id": env.Entries[0].ID})
 	if err != nil {
 		t.Fatalf("ltm_read: %v", err)
 	}
@@ -159,7 +158,7 @@ func TestLTMReadReturnsTheWholeEntry(t *testing.T) {
 		t.Fatalf("ltm_read did not return the whole entry (len %d)", len(full.Content))
 	}
 	// Reading an unknown id is an error, not an empty result.
-	if _, err := read.Handler(context.Background(), map[string]any{"id": "nope"}); err == nil {
+	if _, err := read.Handler(ctxAs(naviSubject), map[string]any{"id": "nope"}); err == nil {
 		t.Fatal("ltm_read of an unknown id must fail")
 	}
 }
@@ -172,7 +171,7 @@ func TestLTMSearchIsBounded(t *testing.T) {
 	search := ltmTool(t, svc, lt, "ltm_search")
 
 	for i := 0; i < ltmSearchMaxLimit+10; i++ {
-		if _, err := write.Handler(context.Background(), map[string]any{
+		if _, err := write.Handler(ctxAs(naviSubject), map[string]any{
 			"content": "entry about widgets",
 		}); err != nil {
 			t.Fatal(err)
@@ -189,7 +188,7 @@ func TestLTMSearchIsBounded(t *testing.T) {
 	}
 
 	// Default limit applies.
-	out, err := search.Handler(context.Background(), map[string]any{"query": "widgets"})
+	out, err := search.Handler(ctxAs(naviSubject), map[string]any{"query": "widgets"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -208,7 +207,7 @@ func TestLTMSearchIsBounded(t *testing.T) {
 	}
 
 	// Over-cap is honoured AT the cap, not refused and not obeyed.
-	out, err = search.Handler(context.Background(), map[string]any{"query": "widgets", "limit": float64(10000)})
+	out, err = search.Handler(ctxAs(naviSubject), map[string]any{"query": "widgets", "limit": float64(10000)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,7 +228,7 @@ func TestLTMPruneIsDeliberateAndRefusesAnUnconstrainedCall(t *testing.T) {
 	prune := ltmTool(t, svc, lt, "ltm_prune")
 	search := ltmTool(t, svc, lt, "ltm_search")
 
-	if _, err := prune.Handler(context.Background(), map[string]any{}); err == nil {
+	if _, err := prune.Handler(ctxAs(naviSubject), map[string]any{}); err == nil {
 		t.Fatal("an unconstrained prune must be refused — it would empty the archive")
 	}
 
@@ -237,14 +236,14 @@ func TestLTMPruneIsDeliberateAndRefusesAnUnconstrainedCall(t *testing.T) {
 		{"keep this one", "keep"},
 		{"drop this one", "drop"},
 	} {
-		if _, err := write.Handler(context.Background(), map[string]any{
+		if _, err := write.Handler(ctxAs(naviSubject), map[string]any{
 			"content": c.content, "tags": []any{c.tag},
 		}); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	out, err := prune.Handler(context.Background(), map[string]any{"tags": []any{"drop"}})
+	out, err := prune.Handler(ctxAs(naviSubject), map[string]any{"tags": []any{"drop"}})
 	if err != nil {
 		t.Fatalf("ltm_prune: %v", err)
 	}
@@ -258,7 +257,7 @@ func TestLTMPruneIsDeliberateAndRefusesAnUnconstrainedCall(t *testing.T) {
 		t.Fatalf("pruned %d entries, want 1", res.Removed)
 	}
 	// The other entry survives.
-	found, err := search.Handler(context.Background(), map[string]any{})
+	found, err := search.Handler(ctxAs(naviSubject), map[string]any{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -277,12 +276,12 @@ func TestLTMSearchNeverReturnsShortTermEntries(t *testing.T) {
 	stm := ltmTool(t, svc, lt, "stm_write")
 	search := ltmTool(t, svc, lt, "ltm_search")
 
-	if _, err := stm.Handler(context.Background(), map[string]any{
+	if _, err := stm.Handler(ctxAs(naviSubject), map[string]any{
 		"content": "a short-term note about widgets", "scope": "session",
 	}); err != nil {
 		t.Fatal(err)
 	}
-	out, err := search.Handler(context.Background(), map[string]any{"query": "widgets"})
+	out, err := search.Handler(ctxAs(naviSubject), map[string]any{"query": "widgets"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -299,7 +298,7 @@ func TestLongTermWriteForcesTheNavisOwnSubject(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stored, err := lt.Write(datastore.MemoryRecord{
+	stored, err := lt.Write(principal.MustParse("navi:mine"), datastore.MemoryRecord{
 		Scope:   datastore.ScopeMemories,
 		Subject: principal.MustParse("navi:someone-else"),
 		Content: "x",

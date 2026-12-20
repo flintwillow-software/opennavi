@@ -180,12 +180,13 @@ func TestBothMemoryTiersAreReachableFromANavi(t *testing.T) {
 	if svc == nil {
 		t.Fatal("the navi declared memory but built no long-term tier")
 	}
-	if _, err := svc.Write(datastore.MemoryRecord{
+	tierSubject := principal.MustParse("navi:tier-navi")
+	if _, err := svc.Write(tierSubject, datastore.MemoryRecord{
 		Scope: datastore.ScopeMemories, Content: "the archive works",
 	}); err != nil {
 		t.Fatalf("long-term write: %v", err)
 	}
-	recs, err := svc.Search(memory.SearchQuery{Query: "archive works"})
+	recs, err := svc.Search(tierSubject, memory.SearchQuery{Query: "archive works"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -193,7 +194,7 @@ func TestBothMemoryTiersAreReachableFromANavi(t *testing.T) {
 		t.Fatalf("archive search returned %d entries, want 1", len(recs))
 	}
 	// And it is NOT injected: the tier boundary holds end to end.
-	if block := n.shortMemory.Inject(); strings.Contains(block, "archive works") {
+	if block := n.shortMemory.Inject(tierSubject); strings.Contains(block, "archive works") {
 		t.Fatalf("a long-term entry leaked into the injected short-term tier:\n%s", block)
 	}
 }

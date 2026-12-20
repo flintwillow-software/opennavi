@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/flintwillow-software/opennavi/datastore"
+	"github.com/flintwillow-software/opennavi/principal"
+	"github.com/flintwillow-software/opennavi/thought"
 	"github.com/flintwillow-software/opennavi/tool"
 )
 
@@ -32,6 +34,18 @@ import (
 // they are, and `navi` vs `memories` is whose archive they are. The tier is
 // not an argument because it is not a choice the caller makes per call — it is
 // which tool they reached for.
+
+// actingSubject reads the acting subject the runtime resolved once per thought
+// and put on the per-thought context (ADR 0053 decision 2). No tool schema
+// gains a subject argument: the model cannot name a principal, and a call with
+// no resolved subject fails closed (decision 3).
+func actingSubject(ctx context.Context) (principal.Ref, error) {
+	subject := thought.SubjectFromContext(ctx)
+	if subject.IsZero() {
+		return principal.Ref{}, ErrNoSubject
+	}
+	return subject, nil
+}
 
 // Bounds on a long-term search (ADR 0037 decision 3). The bound is part of the
 // contract: a tool that can return an unbounded result into a thought with a
@@ -139,13 +153,17 @@ func handleSTMWrite(ctx context.Context, s *Service, args map[string]any) (strin
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
+	subject, err := actingSubject(ctx)
+	if err != nil {
+		return "", err
+	}
 
 	id, _ := args["id"].(string)
 	if remove, _ := args["remove"].(bool); remove {
 		if id == "" {
 			return "", fmt.Errorf("stm_write: remove requires an id")
 		}
-		if err := s.Remove(id); err != nil {
+		if err := s.Remove(subject, id); err != nil {
 			return "", err
 		}
 		return fmt.Sprintf("removed %s", id), nil
@@ -161,7 +179,7 @@ func handleSTMWrite(ctx context.Context, s *Service, args map[string]any) (strin
 		scope = datastore.Scope(raw)
 	}
 
-	rec, err := s.Write(datastore.MemoryRecord{ID: id, Scope: scope, Content: content})
+	rec, err := s.Write(subject, datastore.MemoryRecord{ID: id, Scope: scope, Content: content})
 	if err != nil {
 		return "", err
 	}
@@ -408,6 +426,10 @@ func handleLTMBackfill(ctx context.Context, lt *LongTerm, args map[string]any) (
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
+	subject, err := actingSubject(ctx)
+	if err != nil {
+		return "", err
+	}
 	limit := ltmBackfillDefaultLimit
 	if raw, ok := args["limit"]; ok {
 		n, ok := raw.(float64)
@@ -425,7 +447,7 @@ func handleLTMBackfill(ctx context.Context, lt *LongTerm, args map[string]any) (
 		limit = ltmBackfillMaxLimit
 	}
 
-	res, err := lt.Backfill(limit)
+	res, err := lt.Backfill(subject, limit)
 	if err != nil {
 		return "", err
 	}
@@ -468,13 +490,17 @@ func handleLTMWrite(ctx context.Context, lt *LongTerm, args map[string]any) (str
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
+	subject, err := actingSubject(ctx)
+	if err != nil {
+		return "", err
+	}
 
 	id, _ := args["id"].(string)
 	if remove, _ := args["remove"].(bool); remove {
 		if id == "" {
 			return "", fmt.Errorf("ltm_write: remove requires an id")
 		}
-		if err := lt.Remove(id); err != nil {
+		if err := lt.Remove(subject, id); err != nil {
 			return "", err
 		}
 		return fmt.Sprintf("removed %s", id), nil
@@ -515,7 +541,7 @@ func handleLTMWrite(ctx context.Context, lt *LongTerm, args map[string]any) (str
 		rec.Source = raw
 	}
 
-	stored, err := lt.Write(rec)
+	stored, err := lt.Write(subject, rec)
 	if err != nil {
 		return "", err
 	}
@@ -524,6 +550,10 @@ func handleLTMWrite(ctx context.Context, lt *LongTerm, args map[string]any) (str
 
 func handleLTMSearch(ctx context.Context, lt *LongTerm, args map[string]any) (string, error) {
 	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	subject, err := actingSubject(ctx)
+	if err != nil {
 		return "", err
 	}
 
@@ -566,7 +596,7 @@ func handleLTMSearch(ctx context.Context, lt *LongTerm, args map[string]any) (st
 		limit = ltmSearchMaxLimit
 	}
 
-	recs, err := lt.Search(q)
+	recs, err := lt.Search(subject, q)
 	if err != nil {
 		return "", err
 	}
@@ -581,11 +611,15 @@ func handleLTMRead(ctx context.Context, lt *LongTerm, args map[string]any) (stri
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
+	subject, err := actingSubject(ctx)
+	if err != nil {
+		return "", err
+	}
 	id, _ := args["id"].(string)
 	if strings.TrimSpace(id) == "" {
 		return "", fmt.Errorf("ltm_read: id is required")
 	}
-	rec, err := lt.Read(id)
+	rec, err := lt.Read(subject, id)
 	if err != nil {
 		return "", err
 	}
@@ -607,6 +641,10 @@ func handleLTMRead(ctx context.Context, lt *LongTerm, args map[string]any) (stri
 
 func handleLTMPrune(ctx context.Context, lt *LongTerm, args map[string]any) (string, error) {
 	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	subject, err := actingSubject(ctx)
+	if err != nil {
 		return "", err
 	}
 	var f PruneFilter
@@ -643,7 +681,7 @@ func handleLTMPrune(ctx context.Context, lt *LongTerm, args map[string]any) (str
 		}
 	}
 
-	removed, err := lt.Prune(f)
+	removed, err := lt.Prune(subject, f)
 	if err != nil {
 		return "", err
 	}

@@ -9,8 +9,19 @@ import (
 	"github.com/flintwillow-software/opennavi/datastore"
 	"github.com/flintwillow-software/opennavi/datastore/inmem"
 	"github.com/flintwillow-software/opennavi/principal"
+	"github.com/flintwillow-software/opennavi/thought"
 	"github.com/flintwillow-software/opennavi/tool"
 )
+
+// naviSubject is the test service's own service principal: the navi-wide
+// common bucket, navi:navi.
+var naviSubject = principal.MustParse("navi:navi")
+
+// ctxAs returns a per-thought context carrying the acting subject, as the
+// runtime's BaseCtx does (ADR 0053 decision 2).
+func ctxAs(subject principal.Ref) context.Context {
+	return thought.WithOrigin(context.Background(), subject)
+}
 
 // newService builds a service over a fresh in-memory backend whose writes are
 // applied inline, so tests can inspect the sink without a writer.
@@ -30,7 +41,7 @@ func newService(t *testing.T) (*Service, *inmem.Backend) {
 
 func TestInjectIsEmptyWhenNothingKept(t *testing.T) {
 	svc, _ := newService(t)
-	if got := svc.Inject(); got != "" {
+	if got := svc.Inject(naviSubject); got != "" {
 		t.Fatalf("empty memory must inject nothing, got %q", got)
 	}
 }
@@ -53,7 +64,7 @@ func TestHydrateAtConstruction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if block := svc.Inject(); !strings.Contains(block, "prefers terse answers") {
+	if block := svc.Inject(naviSubject); !strings.Contains(block, "prefers terse answers") {
 		t.Fatalf("hydrated note missing from injection: %q", block)
 	}
 }
@@ -61,14 +72,14 @@ func TestHydrateAtConstruction(t *testing.T) {
 func TestWriteIsVisibleImmediatelyAndPersisted(t *testing.T) {
 	svc, backend := newService(t)
 
-	rec, err := svc.Write(datastore.MemoryRecord{Scope: datastore.ScopeSession, Content: "step 1 done"})
+	rec, err := svc.Write(naviSubject, datastore.MemoryRecord{Scope: datastore.ScopeSession, Content: "step 1 done"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if rec.ID == "" {
 		t.Fatal("write must assign an id")
 	}
-	if block := svc.Inject(); !strings.Contains(block, "step 1 done") {
+	if block := svc.Inject(naviSubject); !strings.Contains(block, "step 1 done") {
 		t.Fatalf("write not visible in injection: %q", block)
 	}
 
@@ -83,11 +94,11 @@ func TestWriteIsVisibleImmediatelyAndPersisted(t *testing.T) {
 
 func TestWriteUpdatesExistingEntry(t *testing.T) {
 	svc, _ := newService(t)
-	rec, err := svc.Write(datastore.MemoryRecord{Scope: datastore.ScopeSession, Content: "draft"})
+	rec, err := svc.Write(naviSubject, datastore.MemoryRecord{Scope: datastore.ScopeSession, Content: "draft"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.Write(datastore.MemoryRecord{ID: rec.ID, Scope: datastore.ScopeSession, Content: "final"}); err != nil {
+	if _, err := svc.Write(naviSubject, datastore.MemoryRecord{ID: rec.ID, Scope: datastore.ScopeSession, Content: "final"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -102,37 +113,37 @@ func TestWriteUpdatesExistingEntry(t *testing.T) {
 
 func TestRemove(t *testing.T) {
 	svc, _ := newService(t)
-	rec, err := svc.Write(datastore.MemoryRecord{Scope: datastore.ScopeSession, Content: "temporary"})
+	rec, err := svc.Write(naviSubject, datastore.MemoryRecord{Scope: datastore.ScopeSession, Content: "temporary"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.Remove(rec.ID); err != nil {
+	if err := svc.Remove(naviSubject, rec.ID); err != nil {
 		t.Fatal(err)
 	}
-	if block := svc.Inject(); block != "" {
+	if block := svc.Inject(naviSubject); block != "" {
 		t.Fatalf("removed note still injected: %q", block)
 	}
-	if err := svc.Remove(rec.ID); !errors.Is(err, datastore.ErrMemoryNotFound) {
+	if err := svc.Remove(naviSubject, rec.ID); !errors.Is(err, datastore.ErrMemoryNotFound) {
 		t.Fatalf("removing again = %v, want ErrMemoryNotFound", err)
 	}
 }
 
 func TestWriteRejectsNonShortTermScope(t *testing.T) {
 	svc, _ := newService(t)
-	if _, err := svc.Write(datastore.MemoryRecord{Scope: datastore.ScopeMemories, Content: "archive"}); err == nil {
+	if _, err := svc.Write(naviSubject, datastore.MemoryRecord{Scope: datastore.ScopeMemories, Content: "archive"}); err == nil {
 		t.Fatal("archived memory is long-term, not short-term; Write must reject it")
 	}
 }
 
 func TestInjectSeparatesScopes(t *testing.T) {
 	svc, _ := newService(t)
-	if _, err := svc.Write(datastore.MemoryRecord{Scope: datastore.ScopeUser, Content: "about the human"}); err != nil {
+	if _, err := svc.Write(naviSubject, datastore.MemoryRecord{Scope: datastore.ScopeUser, Content: "about the human"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.Write(datastore.MemoryRecord{Scope: datastore.ScopeSession, Content: "about the task"}); err != nil {
+	if _, err := svc.Write(naviSubject, datastore.MemoryRecord{Scope: datastore.ScopeSession, Content: "about the task"}); err != nil {
 		t.Fatal(err)
 	}
-	block := svc.Inject()
+	block := svc.Inject(naviSubject)
 	userAt := strings.Index(block, "### user")
 	sessionAt := strings.Index(block, "### session")
 	if userAt < 0 || sessionAt < 0 {
@@ -236,7 +247,7 @@ func TestSTMToolSurfaceWrite(t *testing.T) {
 	}
 	write := toolNamed(t, tools, "stm_write")
 
-	out, err := write.Handler(context.Background(), map[string]any{
+	out, err := write.Handler(ctxAs(naviSubject), map[string]any{
 		"content": "remember this",
 		"scope":   "session",
 	})
@@ -246,20 +257,20 @@ func TestSTMToolSurfaceWrite(t *testing.T) {
 	if !strings.Contains(out, "remembered") {
 		t.Fatalf("handler output = %q", out)
 	}
-	if block := svc.Inject(); !strings.Contains(block, "remember this") {
+	if block := svc.Inject(naviSubject); !strings.Contains(block, "remember this") {
 		t.Fatalf("tool write not visible: %q", block)
 	}
 
 	// The tool removes by id, and rejects a remove without one.
 	records := svc.Records()
-	if _, err := write.Handler(context.Background(), map[string]any{"remove": true, "id": records[0].ID}); err != nil {
+	if _, err := write.Handler(ctxAs(naviSubject), map[string]any{"remove": true, "id": records[0].ID}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := write.Handler(context.Background(), map[string]any{"remove": true}); err == nil {
+	if _, err := write.Handler(ctxAs(naviSubject), map[string]any{"remove": true}); err == nil {
 		t.Fatal("remove without an id must fail")
 	}
 	// And rejects a write with no content.
-	if _, err := write.Handler(context.Background(), map[string]any{"content": "  "}); err == nil {
+	if _, err := write.Handler(ctxAs(naviSubject), map[string]any{"content": "  "}); err == nil {
 		t.Fatal("empty content must fail")
 	}
 }
@@ -340,14 +351,14 @@ func TestOnChangeReportsPersistedMutations(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rec, err := svc.Write(datastore.MemoryRecord{Scope: datastore.ScopeSession, Content: "first"})
+	rec, err := svc.Write(naviSubject, datastore.MemoryRecord{Scope: datastore.ScopeSession, Content: "first"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.Write(datastore.MemoryRecord{ID: rec.ID, Scope: datastore.ScopeSession, Content: "second"}); err != nil {
+	if _, err := svc.Write(naviSubject, datastore.MemoryRecord{ID: rec.ID, Scope: datastore.ScopeSession, Content: "second"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.Remove(rec.ID); err != nil {
+	if err := svc.Remove(naviSubject, rec.ID); err != nil {
 		t.Fatal(err)
 	}
 

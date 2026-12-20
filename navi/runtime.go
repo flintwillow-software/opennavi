@@ -203,6 +203,10 @@ func (n *Navi) assembleMemory() error {
 		return fmt.Errorf("%w: short-term memory requires a datastore, but no candidate is bound", ErrInvalid)
 	}
 
+	// The navi's own service principal is the navi-wide common bucket (ADR 0053
+	// decision 3): readable by every thought, writable only by navi-originated
+	// ones. Each memory call supplies its own acting subject; this one is the
+	// common partition both tiers fall back to.
 	subject, err := principal.New(principal.KindNavi, n.name)
 	if err != nil {
 		return fmt.Errorf("navi: short-term memory subject: %w", err)

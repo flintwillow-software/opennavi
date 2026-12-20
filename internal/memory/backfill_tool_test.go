@@ -1,7 +1,6 @@
 package memory
 
 import (
-	"context"
 	"encoding/json"
 	"testing"
 
@@ -39,7 +38,7 @@ func backfillArchive(t *testing.T) tool.Tool {
 // from "there is more" without a second call.
 func TestBackfillToolReportsProgress(t *testing.T) {
 	tl := backfillArchive(t)
-	out, err := tl.Handler(context.Background(), map[string]any{})
+	out, err := tl.Handler(ctxAs(testSubject), map[string]any{})
 	if err != nil {
 		t.Fatalf("ltm_backfill: %v", err)
 	}
@@ -71,11 +70,11 @@ func TestBackfillToolReportsProgress(t *testing.T) {
 func TestBackfillToolEnforcesTheLimit(t *testing.T) {
 	tl := backfillArchive(t)
 	// A request beyond the cap is honoured at the cap rather than refused.
-	if _, err := tl.Handler(context.Background(), map[string]any{"limit": float64(1e9)}); err != nil {
+	if _, err := tl.Handler(ctxAs(testSubject), map[string]any{"limit": float64(1e9)}); err != nil {
 		t.Fatalf("an over-cap limit must be clamped, not refused: %v", err)
 	}
 	// A non-positive limit selects the default.
-	if _, err := tl.Handler(context.Background(), map[string]any{"limit": float64(0)}); err != nil {
+	if _, err := tl.Handler(ctxAs(testSubject), map[string]any{"limit": float64(0)}); err != nil {
 		t.Fatalf("a zero limit must select the default: %v", err)
 	}
 }
@@ -83,7 +82,7 @@ func TestBackfillToolEnforcesTheLimit(t *testing.T) {
 // TestBackfillToolRejectsANonIntegerLimit.
 func TestBackfillToolRejectsANonIntegerLimit(t *testing.T) {
 	tl := backfillArchive(t)
-	if _, err := tl.Handler(context.Background(), map[string]any{"limit": "twenty"}); err == nil {
+	if _, err := tl.Handler(ctxAs(testSubject), map[string]any{"limit": "twenty"}); err == nil {
 		t.Fatal("a non-integer limit must be refused")
 	}
 }
@@ -100,7 +99,7 @@ func TestBackfillToolWithoutAnEmbedderIsAnError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = toolNamed(t, tools, "ltm_backfill").Handler(context.Background(), map[string]any{})
+	_, err = toolNamed(t, tools, "ltm_backfill").Handler(ctxAs(testSubject), map[string]any{})
 	if err == nil {
 		t.Fatal("backfill without an embedder must be an error")
 	}

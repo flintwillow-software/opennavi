@@ -215,8 +215,9 @@ type Type struct {
 
 // Scope is a type's row-level scoping rule (ADR 0025 decision 3, ADR 0028).
 // It is closed and referential — it names a field the type already declares —
-// and the one rule is "that field equals the acting principal's reference",
-// so there is no expression language (ADR 0017).
+// and the rule is "that field equals the acting principal's reference", with
+// an optional closed list of shared values readable by every actor (ADR 0053
+// decision 5), so there is no expression language (ADR 0017).
 //
 // A scope NARROWS: the surface ANDs it with the caller's query, so a caller may
 // narrow further but can never widen, and the provider applies the result. A
@@ -227,6 +228,13 @@ type Scope struct {
 	// is the principal's reference ("user:alice"), so a type exposes the field
 	// it is scoped on.
 	Field string `json:"field"`
+	// Shared lists literal values the scoped field may ALSO hold for a row to
+	// be readable by every actor (ADR 0053 decision 5: a memory partition
+	// shared as the navi-wide common bucket is readable by every principal).
+	// It is closed and referential like Field — a declared list of values, not
+	// an expression language — and widens the one rule from "equals the acting
+	// principal" to "equals the acting principal OR a declared shared value".
+	Shared []string `json:"shared,omitempty"`
 }
 
 // Field returns the named field descriptor.
@@ -295,6 +303,11 @@ func (t Type) Validate() error {
 		}
 		if !fields[t.Scope.Field] {
 			return fmt.Errorf("object: type %q: scope field %q is not a declared field", t.Name, t.Scope.Field)
+		}
+		for _, v := range t.Scope.Shared {
+			if strings.TrimSpace(v) == "" {
+				return fmt.Errorf("object: type %q: scope shared value must not be empty", t.Name)
+			}
 		}
 	}
 	details := map[string]bool{}

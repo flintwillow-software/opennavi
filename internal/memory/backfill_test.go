@@ -67,7 +67,7 @@ func TestBackfillEmbedsEntriesWithNoVector(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	res, err := lt.Backfill(10)
+	res, err := lt.Backfill(testSubject, 10)
 	if err != nil {
 		t.Fatalf("Backfill: %v", err)
 	}
@@ -98,7 +98,7 @@ func TestBackfillRespectsTheLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	res, err := lt.Backfill(2)
+	res, err := lt.Backfill(testSubject, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,13 +126,13 @@ func TestBackfillSkipsEntriesThatAlreadyHaveAVector(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := lt.Backfill(10); err != nil {
+	if _, err := lt.Backfill(testSubject, 10); err != nil {
 		t.Fatal(err)
 	}
 	if emb.calls != 2 {
 		t.Fatalf("first call embedded %d, want 2", emb.calls)
 	}
-	res, err := lt.Backfill(10)
+	res, err := lt.Backfill(testSubject, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -162,7 +162,7 @@ func TestBackfillContinuesPastAFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	res, err := lt.Backfill(10)
+	res, err := lt.Backfill(testSubject, 10)
 	if err != nil {
 		t.Fatalf("a per-entry failure must not fail the batch: %v", err)
 	}
@@ -204,7 +204,7 @@ func TestBackfillRequiresBothHalves(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := lt.Backfill(10); err == nil {
+	if _, err := lt.Backfill(testSubject, 10); err == nil {
 		t.Fatal("backfill without an embedder or vector store must be an error")
 	}
 }
@@ -218,7 +218,7 @@ func TestBackfillRequiresAPositiveLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := lt.Backfill(0); err == nil {
+	if _, err := lt.Backfill(testSubject, 0); err == nil {
 		t.Fatal("a non-positive limit must be refused")
 	}
 }
@@ -231,7 +231,7 @@ func TestBackfillOnAnEmptyArchive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, err := lt.Backfill(10)
+	res, err := lt.Backfill(testSubject, 10)
 	if err != nil {
 		t.Fatalf("empty archive: %v", err)
 	}
@@ -261,11 +261,11 @@ func TestBackfillMakesEntriesSemanticallySearchable(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if res, err := lt.Backfill(10); err != nil || len(res.Embedded) != 1 {
+	if res, err := lt.Backfill(testSubject, 10); err != nil || len(res.Embedded) != 1 {
 		t.Fatalf("backfill = %+v, %v; want 1 embedded", res, err)
 	}
 	// The entry now has a vector, so the vector path can rank it.
-	recs, err := lt.Search(SearchQuery{})
+	recs, err := lt.Search(testSubject, SearchQuery{})
 	if err != nil {
 		t.Fatal(err)
 	}

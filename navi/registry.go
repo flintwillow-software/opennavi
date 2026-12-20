@@ -131,9 +131,15 @@ func (n *Navi) bindOptions(t *thought.Thought) (bridge.Options, error) {
 	}
 
 	allowed := intersectAllowed(requested, n.Permissions.AllowTools, n.Permissions.DenyTools)
+	// The per-thought context carries both the thought id and the acting
+	// subject (ADR 0053 decision 2): memory handlers read the subject from it
+	// and never from a tool argument, so the resolved principal is the same
+	// one the call is authorized as (originActor).
+	baseCtx := thought.WithThoughtID(context.Background(), t.ID)
+	baseCtx = thought.WithOrigin(baseCtx, n.actingSubject(t))
 	opts := bridge.Options{
 		Policy:  bridge.Policy{Allowed: allowed, Blocked: blocked},
-		BaseCtx: thought.WithThoughtID(context.Background(), t.ID),
+		BaseCtx: baseCtx,
 	}
 	if maxAccess != tool.AccessExecute {
 		for lvl := tool.AccessReadOnly; lvl <= maxAccess; lvl++ {

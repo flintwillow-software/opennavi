@@ -9,6 +9,7 @@ import (
 
 	"github.com/flintwillow-software/opennavi/datastore"
 	"github.com/flintwillow-software/opennavi/object"
+	"github.com/flintwillow-software/opennavi/principal"
 	"github.com/flintwillow-software/opennavi/thought"
 )
 
@@ -48,7 +49,7 @@ func (n *Navi) builtinTypes() []TypeRegistration {
 	regs := []TypeRegistration{
 		{Type: thoughtType(), Provider: thoughts, Act: thoughts.act},
 		{Type: entryType(), Provider: entryProvider{}},
-		{Type: memoryType(), Provider: &memoryProvider{n: n}},
+		{Type: memoryType(n), Provider: &memoryProvider{n: n}},
 		{Type: trustEventType(), Provider: trustEventProvider{n: n}},
 	}
 	// The peer roster is exposed only when peers are declared: a navi with no
@@ -284,11 +285,21 @@ func entryObject(e datastore.Entry, thoughtID string) object.Object {
 
 // ── memory ──────────────────────────────────────────────────────────────
 
-func memoryType() object.Type {
+// memoryType declares the memory aggregate's row scope (ADR 0053 decision 5):
+// a principal sees its own partition and the navi-wide common bucket, and no
+// other principal's partition. The readable set is expressed as the declared
+// scope field plus the navi's own service principal as a shared value (ADR
+// 0028's rule widened by object.Scope.Shared).
+func memoryType(n *Navi) object.Type {
+	scope := &object.Scope{Field: "subject"}
+	if ref := n.serviceRef(); !ref.IsZero() {
+		scope.Shared = []string{ref.String()}
+	}
 	return object.Type{
 		Name:  TypeMemory,
 		Label: "Memory",
 		ID:    "id",
+		Scope: scope,
 		Fields: []object.Field{
 			{Name: "id", Label: "ID", Kind: object.KindString},
 			{Name: "scope", Label: "Scope", Kind: object.KindEnum,
@@ -315,7 +326,7 @@ func memoryType() object.Type {
 type memoryProvider struct{ n *Navi }
 
 func (p *memoryProvider) List(q object.Query) ([]object.Object, string, error) {
-	recs, err := p.recall()
+	recs, err := p.recall(q)
 	if err != nil {
 		return nil, "", err
 	}
@@ -329,7 +340,13 @@ func (p *memoryProvider) List(q object.Query) ([]object.Object, string, error) {
 }
 
 func (p *memoryProvider) Get(id string) (object.Object, error) {
-	recs, err := p.recall()
+	// The provider fetches the one row by id; the surface's declared row scope
+	// is the backstop that reports a row out of reach as ABSENT (ADR 0028
+	// decision 5, ADR 0053 decision 5).
+	recs, err := p.n.Datastores.Handle().Memory().Recall(datastore.RecallQuery{ID: id})
+	if errors.Is(err, datastore.ErrUnbound) {
+		return object.Object{}, object.ErrNotFound
+	}
 	if err != nil {
 		return object.Object{}, err
 	}
@@ -345,12 +362,83 @@ func (p *memoryProvider) Detail(string, string, object.Query) ([]object.Object, 
 	return nil, "", object.ErrUnknownDetail
 }
 
-func (p *memoryProvider) recall() ([]datastore.MemoryRecord, error) {
-	recs, err := p.n.Datastores.Handle().Memory().Recall(datastore.RecallQuery{})
-	if errors.Is(err, datastore.ErrUnbound) {
+// recall reads the records the query's subject filter admits. The surface
+// ANDs the declared row scope into q.Filter (ADR 0028 decision 2), so the
+// provider queries only the readable partitions — own plus navi-wide — rather
+// than the whole table; a filter naming no readable subject fails closed.
+func (p *memoryProvider) recall(q object.Query) ([]datastore.MemoryRecord, error) {
+	m := p.n.Datastores.Handle().Memory()
+	subjects, constrained := filterSubjects(q.Filter)
+	if constrained && len(subjects) == 0 {
 		return nil, nil
 	}
-	return recs, err
+	if len(subjects) == 0 {
+		recs, err := m.Recall(datastore.RecallQuery{})
+		if errors.Is(err, datastore.ErrUnbound) {
+			return nil, nil
+		}
+		return recs, err
+	}
+	var out []datastore.MemoryRecord
+	for _, subject := range subjects {
+		recs, err := m.Recall(datastore.RecallQuery{Subject: subject})
+		if errors.Is(err, datastore.ErrUnbound) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, recs...)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Importance != out[j].Importance {
+			return out[i].Importance > out[j].Importance
+		}
+		return out[i].UpdatedAt.After(out[j].UpdatedAt)
+	})
+	return out, nil
+}
+
+// filterSubjects extracts the subject constraint from a query filter: a string
+// value, a list, or an `$in` map. The second result reports whether a subject
+// constraint was present at all, so an unreadable one fails closed rather than
+// falling back to "every record".
+func filterSubjects(filter map[string]any) ([]principal.Ref, bool) {
+	raw, ok := filter["subject"]
+	if !ok {
+		return nil, false
+	}
+	var values []string
+	switch v := raw.(type) {
+	case string:
+		values = []string{v}
+	case []string:
+		values = v
+	case []any:
+		for _, item := range v {
+			if s, ok := item.(string); ok {
+				values = append(values, s)
+			}
+		}
+	case map[string]any:
+		if in, ok := v["$in"]; ok {
+			return filterSubjects(map[string]any{"subject": in})
+		}
+		return nil, true
+	default:
+		return nil, true
+	}
+	out := make([]principal.Ref, 0, len(values))
+	seen := map[principal.Ref]bool{}
+	for _, s := range values {
+		ref, err := principal.ParseLegacy(s)
+		if err != nil || seen[ref] {
+			continue
+		}
+		seen[ref] = true
+		out = append(out, ref)
+	}
+	return out, true
 }
 
 func memoryObject(r datastore.MemoryRecord) object.Object {

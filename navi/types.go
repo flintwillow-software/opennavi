@@ -310,12 +310,25 @@ func (s *objectSurface) Notify() <-chan struct{} {
 }
 
 // scopeFilter returns the filter a type's declared scope adds for an actor, or
-// nil when the type is not row-scoped (ADR 0025 decision 3).
+// nil when the type is not row-scoped (ADR 0025 decision 3). The readable set
+// is the actor's own reference plus any shared values the type declares (ADR
+// 0053 decision 5): expressed as an `$in` list, which providers already honour
+// (ADR 0028 decision 3).
 func scopeFilter(t object.Type, actor portal.Actor) map[string]any {
 	if t.Scope == nil || actor.IsZero() {
 		return nil
 	}
-	return map[string]any{t.Scope.Field: actor.Who.String()}
+	values := []any{actor.Who.String()}
+	for _, shared := range t.Scope.Shared {
+		if shared == "" || shared == actor.Who.String() {
+			continue
+		}
+		values = append(values, shared)
+	}
+	if len(values) == 1 {
+		return map[string]any{t.Scope.Field: values[0]}
+	}
+	return map[string]any{t.Scope.Field: map[string]any{"$in": values}}
 }
 
 // andFilter merges a scope filter into a caller's filter. The scope wins a
@@ -339,7 +352,9 @@ func andFilter(caller, scope map[string]any) map[string]any {
 
 // scopeAllows reports whether one object passes the type's scope for the
 // surface's actor. A scoped type with no verified actor is refused (fail
-// closed); a type with no scope allows every object.
+// closed); a type with no scope allows every object. The readable set is the
+// actor's own reference plus any shared values the type declares (ADR 0053
+// decision 5).
 func (s *objectSurface) scopeAllows(t object.Type, o object.Object) bool {
 	if t.Scope == nil {
 		return true
@@ -347,7 +362,16 @@ func (s *objectSurface) scopeAllows(t object.Type, o object.Object) bool {
 	if s.actor.IsZero() {
 		return false
 	}
-	return fmt.Sprint(o.Fields[t.Scope.Field]) == s.actor.Who.String()
+	got := fmt.Sprint(o.Fields[t.Scope.Field])
+	if got == s.actor.Who.String() {
+		return true
+	}
+	for _, shared := range t.Scope.Shared {
+		if shared != "" && got == shared {
+			return true
+		}
+	}
+	return false
 }
 
 // filterObjects applies a declared query filter to objects before paging:

@@ -45,12 +45,12 @@ func newBudgetedService(t *testing.T, budgets map[datastore.Scope]int) (*Service
 func TestWriteRefusedOverBudget(t *testing.T) {
 	svc, _ := newBudgetedService(t, map[datastore.Scope]int{datastore.ScopeSession: 5})
 
-	if _, err := svc.Write(datastore.MemoryRecord{Scope: datastore.ScopeSession, Content: "one two three"}); err != nil {
+	if _, err := svc.Write(naviSubject, datastore.MemoryRecord{Scope: datastore.ScopeSession, Content: "one two three"}); err != nil {
 		t.Fatalf("write within budget: %v", err)
 	}
 
 	// 3 + 3 = 6 > 5: refused.
-	_, err := svc.Write(datastore.MemoryRecord{Scope: datastore.ScopeSession, Content: "four five six"})
+	_, err := svc.Write(naviSubject, datastore.MemoryRecord{Scope: datastore.ScopeSession, Content: "four five six"})
 	if err == nil {
 		t.Fatal("write over budget must be refused")
 	}
@@ -75,7 +75,7 @@ func TestWriteRefusedOverBudget(t *testing.T) {
 // a write that lands exactly on the budget is allowed.
 func TestWriteAtBudgetAllowed(t *testing.T) {
 	svc, _ := newBudgetedService(t, map[datastore.Scope]int{datastore.ScopeSession: 4})
-	if _, err := svc.Write(datastore.MemoryRecord{Scope: datastore.ScopeSession, Content: "one two three four"}); err != nil {
+	if _, err := svc.Write(naviSubject, datastore.MemoryRecord{Scope: datastore.ScopeSession, Content: "one two three four"}); err != nil {
 		t.Fatalf("write exactly at budget must be allowed: %v", err)
 	}
 }
@@ -84,18 +84,18 @@ func TestWriteAtBudgetAllowed(t *testing.T) {
 // transitions are never gated, so a navi over budget can always recover.
 func TestRemovalsNeverGated(t *testing.T) {
 	svc, _ := newBudgetedService(t, map[datastore.Scope]int{datastore.ScopeSession: 5})
-	rec, err := svc.Write(datastore.MemoryRecord{Scope: datastore.ScopeSession, Content: "one two three"})
+	rec, err := svc.Write(naviSubject, datastore.MemoryRecord{Scope: datastore.ScopeSession, Content: "one two three"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.Write(datastore.MemoryRecord{Scope: datastore.ScopeSession, Content: "four five six"}); err == nil {
+	if _, err := svc.Write(naviSubject, datastore.MemoryRecord{Scope: datastore.ScopeSession, Content: "four five six"}); err == nil {
 		t.Fatal("expected refusal while over budget")
 	}
 	// Removing is always allowed, and re-opens the budget.
-	if err := svc.Remove(rec.ID); err != nil {
+	if err := svc.Remove(naviSubject, rec.ID); err != nil {
 		t.Fatalf("remove must never be gated: %v", err)
 	}
-	if _, err := svc.Write(datastore.MemoryRecord{Scope: datastore.ScopeSession, Content: "four five six"}); err != nil {
+	if _, err := svc.Write(naviSubject, datastore.MemoryRecord{Scope: datastore.ScopeSession, Content: "four five six"}); err != nil {
 		t.Fatalf("write after removing must be allowed: %v", err)
 	}
 }
@@ -107,14 +107,14 @@ func TestBudgetsArePerScope(t *testing.T) {
 		datastore.ScopeSession: 3,
 		datastore.ScopeUser:    3,
 	})
-	if _, err := svc.Write(datastore.MemoryRecord{Scope: datastore.ScopeSession, Content: "one two three"}); err != nil {
+	if _, err := svc.Write(naviSubject, datastore.MemoryRecord{Scope: datastore.ScopeSession, Content: "one two three"}); err != nil {
 		t.Fatal(err)
 	}
 	// Session is full, but user is untouched and still writable.
-	if _, err := svc.Write(datastore.MemoryRecord{Scope: datastore.ScopeUser, Content: "one two three"}); err != nil {
+	if _, err := svc.Write(naviSubject, datastore.MemoryRecord{Scope: datastore.ScopeUser, Content: "one two three"}); err != nil {
 		t.Fatalf("user scope must have its own budget: %v", err)
 	}
-	if _, err := svc.Write(datastore.MemoryRecord{Scope: datastore.ScopeSession, Content: "four"}); err == nil {
+	if _, err := svc.Write(naviSubject, datastore.MemoryRecord{Scope: datastore.ScopeSession, Content: "four"}); err == nil {
 		t.Fatal("session scope must still be full")
 	}
 }
@@ -123,16 +123,16 @@ func TestBudgetsArePerScope(t *testing.T) {
 // for the text it already occupies — only growth counts.
 func TestReplacementMeasuredAsDelta(t *testing.T) {
 	svc, _ := newBudgetedService(t, map[datastore.Scope]int{datastore.ScopeSession: 4})
-	rec, err := svc.Write(datastore.MemoryRecord{Scope: datastore.ScopeSession, Content: "one two three"})
+	rec, err := svc.Write(naviSubject, datastore.MemoryRecord{Scope: datastore.ScopeSession, Content: "one two three"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	// Replacing 3 words with 4 is a delta of 1; used (3) + 1 = 4 <= 4: allowed.
-	if _, err := svc.Write(datastore.MemoryRecord{ID: rec.ID, Scope: datastore.ScopeSession, Content: "one two three four"}); err != nil {
+	if _, err := svc.Write(naviSubject, datastore.MemoryRecord{ID: rec.ID, Scope: datastore.ScopeSession, Content: "one two three four"}); err != nil {
 		t.Fatalf("in-place growth within budget must be allowed: %v", err)
 	}
 	// Replacing 4 with 5 is a delta of 1; used (4) + 1 = 5 > 4: refused.
-	if _, err := svc.Write(datastore.MemoryRecord{ID: rec.ID, Scope: datastore.ScopeSession, Content: "one two three four five"}); err == nil {
+	if _, err := svc.Write(naviSubject, datastore.MemoryRecord{ID: rec.ID, Scope: datastore.ScopeSession, Content: "one two three four five"}); err == nil {
 		t.Fatal("in-place growth over budget must be refused")
 	}
 }
@@ -141,11 +141,11 @@ func TestReplacementMeasuredAsDelta(t *testing.T) {
 // scope is never refused, even at the limit.
 func TestShrinkingReplacementAlwaysAllowed(t *testing.T) {
 	svc, _ := newBudgetedService(t, map[datastore.Scope]int{datastore.ScopeSession: 3})
-	rec, err := svc.Write(datastore.MemoryRecord{Scope: datastore.ScopeSession, Content: "one two three"})
+	rec, err := svc.Write(naviSubject, datastore.MemoryRecord{Scope: datastore.ScopeSession, Content: "one two three"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.Write(datastore.MemoryRecord{ID: rec.ID, Scope: datastore.ScopeSession, Content: "one"}); err != nil {
+	if _, err := svc.Write(naviSubject, datastore.MemoryRecord{ID: rec.ID, Scope: datastore.ScopeSession, Content: "one"}); err != nil {
 		t.Fatalf("shrinking replacement must be allowed: %v", err)
 	}
 }
@@ -153,7 +153,7 @@ func TestShrinkingReplacementAlwaysAllowed(t *testing.T) {
 // TestOverBudgetHookOnRefusedWrite is ADR 0039 decision 4: a refused write
 // tells the runtime so it can schedule a cleanup.
 func TestOverBudgetHookOnRefusedWrite(t *testing.T) {
-	var got []datastore.Scope
+	var got []Partition
 	backend := inmem.New()
 	svc, err := New(Config{
 		Memory:  backend.Memory(),
@@ -161,18 +161,18 @@ func TestOverBudgetHookOnRefusedWrite(t *testing.T) {
 		Subject: principal.MustParse("navi:navi"),
 		Budgets: map[datastore.Scope]int{datastore.ScopeSession: 2},
 		Counter: wordCounter{},
-		OnOverBudget: func(s datastore.Scope) {
-			got = append(got, s)
+		OnOverBudget: func(p Partition) {
+			got = append(got, p)
 		},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.Write(datastore.MemoryRecord{Scope: datastore.ScopeSession, Content: "one two three"}); err == nil {
+	if _, err := svc.Write(naviSubject, datastore.MemoryRecord{Scope: datastore.ScopeSession, Content: "one two three"}); err == nil {
 		t.Fatal("expected refusal")
 	}
-	if len(got) != 1 || got[0] != datastore.ScopeSession {
-		t.Fatalf("over-budget hook = %v, want [session]", got)
+	if len(got) != 1 || got[0] != (Partition{Scope: datastore.ScopeSession, Subject: naviSubject}) {
+		t.Fatalf("over-budget hook = %v, want [{session navi:navi}]", got)
 	}
 }
 
@@ -188,30 +188,30 @@ func TestOverBudgetHookOnHydrate(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	var got []datastore.Scope
+	var got []Partition
 	_, err := New(Config{
 		Memory:       backend.Memory(),
 		Submit:       func(w datastore.Write) { _ = w.Apply(backend) },
 		Subject:      principal.MustParse("navi:navi"),
 		Budgets:      map[datastore.Scope]int{datastore.ScopeSession: 2},
 		Counter:      wordCounter{},
-		OnOverBudget: func(s datastore.Scope) { got = append(got, s) },
+		OnOverBudget: func(p Partition) { got = append(got, p) },
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 1 || got[0] != datastore.ScopeSession {
-		t.Fatalf("hydrate over-budget hook = %v, want [session]", got)
+	if len(got) != 1 || got[0] != (Partition{Scope: datastore.ScopeSession, Subject: naviSubject}) {
+		t.Fatalf("hydrate over-budget hook = %v, want [{session navi:navi}]", got)
 	}
 }
 
 // TestUsageReportsFullness is ADR 0039 decision 4's "how full am I" affordance.
 func TestUsageReportsFullness(t *testing.T) {
 	svc, _ := newBudgetedService(t, map[datastore.Scope]int{datastore.ScopeSession: 10})
-	if _, err := svc.Write(datastore.MemoryRecord{Scope: datastore.ScopeSession, Content: "one two three"}); err != nil {
+	if _, err := svc.Write(naviSubject, datastore.MemoryRecord{Scope: datastore.ScopeSession, Content: "one two three"}); err != nil {
 		t.Fatal(err)
 	}
-	used, budget := svc.Usage(datastore.ScopeSession)
+	used, budget := svc.Usage(datastore.ScopeSession, naviSubject)
 	if used != 3 || budget != 10 {
 		t.Fatalf("usage = (%d, %d), want (3, 10)", used, budget)
 	}
@@ -221,7 +221,7 @@ func TestUsageReportsFullness(t *testing.T) {
 // a bound rather than an unbounded tier.
 func TestDefaultBudgetWhenNoneDeclared(t *testing.T) {
 	svc, _ := newBudgetedService(t, nil)
-	_, budget := svc.Usage(datastore.ScopeSession)
+	_, budget := svc.Usage(datastore.ScopeSession, naviSubject)
 	if budget != DefaultShortTermMemoryBudget {
 		t.Fatalf("budget = %d, want default %d", budget, DefaultShortTermMemoryBudget)
 	}
@@ -241,11 +241,11 @@ func TestHeuristicFallbackWithoutCounter(t *testing.T) {
 		t.Fatal(err)
 	}
 	// ~4 runes per token: 16 chars is 4 tokens, which fits.
-	if _, err := svc.Write(datastore.MemoryRecord{Scope: datastore.ScopeSession, Content: "0123456789abcdef"}); err != nil {
+	if _, err := svc.Write(naviSubject, datastore.MemoryRecord{Scope: datastore.ScopeSession, Content: "0123456789abcdef"}); err != nil {
 		t.Fatalf("heuristic fallback must count: %v", err)
 	}
 	// Another 4 tokens overflows.
-	if _, err := svc.Write(datastore.MemoryRecord{Scope: datastore.ScopeSession, Content: "0123456789abcdef"}); err == nil {
+	if _, err := svc.Write(naviSubject, datastore.MemoryRecord{Scope: datastore.ScopeSession, Content: "0123456789abcdef"}); err == nil {
 		t.Fatal("heuristic fallback must enforce the bound")
 	}
 }
