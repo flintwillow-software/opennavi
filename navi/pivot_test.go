@@ -57,6 +57,33 @@ func requestText(mock *llm.MockProvider) string {
 	return b.String()
 }
 
+// waitMemoryContains polls the backend's short-term memory until a record
+// whose content contains want is persisted, or the budget expires, returning
+// the last snapshot it saw. Memory writes stage on the datastore's ordered
+// writer, so a read taken the instant a thought completes can miss a record
+// the writer has not drained yet (NAVI-678).
+func waitMemoryContains(t *testing.T, backend datastore.Backend, want string, budget time.Duration) ([]datastore.MemoryRecord, bool) {
+	t.Helper()
+	deadline := time.Now().Add(budget)
+	var last []datastore.MemoryRecord
+	for {
+		records, err := backend.Memory().Recall(datastore.RecallQuery{})
+		if err != nil {
+			t.Fatalf("recall short-term memory: %v", err)
+		}
+		last = records
+		for _, r := range records {
+			if strings.Contains(r.Content, want) {
+				return records, true
+			}
+		}
+		if !time.Now().Before(deadline) {
+			return last, false
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 // TestRunningThoughtPivotsThroughTheToolSurface is the pivot's end-to-end
 // gate: one thought discovers new information mid-run and pivots through the
 // real registry and queue.
@@ -92,9 +119,10 @@ func TestRunningThoughtPivotsThroughTheToolSurface(t *testing.T) {
 	}
 	addThoughtsTools(t, n)
 
-	cancel, done := startServing(t, n)
-	defer stopServing(t, cancel, done)
-
+	// Queue the whole graph before anything serves. t1 answers as fast as
+	// the mock allows and its pivot deletes t3; if t2 — which depends on t3 —
+	// is still being enqueued on the test goroutine when that delete lands,
+	// its edge is rejected as an unknown dependency (NAVI-678 flake).
 	now := time.Now().UTC()
 	enqueue := func(tk *thought.Thought) {
 		t.Helper()
@@ -109,22 +137,19 @@ func TestRunningThoughtPivotsThroughTheToolSurface(t *testing.T) {
 	enqueue(&thought.Thought{ID: "t3", Prompt: "stale side task", Priority: 3, Status: thought.ThoughtPending, CreatedAt: now, UpdatedAt: now})
 	enqueue(&thought.Thought{ID: "t2", Prompt: "old downstream step", Priority: 2, DependsOn: []string{"t1", "t3"}, Status: thought.ThoughtPending, CreatedAt: now, UpdatedAt: now})
 
+	cancel, done := startServing(t, n)
+	defer stopServing(t, cancel, done)
+
 	parent := waitStatus(t, n, "t1", "complete")
 	if parent.Result != "pivoted" {
 		t.Fatalf("parent result = %q, want the pivot's closing reply", parent.Result)
 	}
 
 	// 1. The handoff is in short-term memory, so the next thought can read it.
-	records, err := backend.Memory().Recall(datastore.RecallQuery{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	sawHandoff := false
-	for _, r := range records {
-		if strings.Contains(r.Content, handoff) {
-			sawHandoff = true
-		}
-	}
+	// stm_write stages on the ordered writer, so the persisted record can
+	// trail the thought's completion by a writer tick: wait for it rather
+	// than reading immediately (NAVI-678 flake).
+	records, sawHandoff := waitMemoryContains(t, backend, handoff, 5*time.Second)
 	if !sawHandoff {
 		t.Fatalf("the pivot wrote no stm_write handoff into short-term memory: %+v", records)
 	}
