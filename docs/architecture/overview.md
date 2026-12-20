@@ -36,6 +36,17 @@ explicit portal end completes it — closing the chat window is a no-op and no
 timer or idle sweep closes it. See [runtime.md](./runtime.md) and
 [ADR 0050](../adr/0050-foreground-thoughts.md).
 
+**The plan graph is mutable while it runs.** A thought that discovers the plan
+is wrong rewires the queue instead of cancelling the downstream thought and
+re-creating it: `thoughts_create` the new stage, then `thoughts_update` the
+downstream stage's `depends_on`, prompt or context (one entry or an
+all-or-nothing batch) — the thought keeps its id, record and transcript, and
+the queue-owned implicit creator edge survives every rewire. A graph change is
+an additive `EventGraphChanged` after unlock, plan close re-evaluates on it as
+well as on completion, and a rewire keeps no history of prior edges. See
+[runtime.md](./runtime.md) and
+[ADR 0051](../adr/0051-dynamic-thought-graph-mutation.md).
+
 ## C4 — Context
 
 ```
