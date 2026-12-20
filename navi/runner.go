@@ -464,8 +464,12 @@ func (n *Navi) workLoop(ctx context.Context) {
 func (n *Navi) runOne(ctx context.Context, t *thought.Thought) {
 	err := n.runner.Run(ctx, t)
 	if err == nil {
-		if cerr := n.Thoughts.Complete(t.ID, t.Result); cerr != nil {
-			n.log.Error("record thought completion", "thought", t.ID, "err", cerr)
+		// EndTurn is the turn-end decision (ADR 0050 decision 5): a
+		// one-shot thought completes exactly as before, while a
+		// conversation either auto-continues to pending when input
+		// arrived mid-turn or rests in awaiting_input with no slot held.
+		if cerr := n.Thoughts.EndTurn(t.ID, t.Result); cerr != nil {
+			n.log.Error("record thought turn end", "thought", t.ID, "err", cerr)
 		}
 		return
 	}
