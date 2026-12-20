@@ -51,14 +51,14 @@ func CoreThoughts() Skill {
 		Name:        "core_thoughts",
 		Description: "The thought queue is the context mechanism; defer work by queueing follow-ups; yield when preempted.",
 		AutoLoad:    true,
-		Version:     "0.3.0",
+		Version:     "0.3.1",
 		Content: `You run one bounded thought at a time, and you have no context compaction. When
 a task is larger than one thought, do not try to hold it all: finish a coherent
 unit of work, write what the next unit needs into short-term memory
 (stm_write), and queue a follow-up thought that states the next goal and
 declares which skills it should load. A large task becomes a plan of thoughts.
 Queue follow-ups deliberately — they are work, not notes. Use the thoughts_* tools
-to queue, adjust, or cancel them.
+to queue, rewire, or cancel them.
 
 ## Finish what you started, then hand over
 

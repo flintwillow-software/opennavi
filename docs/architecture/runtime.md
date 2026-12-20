@@ -110,13 +110,17 @@ Handle API exposed as `n.Thoughts`:
 | `Transcript(id, after, limit)` | Read a thought's conversation, live and historical, bounded by cursor + limit ([ADR 0011](../adr/0011-persistence-is-a-datastore-component.md)) |
 | `OnEvent(fn)` | Observe queue events (portal/connector fanout) |
 | `Pause` / `Resume` / `Cancel` / `Retry` / `BumpPriority` | Control (`Cancel` refuses a running thought — pause first — and refuses an `awaiting_input` conversation: close it instead) |
+| `Update(updates ...ThoughtUpdate)` / `UpdateDependencies(id, dependsOn)` / `InsertBetween(downstreamID, t)` | Rewire the plan graph and edit operational fields — `DependsOn`, `Priority`, `Prompt`, `Context`/`ContextAppend`, a `Metadata` merge (queue-owned `origin`/`implicit_dep` refused), and a lifecycle action (`pause`/`resume`/`cancel`/`retry`) — single or batch, candidate-graph validated, all-or-nothing under one lock ([ADR 0051](../adr/0051-dynamic-thought-graph-mutation.md)) |
 | `Complete(id, result)` / `Fail(id, detail)` | Report a thought's outcome |
 
 Semantics preserved from today's queue: priority scheduling, slot management,
 preemption, foreground reservation, crash recovery, park-with-checkpoint, and
 memory-first persistence with a dirty-set flusher. `Respond`,
-`CloseAwaiting`, and `EndTurn` live on the concrete `*thought.Queue` the navi
-holds (`n.Thoughts`); the component-facing `thought.ThoughtSystem` interface
+`CloseAwaiting`, `EndTurn`, and the graph mutations (`Update`,
+`UpdateDependencies`, `InsertBetween`) live on the concrete `*thought.Queue`
+the navi holds (`n.Thoughts`) — `ThoughtSystem` is deliberately not widened,
+so a component cannot rewire a plan and the model reaches the seam through
+`thoughts_update`; the component-facing `thought.ThoughtSystem` interface
 carries the rest, and portals reach the two conversation operations through
 the object surface's declared `respond` and `end` actions.
 
@@ -419,17 +423,210 @@ more than one worker runs, the next stage is claimable the instant a slot frees.
   a detail naming the dependency; `Retry` re-applies the gate, so the recovery
   is retry-the-dependency-first. A dependency that is already dead when the
   graph loads (crash recovery or external adoption) settles the same way.
-- **Edges are validated at the door.** Every id must already be known (a
-  successor is enqueued after its predecessor), self-dependency is rejected,
-  and an edge that would close a cycle is refused. Together with unique ids that
-  makes an in-process graph acyclic by construction.
+- **Edges are validated at the door and on every rewire.** Every id must
+  already be known (a successor is enqueued after its predecessor),
+  self-dependency is rejected, and an edge that would close a cycle is refused.
+  The same validator (`validateDepsIn`, walking `dependsOnCycleIn`) runs on
+  every mutation against the candidate graph, so a rewire cannot introduce a
+  self-dependency or cycle either.
 - **Edges are durable.** `depends_on` persists with the thought row (migration
   15) and recovery preserves the graph, so a restart cannot silently reorder a
   plan. A dependency recovered as `complete` satisfies its dependents.
 
 The model expresses the relation through its own deferral surface:
 `thoughts_create` takes `depends_on`, and each call returns the id the next
-stage names — "this continues `t1`".
+stage names — "this continues `t1`". `thoughts_update` rewrites an existing
+stage's edges and content; the graph is mutable at runtime.
+
+### The mutable graph
+
+The graph is mutable while it runs ([ADR 0051](../adr/0051-dynamic-thought-graph-mutation.md)):
+a thought that discovers the plan is wrong — an over-long step, a missing
+stage, a downstream prompt that addresses the wrong problem — rewires the
+queue instead of cancelling the downstream thought and re-creating it (which
+would lose its id, record, transcript and result, and fail its own dependents
+transitively). The rules, as shipped:
+
+- **One update seam, and the queue is its only writer.**
+  `Queue.Update(updates ...ThoughtUpdate) error` takes one entry for a single
+  edit or several for a batch. `ThoughtUpdate` names one thought and the
+  optional fields to change: `DependsOn` (the **whole replacement explicit
+  set** — `nil` leaves the edges, `[]` clears them), `Priority`, a lifecycle
+  `Action` (`pause`, `resume`, `cancel`, `retry`) with an optional `Reason`
+  valid only with pause, `Prompt` and `Context` (whole replacement),
+  `ContextAppend` (append on the newline boundary), and `Metadata` (merged key
+  by key, refusing the queue-owned `origin` and `implicit_dep` keys). There is
+  **no separate `Rework` / content-rework call** — it was dropped; prompt,
+  context and metadata are fields on this same seam.
+  `Queue.UpdateDependencies(id, dependsOn)` is the dependency-only convenience
+  (`nil` clears, matching `[]`, and it routes through the same path), and the
+  lifecycle fields keep their existing single-field methods
+  (`Pause`/`Resume`/`Cancel`/`Retry`/`BumpPriority`/`MergeMetadata`/
+  `AppendContext`).
+- **A batch is validated against the candidate graph and is all-or-nothing.**
+  Every entry is checked before any live record is touched, with the
+  dependency checks evaluated against the live graph **plus every proposed
+  `DependsOn` as an overlay** (`depGraph.proposed`): a cycle only the
+  combination closes is caught, duplicate ids in one batch are refused, and a
+  valid combination is not rejected entry-by-entry against the stale graph. An
+  unknown id is `ErrThoughtNotFound` naming the id (a successor is enqueued
+  after its predecessor), a self-dependency is refused, and a cycle is refused
+  naming the id that closes it. A rejected entry leaves the whole batch
+  unchanged; when every entry passes, all changes commit under the same
+  `q.mu` hold with dead-dependency settling (`settlePendingDependents`) run
+  against the committed graph, so no observer sees a half-applied batch.
+- **Eligibility: every state except a finished record.** `pending`, `running`,
+  `paused`, `failed` and `awaiting_input` records are editable; **`complete`
+  and `cancelled` are immutable** (refused with an error naming the state),
+  because they are the record of what happened and what plan close reads. A
+  failed thought can be edited and reopened with `retry` (failed → pending).
+  A running thought's record edits do not un-run it: the worker owns a claim
+  clone, so a prompt/context/priority edit is for the next claim while its
+  **edges change the graph immediately** — dependents and plan close read the
+  record. Lifecycle actions still obey the transition matrix (a running
+  thought must be paused before it can be cancelled, `awaiting_input` cannot
+  be cancelled, `retry` applies only to `failed`), dispatched to the existing
+  park/resume/cancel/retry paths so those paths emit their own events.
+- **The implicit creator edge is queue-owned and survives every rewire.** The
+  effective dependency set the queue stores and validates is the explicit set
+  plus the creator named by `Metadata[MetadataImplicitDep]` (`implicit_dep`,
+  NAVI-657), deduplicated. A `DependsOn` edit replaces only the explicit part
+  and the queue re-adds the creator edge; `implicit_dep` is not writable
+  through `Metadata` or `MergeMetadata`. `thought.Plan()` treats the implicit
+  edge as the plan's head edge only when the creator is the **root of a
+  split** — a parentless thought, or one whose only dependency is its own
+  implicit creator edge — so the creator joins the plan as its head stage
+  (NAVI-679, [ADR 0052](../adr/0052-proactive-thought-planning.md) decision 8)
+  while the edge stays a scheduling gate only everywhere else; `PlanSinks`
+  counts it so the creator is not mistaken for a sink.
+- **`InsertBetween(downstreamID, newThought)` composes an enqueue and a rewire
+  in one lock** (in-process only — **not** exposed as a tool). The split
+  upstream set is `newThought.DependsOn` when the caller set it, and
+  `downstreamID`'s current **explicit** set when it is empty (the implicit
+  creator edge is never inherited as an explicit edge); the new thought passes
+  the ordinary door checks, then the downstream's explicit set has every
+  occurrence of the split ids replaced by `newThought.ID` (deduplicated) and
+  validated as a candidate edge set. A downstream that does not depend on any
+  split id is refused. Both records change under one `q.mu` hold and emit
+  `EventEnqueued` (new) plus `EventGraphChanged` (downstream) after unlock.
+- **A graph change is an evented, dirty-marked change, not a status
+  transition.** Under `q.mu` a mutation validates, writes the changed fields,
+  stamps `UpdatedAt` and calls `markDirty` (the dirty-set flusher persists it
+  asynchronously — it is not on the synchronous `syncSave` list); after unlocking
+  it emits the additive `EventGraphChanged`, whose `Detail` names what changed
+  (e.g. `depends_on=[t2 t5]`, `priority=2`, `prompt`, `context`,
+  `context_append`, `metadata`). Blockedness stays derived from the edges; a
+  lifecycle action on the same seam emits its own lifecycle event.
+- **A rewire leaves no history — deliberately.** The prior `DependsOn` (or any
+  other previous field value) is not recorded; the record states the plan as
+  it stands. The change is observable where it happens: `EventGraphChanged` at
+  the time and the tool-call transcript as the record of what changed and why.
+  A per-thought version history would be a second store to keep in sync, for
+  no reader.
+
+```
+  BEFORE — a root split: t1 created t2, the chain declares the rest
+
+      ┌───────────────────────┐
+      │ t1  root (running)    │   plan head: the creator is the root of
+      │     creates t2        │   the split (ADR 0052 decision 8)
+      └───────────┬───────────┘
+                  │ implicit_dep   queue-owned creator edge (Metadata
+                  │                ["implicit_dep"]): not writable, and
+                  ▼                survives every rewire
+      ┌───────────┐   declared   ┌───────────┐   declared   ┌───────────┐
+      │    t2     │ ──────────▶  │    t3     │ ──────────▶  │    t4     │
+      │  gather   │  depends_on  │ transform │  depends_on  │  publish  │
+      └───────────┘              └───────────┘              └───────────┘
+
+      DependsOn: t2=[t1] (implicit only)   t3=[t2]   t4=[t3]
+
+  AFTER — t5 inserted between t2 and t3, and t3's prompt rewritten (reworked)
+
+      ┌───────────────────────┐
+      │ t1  root (running)    │
+      └───────────┬───────────┘
+                  │ implicit_dep   (unchanged by the rewire)
+                  ▼
+      ┌───────────┐   declared   ┌───────────┐   declared   ┌───────────┐
+      │    t2     │ ──────────▶  │    t5     │ ──────────▶  │    t3     │
+      │  gather   │  depends_on  │ normalize │  depends_on  │ transform │
+      └───────────┘              │   (new)   │              │ prompt ↺  │
+                                 └───────────┘              └─────┬─────┘
+                                                                  │ declared
+                                                                  ▼ depends_on
+                                                            ┌───────────┐
+                                                            │    t4     │
+                                                            │  publish  │
+                                                            └───────────┘
+
+      DependsOn: t2=[t1]  t5=[t2]  t3=[t5]  t4=[t3]
+      t3 keeps its id, record, transcript and result; only its explicit
+      edge set and its prompt moved. The queue re-adds t2's implicit edge.
+```
+
+The in-process `InsertBetween(t3, t5)` produces that same graph atomically in
+one lock. The model performs the same rework **stepwise** across turns, because
+the second step needs the id the first call returned: `thoughts_create` the new
+stage, then `thoughts_update` the downstream thought(s) — one entry or a batch.
+Each call is independently valid, so the intermediate graph (new stage queued,
+edge not yet moved) is a valid graph, and a batch covers the several-thought
+edits whose ids the model already holds.
+
+```
+  THE UPDATE SEAM — one validated, locked mutation path
+
+    thoughts_update tool            *thought.Queue (in-process callers)
+    single: id + fields             Update(updates ...ThoughtUpdate)
+    batch:  updates[]                    │   UpdateDependencies(id, deps)
+         │  maps to ONE call             │   InsertBetween(downstream, t)
+         └──────────────┬────────────────┘
+                        ▼
+    ┌──────────────────────────────────────────────────────────────┐
+    │ Queue.Update — one q.mu hold, validate then commit           │
+    │                                                              │
+    │ 1  validate EVERY entry against the candidate graph          │
+    │      id required and known (ErrThoughtNotFound) · duplicate  │
+    │      id refused · status is not complete/cancelled (the      │
+    │      record is immutable) · metadata keys are not            │
+    │      origin/implicit_dep · lifecycle action legal for the    │
+    │      current state · DependsOn checked by validateDepsIn +   │
+    │      dependsOnCycleIn over depGraph (live graph + every      │
+    │      proposed DependsOn as an overlay)                       │
+    │      → any failure: return the error, no record touched      │
+    │ 2  commit all entries                                        │
+    │      DependsOn (explicit set + queue-owned implicit creator  │
+    │      edge) · Priority · Prompt · Context · ContextAppend ·   │
+    │      Metadata merge · UpdatedAt · markDirty (flusher, not    │
+    │      syncSave) · action → park/resume/cancel/retry paths ·   │
+    │      priority → sortPending; deps → settlePendingDependents  │
+    │ 3  unlock, then emit                                         │
+    │      EventGraphChanged per edited thought (detail names the  │
+    │      change) + the lifecycle event of any action             │
+    └──────────────────────────────────────────────────────────────┘
+                        │
+                        ▼
+    plan close listens on EventGraphChanged (sweepAll): a rewire can
+    succeed a plan with no completion event. Dedupe: verify-<planID>
+    from the sorted sinks, and "a check depending on exactly the current
+    sinks" — a pending superseded check is cancelled, a ran one kept.
+```
+
+**The model's surface is `thoughts_update`.** It is either the single form
+(`id` plus fields) or the batch form (`updates`, an array of entries each
+carrying `id` and the same fields) — never both — and the handler maps the
+call onto one `Queue.Update` call, so a single edit is a one-entry batch and
+any batch is all-or-nothing. `status` accepts `pause`, `resume`, `cancel` and
+`retry`; `depends_on` is the full replacement explicit set (read the thought
+first and pass every dependency to keep — `[]` clears); `prompt` and `context`
+replace, `context_append` appends; `reason` pairs with a pause per entry. The
+handler does not pre-validate dependencies: the queue's error naming the id
+and the rule is surfaced as-is, so the door rules live in one place. A single
+edit returns one thought view; a batch returns the updated views in entry
+order, and a rejected batch reports that no changes were applied. `InsertBetween`
+is not exposed as a tool, and `thoughts_create`'s chaining guidance points at
+`thoughts_update` for rewiring a wrong stage rather than cancelling and
+re-creating it.
 
 ## Closing a plan
 
@@ -458,6 +655,16 @@ the model noticed an inaccuracy at the end of a stage and moved on.
   allows — is closed against the sinks it ends at and re-closed when it grows: the
   check for the earlier, smaller sink set is superseded and, if it has not
   started, cancelled first. A check that already ran is kept.
+- **Plan close has two triggers: completion and a graph change.** A rewire can
+  make a plan succeed with no `EventCompleted` firing at all — removing a
+  pending member from the component, or attaching an already-complete thought —
+  so the close listener also sweeps on `EventGraphChanged` (`sweepAll`,
+  re-evaluating every complete stage's plan, ADR 0051 decision 9). The
+  deterministic `verify-<planID(sinks)>` id and the exact-sink-set dedupe keep
+  the repeated signal from queueing a duplicate, and `complete`/`cancelled`
+  records are immutable so a finished member's edges never move. For a root
+  split the creator counts as the plan's head (ADR 0052 decision 8), so a
+  single-child split is a two-stage plan that can close and be verified.
 - **A check is identifiable.** `role: verification` on the thought record and a
   `V` flag in the portal row, so a plan's closing check reads as a check rather
   than as more work.
