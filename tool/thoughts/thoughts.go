@@ -9,8 +9,9 @@
 // the navi's own queue handle per dispatch and operates through the
 // queue's public API only — mutations never touch GetThought clones
 // (the queue owns its records). Snapshot reads (GetThoughts/GetThought)
-// observe; lifecycle mutations go through BumpPriority/Pause/Resume/
-// Cancel/Delete.
+// observe; updates (fields, dependencies, lifecycle actions, single or
+// batch) go through the queue's Queue.Update seam (ADR 0051), and record
+// removal through Delete.
 //
 // Safety rails: thoughts created through
 // thoughts_create are tagged `origin: tool` so self-directed work is
@@ -199,7 +200,7 @@ func createDef() registry.ToolDefinition {
 			"depends_on": {
 				"type": "array",
 				"items": { "type": "string" },
-				"description": "Ids of thoughts this one waits for: it is queued now but not claimable until each has completed. Use the id returned by an earlier thoughts_create to chain a plan (\"this continues t1\"); the predecessor must already be queued."
+				"description": "Ids of thoughts this one waits for: it is queued now but not claimable until each has completed. Use the id returned by an earlier thoughts_create to chain a plan (\"this continues t1\"); the predecessor must already be queued. To change the edges of an existing stage later, use thoughts_update rather than cancelling and re-creating it."
 			},
 			"defer_until": { "type": "string", "format": "date-time" }
 		},
@@ -207,7 +208,7 @@ func createDef() registry.ToolDefinition {
 	}`))
 	return registry.ToolDefinition{
 		Name:          "thoughts_create",
-		Description:   "Enqueues a new durable thought for the navi: prompt (required), optional context, metadata, priority, skills to load, dependencies, plus an optional defer_until timestamp (RFC 3339) — deferred thoughts are queued immediately but not claimable until they are due, surviving restarts. depends_on names thoughts this one waits for: the thought is queued now but the scheduler will not claim it until each dependency has completed, which is how a plan of thoughts keeps its order with more than one worker and with preemption in play (a paused dependency is not complete). Pass the ids returned by earlier thoughts_create calls to chain stages. Self-scheduled work is tagged origin:tool and defaults to p1 when no priority is given (declare one explicitly — including p0 — when the work is urgent). One-shot deferral only — recurring schedules belong to cron.",
+		Description:   "Enqueues a new durable thought for the navi: prompt (required), optional context, metadata, priority, skills to load, dependencies, plus an optional defer_until timestamp (RFC 3339) — deferred thoughts are queued immediately but not claimable until they are due, surviving restarts. depends_on names thoughts this one waits for: the thought is queued now but the scheduler will not claim it until each dependency has completed, which is how a plan of thoughts keeps its order with more than one worker and with preemption in play (a paused dependency is not complete). Pass the ids returned by earlier thoughts_create calls to chain stages; when a stage turns out wrong, rewire it with thoughts_update (depends_on, prompt, context) rather than cancelling and re-creating it. Self-scheduled work is tagged origin:tool and defaults to p1 when no priority is given (declare one explicitly — including p0 — when the work is urgent). One-shot deferral only — recurring schedules belong to cron.",
 		InputSchema:   schema,
 		OutputFormat:  "json",
 		Access:        registry.AccessWrite,
@@ -218,7 +219,7 @@ func createDef() registry.ToolDefinition {
 		PromptSnippet: "thoughts_create — enqueue a durable follow-up thought (optional context, skills, depends_on, defer_until, priority)",
 		PromptGuidelines: []string{
 			"Self-scheduled work defaults to p1 when you declare no priority; declare a priority explicitly when the work is urgent (p0) or clearly less urgent.",
-			"A plan is a chain: create the first stage, then pass its returned id in depends_on when creating the next, so a later stage never runs before an earlier one has finished.",
+			"A plan is a chain: create the first stage, then pass its returned id in depends_on when creating the next, so a later stage never runs before an earlier one has finished. When a stage turns out wrong, rewire it with thoughts_update rather than cancelling and re-creating it — the thought keeps its id, record and transcript.",
 			"Close a plan with a verification thought: depends_on set to the stage it checks and metadata {\"role\": \"verification\"}, carrying a concrete check of the result rather than another implementation step.",
 			"Use skills to tell a follow-up which compiled-in skills to load; an unknown name fails the thought.",
 			"defer_until defers one-shot work; recurring schedules belong to the cron mechanism.",
@@ -230,24 +231,57 @@ func createDef() registry.ToolDefinition {
 func updateDef() registry.ToolDefinition {
 	schema, _ := registry.ParseSchema(json.RawMessage(`{
 		"type": "object",
-		"required": ["id"],
 		"properties": {
 			"id": { "type": "string", "minLength": 1 },
 			"priority": { "type": "integer" },
-			"status": { "type": "string", "enum": ["pause", "resume", "cancel"] },
+			"status": { "type": "string", "enum": ["pause", "resume", "cancel", "retry"] },
 			"reason": { "type": "string", "minLength": 1, "description": "Why you are shelving this thought, in your own words. Recorded on the park, so a later reader can see the decision rather than infer it from a bare paused. Requires status=pause." },
 			"metadata": {
 				"type": "object",
 				"additionalProperties": { "type": "string" },
 				"description": "Merge these keys into the thought's metadata (existing keys not listed are left alone). Use it to tag why or where work was parked."
 			},
-			"context_append": { "type": "string", "minLength": 1 }
+			"context_append": { "type": "string", "minLength": 1 },
+			"depends_on": {
+				"type": "array",
+				"items": { "type": "string", "minLength": 1 },
+				"description": "The FULL replacement set of explicit dependency ids this thought waits for. Read the thought first (thoughts_read or thoughts_search) and pass every dependency it should keep — omitting one drops that edge; [] clears them. Validated by the queue: an unknown id, a self-dependency or a cycle is refused naming the id and the rule."
+			},
+			"prompt": { "type": "string", "minLength": 1, "description": "Replaces the thought's prompt with this text (whole replacement, not a merge)." },
+			"context": { "type": "string", "description": "Replaces the thought's context with this text (whole replacement; use context_append to append instead)." },
+			"updates": {
+				"type": "array",
+				"minItems": 1,
+				"description": "Batch form: an array of entries, each with id and the same per-thought fields as the single form. All-or-nothing through the queue; duplicate ids in one batch are refused. Give either id plus fields (single) or updates (batch), not both.",
+				"items": {
+					"type": "object",
+					"required": ["id"],
+					"properties": {
+						"id": { "type": "string", "minLength": 1 },
+						"priority": { "type": "integer" },
+						"status": { "type": "string", "enum": ["pause", "resume", "cancel", "retry"] },
+						"reason": { "type": "string", "minLength": 1 },
+						"metadata": {
+							"type": "object",
+							"additionalProperties": { "type": "string" }
+						},
+						"context_append": { "type": "string", "minLength": 1 },
+						"depends_on": {
+							"type": "array",
+							"items": { "type": "string", "minLength": 1 }
+						},
+						"prompt": { "type": "string", "minLength": 1 },
+						"context": { "type": "string" }
+					},
+					"additionalProperties": false
+				}
+			}
 		},
 		"additionalProperties": false
 	}`))
 	return registry.ToolDefinition{
 		Name:          "thoughts_update",
-		Description:   "Applies partial updates to a queued thought by id: priority change (self-scheduled work defaults to p1 when no priority is declared; the same reordering/preemption rules as the queue's BumpPriority), lifecycle transitions (pause a running thought — park-with-checkpoint; resume a paused one; cancel a non-terminal one), a stated reason for a park, a metadata merge, and context append. Omitted fields are left unchanged. Give a reason when you shelve work: it is recorded on the thought, so \"why did the navi decide to come back to this\" is answerable rather than inferred from a bare paused.",
+		Description:   "Applies partial updates to a queued thought: either the single form (id plus fields) or a batch (updates, an array of entries each with id), applied all-or-nothing through the queue's update seam. Fields: priority change (self-scheduled work defaults to p1 when no priority is declared; the same reordering/preemption rules as the queue's BumpPriority), depends_on (the FULL replacement set of explicit dependency ids — read the thought first and pass every dependency to keep; [] clears), prompt and context replacement (context_append appends instead), lifecycle transitions (pause a running thought — park-with-checkpoint; resume a paused one; cancel a non-terminal one; retry reopens a failed one), a stated reason for a park, and a metadata merge. Omitted fields are left unchanged. Dependencies are validated by the queue itself: an unknown id, a self-dependency or a cycle is refused naming the id and the rule. complete and cancelled thoughts cannot be edited. Give a reason when you shelve work: it is recorded on the thought, so \"why did the navi decide to come back to this\" is answerable rather than inferred from a bare paused.",
 		InputSchema:   schema,
 		OutputFormat:  "json",
 		Access:        registry.AccessWrite,
@@ -255,9 +289,12 @@ func updateDef() registry.ToolDefinition {
 		Recovery:      "none",
 		Mode:          registry.ToolModeSequential,
 		Tags:          []string{"thoughts", "queue", "lifecycle"},
-		PromptSnippet: "thoughts_update — reshape a queued thought (priority, pause/resume/cancel, context append)",
+		PromptSnippet: "thoughts_update — reshape a queued thought or batch (depends_on, prompt/context, priority, pause/resume/cancel/retry, metadata)",
 		PromptGuidelines: []string{
-			"Cancel requires the thought to be pending or paused — running thoughts must be paused first.",
+			"depends_on is the FULL replacement explicit set: read the thought first (thoughts_read or thoughts_search) and pass every dependency it should keep; [] clears all explicit dependencies.",
+			"Rework a plan in steps: create the new stage with thoughts_create, then rewire the downstream thoughts with thoughts_update rather than cancelling and re-creating them.",
+			"Give either id plus fields (single) or updates (batch), not both; a batch is all-or-nothing and duplicate ids in one batch are refused.",
+			"status retry reopens a failed thought (failed → pending); cancel requires the thought to be pending or paused — running thoughts must be paused first; complete and cancelled thoughts cannot be edited.",
 			"When you shelve work, pass a reason: it is the difference between a recorded decision and an unexplained paused thought.",
 		},
 		SourceInfo: registry.SourceInfo{Origin: registry.OriginSDK},
@@ -659,73 +696,161 @@ func handleCreate(ctx context.Context, args map[string]any, handle registry.Queu
 	return marshalOne(t, handle.Queue)
 }
 
-// handleUpdate implements thoughts_update: partial updates
-// by id — priority (defaulting for self-scheduled work), lifecycle transitions, context append.
-// Mutations go through the queue's public API; snapshot reads provide
-// the values the priority default needs (GetThought returns clones).
+// handleUpdate implements thoughts_update (ADR 0051 decision 10): the single
+// form (id plus fields) or the batch form (updates, an array of entries, each
+// with id) maps onto ONE Queue.Update call, so the whole call is all-or-nothing
+// and the queue's own dependency validation runs in one place. The handler does
+// not pre-validate dependencies: the queue's error naming the id and the rule
+// is surfaced as-is. The single form returns one thought view (the existing
+// shape); the batch form returns the updated thought views in entry order
+// (the thoughts_read shape).
 func handleUpdate(ctx context.Context, args map[string]any, handle registry.QueueHandle) (string, error) {
-	id, err := stringField(args, "id")
+	q := handle.Queue
+
+	entries, batch, err := updateEntries(args)
 	if err != nil {
 		return "", fmt.Errorf("thoughts_update: %w", err)
 	}
-	q := handle.Queue
 
-	updated := false
-	if raw, ok := args["priority"]; ok {
+	updates := make([]thought.ThoughtUpdate, 0, len(entries))
+	ids := make([]string, 0, len(entries))
+	for i, obj := range entries {
+		u, touched, err := parseThoughtUpdate(obj)
+		if err != nil {
+			if batch {
+				return "", fmt.Errorf("thoughts_update: updates[%d]: %w", i, err)
+			}
+			return "", fmt.Errorf("thoughts_update: %w", err)
+		}
+		if !touched {
+			msg := "at least one of priority, status, metadata, context_append, depends_on, prompt, or context is required"
+			if batch {
+				return "", fmt.Errorf("thoughts_update: updates[%d]: %s", i, msg)
+			}
+			return "", errors.New("thoughts_update: " + msg)
+		}
+		updates = append(updates, u)
+		ids = append(ids, u.ID)
+	}
+
+	// One call, one all-or-nothing mutation: the single form is a one-entry
+	// batch (ADR 0051 decision 10). Validation (unknown ids, self-dependency,
+	// cycles, duplicate batch ids, immutable records) is the queue's.
+	if err := q.Update(updates...); err != nil {
+		if batch {
+			return "", fmt.Errorf("thoughts_update: batch rejected (no changes applied): %w", err)
+		}
+		return "", fmt.Errorf("thoughts_update: %w", err)
+	}
+
+	if !batch {
+		snap, err := q.GetThought(ids[0])
+		if err != nil {
+			return "", fmt.Errorf("thoughts_update: %w", err)
+		}
+		return marshalOne(snap, q)
+	}
+	updated := make([]thought.Thought, 0, len(ids))
+	for _, id := range ids {
+		snap, err := q.GetThought(id)
+		if err != nil {
+			return "", fmt.Errorf("thoughts_update: %w", err)
+		}
+		updated = append(updated, *snap)
+	}
+	return marshalThoughts(updated)
+}
+
+// updateEntries splits a thoughts_update call into its per-thought entries:
+// the batch form (updates, an array) or the single form (the args themselves,
+// id plus fields). Mixing the two is refused rather than guessed at.
+func updateEntries(args map[string]any) ([]map[string]any, bool, error) {
+	if raw, ok := args["updates"]; ok {
+		if len(args) > 1 {
+			return nil, true, errors.New("give either id plus fields or updates (a batch), not both")
+		}
+		items, ok := raw.([]any)
+		if !ok || len(items) == 0 {
+			return nil, true, errors.New("updates must be a non-empty array")
+		}
+		entries := make([]map[string]any, 0, len(items))
+		for i, item := range items {
+			obj, ok := item.(map[string]any)
+			if !ok {
+				return nil, true, fmt.Errorf("updates[%d] must be an object", i)
+			}
+			entries = append(entries, obj)
+		}
+		return entries, true, nil
+	}
+	if _, ok := args["id"]; !ok {
+		return nil, false, errors.New("id or updates is required")
+	}
+	return []map[string]any{args}, false, nil
+}
+
+// parseThoughtUpdate reads one thought's fields into a ThoughtUpdate. The
+// second result reports whether any update field was supplied (a bare id is
+// not an update). Type checks only — dependency rules, state eligibility and
+// lifecycle preconditions are the queue's to enforce.
+func parseThoughtUpdate(obj map[string]any) (thought.ThoughtUpdate, bool, error) {
+	var u thought.ThoughtUpdate
+	id, err := stringField(obj, "id")
+	if err != nil {
+		return u, false, err
+	}
+	u.ID = id
+	touched := false
+	if raw, ok := obj["priority"]; ok {
 		p, err := parseIntArg(raw)
 		if err != nil {
-			return "", fmt.Errorf("thoughts_update: invalid priority: %w", err)
+			return u, false, fmt.Errorf("invalid priority: %w", err)
 		}
 		// No clamp and no default here: an explicit priority from
 		// thoughts_update is a DECLARED priority, including p0 (ADR 0039
 		// decision 6). The default applies only at creation, when the field is
 		// absent — a caller naming a priority means it.
-		if err := q.BumpPriority(id, p); err != nil {
-			return "", fmt.Errorf("thoughts_update: priority: %w", err)
-		}
-		updated = true
+		u.Priority = &p
+		touched = true
 	}
-	reason, _ := args["reason"].(string)
-	if raw, ok := args["status"]; ok {
+	if raw, ok := obj["status"]; ok {
 		s, ok := raw.(string)
 		if !ok {
-			return "", errors.New("thoughts_update: status must be a string")
+			return u, false, errors.New("status must be a string")
 		}
 		switch s {
 		case "pause":
-			// Park-with-reason (ADR 0036 decision 5): the stated reason is
-			// recorded on the thought, so "I decided to come back to this"
-			// is legible rather than inferred from a bare `paused`. Only
-			// running thoughts pause — the queue rejects others with the
-			// lifecycle error.
-			if err := q.ParkWithReason(id, reason); err != nil {
-				return "", fmt.Errorf("thoughts_update: pause: %w", err)
-			}
+			u.Action = thought.ActionPause
 		case "resume":
-			if err := q.Resume(id); err != nil {
-				return "", fmt.Errorf("thoughts_update: resume: %w", err)
-			}
+			u.Action = thought.ActionResume
 		case "cancel":
-			if err := q.Cancel(id); err != nil {
-				return "", fmt.Errorf("thoughts_update: cancel: %w", err)
-			}
+			u.Action = thought.ActionCancel
+		case "retry":
+			u.Action = thought.ActionRetry
 		default:
-			return "", fmt.Errorf("thoughts_update: status must be one of pause, resume, cancel (got %q)", s)
+			return u, false, fmt.Errorf("status must be one of pause, resume, cancel, retry (got %q)", s)
 		}
-		updated = true
-	} else if reason != "" {
-		return "", errors.New("thoughts_update: reason requires status=pause (it is recorded on the park)")
+		touched = true
 	}
-	if raw, ok := args["metadata"]; ok {
-		obj, ok := raw.(map[string]any)
+	if raw, ok := obj["reason"]; ok {
+		s, ok := raw.(string)
+		if !ok || s == "" {
+			return u, false, errors.New("reason must be a non-empty string")
+		}
+		// The queue enforces the pairing with status=pause.
+		u.Reason = s
+		touched = true
+	}
+	if raw, ok := obj["metadata"]; ok {
+		m, ok := raw.(map[string]any)
 		if !ok {
-			return "", errors.New("thoughts_update: metadata must be an object")
+			return u, false, errors.New("metadata must be an object")
 		}
 		merge := map[string]string{}
-		for k, v := range obj {
+		for k, v := range m {
 			s, ok := v.(string)
 			if !ok {
-				return "", fmt.Errorf("thoughts_update: metadata %q must be a string value", k)
+				return u, false, fmt.Errorf("metadata %q must be a string value", k)
 			}
 			if k == thought.MetadataOrigin {
 				// The origin tag is the safety rail that keeps self-scheduled
@@ -735,34 +860,56 @@ func handleUpdate(ctx context.Context, args map[string]any, handle registry.Queu
 			merge[k] = s
 		}
 		if len(merge) > 0 {
-			if err := q.MergeMetadata(id, merge); err != nil {
-				return "", fmt.Errorf("thoughts_update: metadata: %w", err)
-			}
+			u.Metadata = merge
 		}
 		// Supplying metadata counts as an update even when every key was the
 		// protected origin tag: silently reporting "nothing to update" for a
 		// call that did supply metadata is a confusing answer.
-		updated = true
+		touched = true
 	}
-	if raw, ok := args["context_append"]; ok {
+	if raw, ok := obj["context_append"]; ok {
 		s, ok := raw.(string)
 		if !ok || s == "" {
-			return "", errors.New("thoughts_update: context_append must be a non-empty string")
+			return u, false, errors.New("context_append must be a non-empty string")
 		}
-		if err := q.AppendContext(id, s); err != nil {
-			return "", fmt.Errorf("thoughts_update: context: %w", err)
+		u.ContextAppend = s
+		touched = true
+	}
+	if raw, ok := obj["depends_on"]; ok {
+		items, ok := raw.([]any)
+		if !ok {
+			return u, false, errors.New("depends_on must be an array of thought ids")
 		}
-		updated = true
+		// Non-nil even when empty: [] is the whole explicit set cleared, not
+		// "leave the edges" (ADR 0051 decision 2).
+		deps := make([]string, 0, len(items))
+		for _, item := range items {
+			s, ok := item.(string)
+			if !ok || strings.TrimSpace(s) == "" {
+				return u, false, errors.New("depends_on must be an array of non-empty thought ids")
+			}
+			deps = append(deps, s)
+		}
+		u.DependsOn = deps
+		touched = true
 	}
-	if !updated {
-		return "", errors.New("thoughts_update: at least one of priority, status, metadata, or context_append is required")
+	if raw, ok := obj["prompt"]; ok {
+		s, ok := raw.(string)
+		if !ok {
+			return u, false, errors.New("prompt must be a string")
+		}
+		u.Prompt = &s
+		touched = true
 	}
-
-	snap, gerr := q.GetThought(id)
-	if gerr != nil {
-		return "", fmt.Errorf("thoughts_update: %w", gerr)
+	if raw, ok := obj["context"]; ok {
+		s, ok := raw.(string)
+		if !ok {
+			return u, false, errors.New("context must be a string")
+		}
+		u.Context = &s
+		touched = true
 	}
-	return marshalOne(snap, q)
+	return u, touched, nil
 }
 
 // handleDelete implements thoughts_delete: record removal —
