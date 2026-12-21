@@ -112,6 +112,20 @@ func (c *chat) reset(turns []turn) {
 	c.following = true
 }
 
+// sync replaces the turn list from the conversation's accumulated transcript
+// WITHOUT touching the reader's scroll state.
+//
+// This is what a streamed agent event must use. reset is for OPENING a
+// conversation and pins the view to the tail; a delta is not an opening. With
+// reset on every event, `following` went back to true several times a second
+// while a thought ran, so the next render yanked a reader who had scrolled
+// back straight to the bottom and the conversation could not be read
+// backwards at all.
+func (c *chat) sync(turns []turn) {
+	c.turns = turns
+	c.dirty = true
+}
+
 // append adds a turn, trimming the scrollback window and counting what was
 // dropped.
 func (c *chat) append(t turn) {

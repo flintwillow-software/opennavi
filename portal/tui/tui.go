@@ -327,8 +327,15 @@ type tuiModel struct {
 	configMissing bool
 	configErr     error
 	sel           int
-	mode          ModeKind
-	liveID        string
+	// listTop is the first row the queue table draws: the body is clipped at
+	// the frame's height (frame.render keeps the first r.main lines), so a
+	// page taller than the region MUST pick a window and move it with the
+	// selection. Without it the marker walked off the bottom of the screen and
+	// every row below the fold was unreachable — there was no scrolling at
+	// all. Maintained by bodyList.
+	listTop int
+	mode    ModeKind
+	liveID  string
 	// homeID is the thought the HOME tab tracks — the CHAIN CURSOR's node. On
 	// home it is what the tile grid's selection rests on; it follows the queue
 	// (see trackRunning) so the cursor is never stranded on a gone thought.
@@ -1084,9 +1091,15 @@ func (m *tuiModel) chatAgentEvent(ev portal.Event) {
 	m.transcripts[ev.ThoughtID] = tr
 	// The shared chat renders whichever thought is on screen: the open one in
 	// live, the tracked one on home (ADR 0038 decision 5, one renderer).
+	//
+	// sync, not reset: reset is for OPENING a conversation and pins the view
+	// to the tail, so calling it on every streamed event put `following` back
+	// to true several times a second and the next render yanked a scrolled-
+	// back reader to the bottom — scrolling a live conversation was
+	// impossible.
 	if (m.mode == ModeLive && m.liveID == ev.ThoughtID) ||
 		(m.mode == ModeCurrent && m.currentID == ev.ThoughtID) {
-		m.chat.reset(tr)
+		m.chat.sync(tr)
 	}
 }
 
@@ -2869,16 +2882,60 @@ func (m *tuiModel) bodyList(f frame) []string {
 	g := m.buildGrid(f)
 	out = append(out, g.header(m.theme)...)
 	out = append(out, g.rule(m.theme))
-	for i, row := range m.list.Rows {
+
+	// The body is clipped at the frame's height, so the table shows a WINDOW
+	// of rows and the window follows the selection. Each row is one line plus
+	// a dotted separator above it (none above the window's first row), so k
+	// rows need 2k-1 lines.
+	total := len(m.list.Rows)
+	rowsFor := func(lines int) int {
+		if lines < 1 {
+			return 0
+		}
+		return (lines + 1) / 2
+	}
+	avail := f.bodyHeight() - len(out)
+	visible := rowsFor(avail)
+	// Windowed: reserve the last body line for the position hint so the
+	// reader can tell the page is cut and which slice they are looking at.
+	windowed := visible < total
+	if windowed {
+		visible = rowsFor(avail - 1)
+	}
+	if visible < 1 {
+		visible = 1
+	}
+	top := m.listTop
+	if m.sel < top {
+		top = m.sel
+	}
+	if m.sel >= top+visible {
+		top = m.sel - visible + 1
+	}
+	if max := total - visible; top > max {
+		top = max
+	}
+	if top < 0 {
+		top = 0
+	}
+	m.listTop = top
+	end := top + visible
+	if end > total {
+		end = total
+	}
+	for i := top; i < end; i++ {
 		// A light dotted rule between rows, and none after the last. It says
 		// "next record in the same table" where a full rule would read as a
 		// new section, and it is a character rather than a colour, so it
 		// survives NO_COLOR. Without it, consecutive rows are three lines of
 		// text with nothing marking where one ends.
-		if i > 0 {
+		if i > top {
 			out = append(out, g.separator(m.theme))
 		}
-		out = append(out, g.row(m.theme, m, i, row)...)
+		out = append(out, g.row(m.theme, m, i, m.list.Rows[i])...)
+	}
+	if windowed {
+		out = append(out, " "+m.theme.Subtle("rows "+itoa(top+1)+"–"+itoa(end)+" of "+itoa(total)))
 	}
 	return out
 }
