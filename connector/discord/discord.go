@@ -1,0 +1,151 @@
+// Package discord is the Discord connector: outbound egress tools over the
+// Discord REST API (v10). The interactions webhook and the gateway loop are
+// later stages of NAVI-560, on this same branch and the same pull request.
+//
+// It is an ordinary connector, not a new binding: its tools are egress tools
+// registered through connector.SendTool on the shared connector.Live handle
+// (ADR 0010, ADR 0020 decision 5), their names are namespaced `discord_*` so
+// the catalog can attribute them to this connector, and the credential is a
+// REFERENCE into the environment rather than a token value (ADR 0008), so a
+// checked-in config never carries a bot token. ADR 0054 records why the
+// outbound websocket binding of ADR 0030 is withdrawn in favour of this shape.
+//
+// There is deliberately no retry loop anywhere in this package: a POST to
+// /channels/{channel}/messages that times out may already have been accepted
+// by Discord, and retrying it would double-post into a channel a human is
+// reading. A failure is reported to the model, which can choose what to do.
+package discord
+
+import (
+	"context"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/flintwillow-software/opennavi/connector"
+	"github.com/flintwillow-software/opennavi/tool"
+)
+
+// DefaultBaseURL is the Discord REST API root. Discord versions the API in
+// the path (`/api/v10`), so the version travels with the base rather than
+// being repeated in every request builder.
+const DefaultBaseURL = "https://discord.com/api/v10"
+
+// The tool names. Each is namespace_action, so connector.SendTool's
+// validateEgress accepts it and the namespace identifies the connector.
+const (
+	ToolSend  = "discord_send"
+	ToolReply = "discord_reply"
+	ToolReact = "discord_react"
+)
+
+// maxErrorBody bounds how much of a failing response is read into the error
+// message: enough to be diagnosable, not enough to be an amplification path.
+const maxErrorBody = 8 << 10
+
+// Config configures the connector. The zero value is usable — it declares no
+// credential, and its tools then refuse rather than call Discord.
+type Config struct {
+	// Credential is the REFERENCE to the bot token, never the token itself
+	// (ADR 0008): it names an environment variable. It is resolved at request
+	// time, so a rotated token is picked up without restarting the navi.
+	Credential string
+	// BaseURL overrides the REST root (tests, or a proxy). Empty =
+	// DefaultBaseURL.
+	BaseURL string
+	// HTTPClient overrides the transport. Nil = an http.Client with a 20s
+	// timeout — long enough for a slow reaction write, short enough that a
+	// hung connection cannot hold a thought's turn open.
+	HTTPClient *http.Client
+	// Env resolves Credential. Nil = os.Getenv.
+	Env func(string) string
+	// Channel is the default channel a send targets; a call may name its own.
+	Channel string
+}
+
+// Connector is the Discord connector's lifecycle handle. It holds no
+// credential: the client it publishes at Start resolves the reference on
+// every request.
+type Connector struct {
+	cfg  Config
+	live *connector.Live[*client]
+}
+
+// New builds the connector from its configuration. It does no I/O and
+// registers nothing: the navi supplies its Deps at Start (ADR 0002, ADR 0004
+// rule 1 — the composition root cannot supply them earlier).
+func New(cfg Config) *Connector {
+	return &Connector{cfg: cfg, live: connector.NewLive[*client]()}
+}
+
+// Start publishes the live client and returns nil even when the credential is
+// unusable. A missing credential must NOT fail Start: a connector that
+// returned an error here would abort the whole navi, taking down every other
+// connector and the queue with it. The misconfiguration is warned instead,
+// and each call reports it to the model as itself.
+func (c *Connector) Start(ctx context.Context, deps connector.Deps) error {
+	cl := newClient(c.cfg)
+	if _, err := cl.token(); err != nil && deps.Log != nil {
+		deps.Log.Warn("discord connector has no usable credential; its egress tools will refuse", "err", err)
+	}
+	c.live.Set(cl)
+	return nil
+}
+
+// Stop unpublishes the live client, so the egress tools refuse again rather
+// than using a client whose credential is no longer meant to be served.
+func (c *Connector) Stop() error {
+	c.live.Clear()
+	return nil
+}
+
+// SendTools builds the connector's egress tools. Each is a connector.SendTool
+// wrapper over the live client, which is what makes a call made while the
+// connector is not serving fail with connector.ErrNotStarted rather than
+// reaching the network.
+func (c *Connector) SendTools() ([]tool.Tool, error) {
+	send, err := connector.SendTool(sendDef(), c.live, func(ctx context.Context, cl *client, args map[string]any) (string, error) {
+		return cl.send(ctx, args)
+	})
+	if err != nil {
+		return nil, err
+	}
+	reply, err := connector.SendTool(replyDef(), c.live, func(ctx context.Context, cl *client, args map[string]any) (string, error) {
+		return cl.reply(ctx, args)
+	})
+	if err != nil {
+		return nil, err
+	}
+	react, err := connector.SendTool(reactDef(), c.live, func(ctx context.Context, cl *client, args map[string]any) (string, error) {
+		return cl.react(ctx, args)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return []tool.Tool{send, reply, react}, nil
+}
+
+// newClient resolves the configuration into a request-time client: the base
+// URL trimmed, the environment lookup defaulted, and the transport bounded.
+func newClient(cfg Config) *client {
+	base := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
+	if base == "" {
+		base = DefaultBaseURL
+	}
+	httpClient := cfg.HTTPClient
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 20 * time.Second}
+	}
+	env := cfg.Env
+	if env == nil {
+		env = os.Getenv
+	}
+	return &client{
+		base:    base,
+		channel: strings.TrimSpace(cfg.Channel),
+		ref:     strings.TrimSpace(cfg.Credential),
+		env:     env,
+		http:    httpClient,
+	}
+}
