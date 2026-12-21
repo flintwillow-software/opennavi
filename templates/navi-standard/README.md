@@ -58,7 +58,7 @@ readers:
 | **Execution** | `WithWorkers`, `WithQueueConfig` (durable reconciliation on, one reserved foreground slot), `WithPlanCloseCheck` |
 | **Observability** | `WithHealthRecorder`, `WithLogger`, `WithDatastoreFlushInterval` |
 | **Ingress** | `WithWebhooks` (one shared listener; `NAVI_WEBHOOK_ADDR`) |
-| **Portals** | control + gateway (when `NAVI_PORTAL_ADDR` is set), and the in-process TUI on a terminal |
+| **Portals** | control + gateway (when `NAVI_PORTAL_ADDR` is set), and the in-process TUI when `NAVI_STANDARD_TUI=1` and stdout is a TTY |
 
 ## Conversations, planning, and the mutable queue
 
@@ -79,7 +79,7 @@ extra.
 
 ## Environment
 
-Every knob has a sensible default, so a bare `./navi-standard` runs. The
+Every knob has a sensible default, so a bare `./navi-standard run` runs. The
 defaults lean in the direction the operator asked for: **read-only on external
 systems, read/write on the navi's own aggregates**.
 
@@ -92,7 +92,7 @@ systems, read/write on the navi's own aggregates**.
 | `NAVI_SESSION_KEY` | encrypts transcript bodies at rest | unset (plaintext) |
 | `NAVI_LOG_LEVEL` | `debug` · `info` · `warn` · `error` | `info` |
 | `NAVI_FLUSH_INTERVAL` | datastore flush cadence (0 = default ~250ms, negative = synchronous) | `0` |
-| `NAVI_OLLAMA_MODEL` | Ollama model | `qwen3.8:27b` |
+| `NAVI_OLLAMA_MODEL` | Ollama model | `qwen4:35b-a3b` |
 | `NAVI_OPENROUTER_MODEL` | OpenRouter model | `anthropic/claude-sonnet-4` |
 | `OPENROUTER_API_KEY` | OpenRouter credential **reference** (ADR 0008) | unset → provider unusable |
 | `OLLAMA_HOST` | Ollama base URL (provider and embedder) | `http://localhost:11434` |
@@ -110,6 +110,7 @@ systems, read/write on the navi's own aggregates**.
 | `NAVI_WEBHOOK_ADDR` | shared webhook listener address | unset (no webhook ingress) |
 | `NAVI_PORTAL_ADDR` | portal gateway listen address (headless front door) | unset |
 | `NAVI_DAEMON` | force the headless presentation even on a TTY | unset (off) |
+| `NAVI_STANDARD_TUI` | opt in to the in-process TUI (also needs a TTY; `just run-navi-standard` sets it) | unset (off) |
 | `HULY_URL` | Huly instance root | `https://huly.flintwillow.software` |
 | `HULY_WORKSPACE` | Huly workspace slug (inbound off when unset) | unset |
 | `HULY_TOKEN` | Huly credential **reference** | `HULY_TOKEN` |
@@ -135,7 +136,7 @@ At startup the navi **checks every declared provider and reports which are
 usable**:
 
 ```
-level=INFO msg="provider usable"   provider=ollama     model=qwen3.8:27b default=true local=true
+level=INFO msg="provider usable"   provider=ollama     model=qwen4:35b-a3b default=true local=true
 level=WARN msg="provider unusable" provider=openrouter model=anthropic/claude-sonnet-4 credential=OPENROUTER_API_KEY reason="provider \"openrouter\": credential OPENROUTER_API_KEY is not set (fail-closed — ADR 0008)"
 level=INFO msg="provider check complete" usable=1 unusable=1
 ```
@@ -201,7 +202,8 @@ a real limitation. Making the memory tools declarable is tracked as **NAVI-607**
 ## Run
 
 The playground, in the foreground with its TUI (no trust store, no daemon —
-the TUI is hosted in-process):
+the TUI is hosted in-process, opt-in via `NAVI_STANDARD_TUI=1` plus a TTY;
+the recipe sets it):
 
 ```bash
 just run-navi-standard
@@ -216,8 +218,11 @@ From inside the template directory, the equivalent is:
 
 ```bash
 go build -o navi-standard ./cmd/navi-standard
-OLLAMA_HOST=http://localhost:11434 ./navi-standard
+OLLAMA_HOST=http://localhost:11434 NAVI_STANDARD_TUI=1 ./navi-standard run
 ```
+
+Hosting defaults to headless (`navi-standard run` with no `NAVI_STANDARD_TUI`
+opens no TUI, and a pipe or redirect never gets an alt-screen program).
 
 ### Headless, as a service would run it
 
@@ -257,14 +262,21 @@ go work edit -replace=github.com/flintwillow-software/opennavi@v0.1.0=.
 
 ## Out of scope, deliberately
 
-- **No peer/P2P code.** ADR 0031 is accepted but **unimplemented** — there is no
-  libp2p in `go.mod`, no peer package, no `cmd/navi-relay`. Do not try to
-  declare peer features here; there is nothing to declare.
-- **`navi-fleet` is not this template.** The operator intends `navi-fleet` to
-  become the **P2P team** template (teams of navis, ADR 0031), which is blocked
-  on the peer protocol landing. `navi-standard` is the single complete navi;
-  `navi-fleet` stays the connector test bed until the peer work exists. That
-  intent is recorded here and on the template's Huly issue (NAVI-606).
+- **The peer protocol, discovery, and relay are not declared here.** The SDK
+  ships the peer *foundations* — the peer host (`WithPeerHost`, one libp2p
+  QUIC + TCP host built from the navi's identity in `navi/peerhost.go`), the
+  peer roster (`WithPeers`, `navi/peer.go`) deriving `send:`/`pub:`/`sub:`
+  into the compiled ceiling, and the read-only `peer` object type — and this
+  template declares all three. What is not here, because it is a later slice
+  (NAVI-412; ADR 0031 decisions 3-6, ADR 0044 decision 5), is the peer
+  protocol itself: discovery, circuit relay, DCUtR, rendezvous, pubsub, and
+  store-and-forward. Do not try to declare those here; there is nothing to
+  declare for them yet.
+- **`navi-fleet` is not this template.** The operator intends a separate P2P
+  team template (`navi-fleet`, teams of navis per ADR 0031) rather than
+  folding team declarations into `navi-standard`, which stays the single
+  complete navi. That intent is recorded on the template's Huly issue
+  (NAVI-606).
 
 ## Design notes
 
