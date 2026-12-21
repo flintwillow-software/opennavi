@@ -233,6 +233,33 @@ func (g *Gateway) Cancel(actor portal.Actor, thoughtID string) error {
 	return g.delegate(func(p portal.Portal) error { return p.Cancel(actor, thoughtID) })
 }
 
+// EndConversation explicitly closes an awaiting conversation through the
+// wrapped control portal's optional ConversationEnder capability (ADR 0050
+// decision 10). A control portal that does not implement it is refused loudly.
+func (g *Gateway) EndConversation(actor portal.Actor, thoughtID string) error {
+	if g.control == nil {
+		return fmt.Errorf("gateway: no control portal bound")
+	}
+	ender, ok := g.control.(portal.ConversationEnder)
+	if !ok {
+		return fmt.Errorf("gateway: control portal does not support ending conversations")
+	}
+	return ender.EndConversation(actor, thoughtID)
+}
+
+// StopTurn aborts a running thought's in-flight inference through the wrapped
+// control portal's optional TurnStopper capability (ADR 0050 decision 10).
+func (g *Gateway) StopTurn(actor portal.Actor, thoughtID string) error {
+	if g.control == nil {
+		return fmt.Errorf("gateway: no control portal bound")
+	}
+	stopper, ok := g.control.(portal.TurnStopper)
+	if !ok {
+		return fmt.Errorf("gateway: control portal does not support stopping a running turn")
+	}
+	return stopper.StopTurn(actor, thoughtID)
+}
+
 // BumpPriority changes a queued thought's priority.
 func (g *Gateway) BumpPriority(actor portal.Actor, thoughtID string, prio int) error {
 	return g.delegate(func(p portal.Portal) error { return p.BumpPriority(actor, thoughtID, prio) })
@@ -397,6 +424,10 @@ func (g *Gateway) serveControl(w http.ResponseWriter, r *http.Request) {
 		ctrlErr = g.control.Resume(actor, req.ThoughtID)
 	case "cancel":
 		ctrlErr = g.control.Cancel(actor, req.ThoughtID)
+	case "stop":
+		ctrlErr = g.StopTurn(actor, req.ThoughtID)
+	case "end":
+		ctrlErr = g.EndConversation(actor, req.ThoughtID)
 	case "bump":
 		prio := 4
 		if req.Priority >= 1 && req.Priority <= 10 {

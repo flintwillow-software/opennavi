@@ -117,6 +117,11 @@ type Queue struct {
 	// must not re-enter the queue. Wired by the runtime (NAVI-320).
 	steeringRouter SteeringRouter
 
+	// turnStopper aborts a running thought's in-flight inference (the
+	// active-cancel/stop gesture, ADR 0050 decision 10); invoked OUTSIDE
+	// q.mu like the steering router. Wired by the runtime.
+	turnStopper TurnStopper
+
 	// pendingSteers collects victims marked for steering during a
 	// preemption, so the steering bridge can be invoked after q.mu is
 	// released (the router is injected code and must not run under the

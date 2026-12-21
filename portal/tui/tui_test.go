@@ -126,7 +126,7 @@ func (s queueSurface) Types() ([]object.Type, error) {
 		},
 		Details: []object.Detail{{Name: "transcript", Label: "Transcript", Type: "entry", Key: "thought_id"}},
 		Actions: []object.Action{
-			{Name: "pause"}, {Name: "resume"}, {Name: "cancel"}, {Name: "retry"},
+			{Name: "pause"}, {Name: "stop"}, {Name: "resume"}, {Name: "cancel"}, {Name: "retry"},
 			{Name: "end", Confirm: true},
 			{Name: "steer", Args: json.RawMessage(`{"type":"object","properties":{"message":{"type":"string"}}}`)},
 			{Name: "respond", Args: json.RawMessage(`{"type":"object","properties":{"message":{"type":"string"}}}`)},
@@ -186,6 +186,8 @@ func (s queueSurface) Act(typeName, id, action string, args map[string]any) erro
 		return s.q.Respond(id, msg)
 	case "end":
 		return s.q.CloseAwaiting(id, "portal")
+	case "stop":
+		return s.q.Stop(id)
 	case "pause":
 		return s.q.Pause(id)
 	case "resume":
@@ -1341,7 +1343,8 @@ func (s *multiSurface) Types() ([]object.Type, error) {
 			},
 			Details: []object.Detail{{Name: "transcript", Type: "entry", Key: "thought_id"}},
 			Actions: []object.Action{
-				{Name: "pause", Label: "Pause"}, {Name: "bump", Label: "Bump"},
+				{Name: "pause", Label: "Pause"}, {Name: "stop", Label: "Stop"},
+				{Name: "bump", Label: "Bump"},
 				{Name: "end", Label: "End conversation", Confirm: true},
 				{Name: "respond", Label: "Respond"},
 			},

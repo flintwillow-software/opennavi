@@ -50,7 +50,11 @@ type keyMap struct {
 	ClearFilter key.Binding
 
 	// Actions on the focused object.
-	Pause  key.Binding
+	Pause key.Binding
+	// Stop is the active-cancel gesture on a running thought (ADR 0050
+	// decision 10): it stops the turn's inference and parks the thought
+	// paused with its partial output persisted, never cancelled.
+	Stop   key.Binding
 	Resume key.Binding
 	Cancel key.Binding
 	// End is the explicit portal close of an awaiting conversation (ADR 0050
@@ -105,6 +109,7 @@ func defaultKeyMap() keyMap {
 		ClearFilter: key.NewBinding(key.WithKeys("ctrl+l"), key.WithHelp("ctrl+l", "clear filter")),
 
 		Pause:   key.NewBinding(key.WithKeys("s"), key.WithHelp("s", "pause")),
+		Stop:    key.NewBinding(key.WithKeys("x"), key.WithHelp("x", "stop")),
 		Resume:  key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "resume")),
 		Cancel:  key.NewBinding(key.WithKeys("c"), key.WithHelp("c", "cancel")),
 		End:     key.NewBinding(key.WithKeys("e"), key.WithHelp("e", "end")),
@@ -164,7 +169,7 @@ func (c conversationKeys) ShortHelp() []key.Binding {
 		}
 	}
 	return []key.Binding{
-		c.km.Pause, c.km.Resume, c.km.Cancel, c.km.End, c.km.RisePri,
+		c.km.Pause, c.km.Stop, c.km.Resume, c.km.Cancel, c.km.End, c.km.RisePri,
 		c.km.Actions, c.km.Back, c.km.Help,
 	}
 }
@@ -172,7 +177,7 @@ func (c conversationKeys) ShortHelp() []key.Binding {
 func (c conversationKeys) FullHelp() [][]key.Binding {
 	return [][]key.Binding{
 		{c.km.Send, c.km.Actions, c.km.Fold, c.km.Follow},
-		{c.km.Pause, c.km.Resume, c.km.Cancel, c.km.End, c.km.Retry, c.km.RisePri, c.km.DropPri},
+		{c.km.Pause, c.km.Stop, c.km.Resume, c.km.Cancel, c.km.End, c.km.Retry, c.km.RisePri, c.km.DropPri},
 		{c.km.ScrollUp, c.km.PageUp, c.km.Top, c.km.Blur, c.km.Focus},
 		{c.km.Home, c.km.Back, c.km.Help, c.km.Quit},
 	}
@@ -222,7 +227,7 @@ func (l listKeys) FullHelp() [][]key.Binding {
 	return [][]key.Binding{
 		{l.km.Up, l.km.Down, l.km.Open, l.km.Types, l.km.New, l.km.Attach},
 		{l.km.Filter, l.km.Sort, l.km.ClearFilter},
-		{l.km.Pause, l.km.Resume, l.km.Cancel, l.km.End, l.km.Retry, l.km.RisePri, l.km.DropPri},
+		{l.km.Pause, l.km.Stop, l.km.Resume, l.km.Cancel, l.km.End, l.km.Retry, l.km.RisePri, l.km.DropPri},
 		{l.km.Actions, l.km.Home, l.km.Help, l.km.Debug, l.km.Quit},
 	}
 }
@@ -232,14 +237,14 @@ type detailKeys struct{ km keyMap }
 
 func (d detailKeys) ShortHelp() []key.Binding {
 	return []key.Binding{
-		d.km.Pause, d.km.Resume, d.km.Cancel, d.km.End, d.km.RisePri,
+		d.km.Pause, d.km.Stop, d.km.Resume, d.km.Cancel, d.km.End, d.km.RisePri,
 		d.km.Actions, d.km.Back, d.km.Help,
 	}
 }
 
 func (d detailKeys) FullHelp() [][]key.Binding {
 	return [][]key.Binding{
-		{d.km.Pause, d.km.Resume, d.km.Cancel, d.km.End, d.km.Retry, d.km.RisePri, d.km.DropPri},
+		{d.km.Pause, d.km.Stop, d.km.Resume, d.km.Cancel, d.km.End, d.km.Retry, d.km.RisePri, d.km.DropPri},
 		{d.km.Actions, d.km.Home, d.km.Back, d.km.Help, d.km.Quit},
 	}
 }

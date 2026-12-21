@@ -688,6 +688,7 @@ func declarePolicy(n *navi.Navi) error {
 		navi.Read("thought"),
 		navi.Act("thought", "steer"),
 		navi.Act("thought", "respond"),
+		navi.Act("thought", "stop"),
 		navi.Act("thought", "pause"),
 		navi.Act("thought", "resume"),
 		navi.Act("thought", "cancel"),

@@ -3,6 +3,7 @@ package navi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -54,13 +55,20 @@ func WithWorkers(count int) Option {
 // checkpoints written before the daemon path was removed stay readable.
 const checkpointPrefix = "navicp1:"
 
+// errTurnStopped is returned by AgentRunner.Run when the running turn was
+// aborted by a user stop (the portal's active-cancel gesture, ADR 0050
+// decision 10) rather than by a shutdown context cancellation. The worker
+// parks the thought deliberately with the checkpoint the runner snapshotted,
+// leaving it paused and resumable rather than failed or complete.
+var errTurnStopped = errors.New("navi: thought turn stopped")
+
 // AgentRunner is the real runner: one agent per thought, running the
 // agent loop with a tool surface resolved from the thought's mode
 // (ADR 0007) and the navi's compiled permission ceiling (ADR 0006).
 //
-// Checkpoint-on-park: on ctx cancellation it snapshots the in-flight
-// conversation into the thought's Checkpoint so a later restore resumes
-// mid-conversation rather than restarting. Provider resolution is
+// Checkpoint-on-park: on ctx cancellation or a user stop it snapshots the
+// in-flight conversation into the thought's Checkpoint so a later restore
+// resumes mid-conversation rather than restarting. Provider resolution is
 // per-thought (ADR 0009): an unknown provider fails the thought loudly.
 type AgentRunner struct {
 	navi *Navi
@@ -70,7 +78,10 @@ type AgentRunner struct {
 // Run executes one thought to completion.
 //
 // Outcomes:
-//   - nil → the worker marks the thought complete with t.Result
+//   - nil → the worker ends the turn with t.Result (Complete, or EndTurn
+//     for a conversation)
+//   - user stop → snapshot Checkpoint, persist the partial conversation,
+//     and return the stop sentinel; the worker parks the thought paused
 //   - ctx cancelled → snapshot Checkpoint and return ctx.Err(); the
 //     worker parks the thought (park-not-kill)
 //   - any other error → the worker marks the thought failed
@@ -157,12 +168,22 @@ func (r *AgentRunner) Run(ctx context.Context, t *thought.Thought) error {
 	}
 	a.WaitForIdle()
 
-	if ctx.Err() != nil {
+	// An interrupted run snapshots its checkpoint and persists what it had
+	// generated so far. Two things interrupt it, and they land differently: a
+	// user stop (the portal's active-cancel gesture) parks the thought
+	// deliberately so Resume continues the thread, while a run-wide ctx
+	// cancellation is shutdown and the worker parks it as before. Either way
+	// the partial conversation is written to the thought's transcript.
+	stopped := r.navi.inflight.isStopped(t.ID)
+	if stopped || ctx.Err() != nil {
 		if blob, cerr := encodeCheckpoint(a.State().Clone().Messages); cerr == nil {
 			t.Checkpoint = blob
 		}
 		if perr := r.navi.persistConversation(t, a.State().Clone().Messages); perr != nil {
 			r.log.Error("persist interrupted thought", "thought", t.ID, "err", perr)
+		}
+		if stopped {
+			return errTurnStopped
 		}
 		return ctx.Err()
 	}
@@ -485,6 +506,17 @@ func (n *Navi) runOne(ctx context.Context, t *thought.Thought) {
 		// arrived mid-turn or rests in awaiting_input with no slot held.
 		if cerr := n.Thoughts.EndTurn(t.ID, t.Result); cerr != nil {
 			n.log.Error("record thought turn end", "thought", t.ID, "err", cerr)
+		}
+		return
+	}
+
+	// A user stop (the portal's active-cancel gesture) parks the thought
+	// deliberately — paused, never complete/cancelled/failed — carrying the
+	// checkpoint the runner snapshotted and the partial transcript it
+	// persisted, so Resume continues the conversation rather than restarting.
+	if errors.Is(err, errTurnStopped) {
+		if perr := n.Thoughts.PauseWithCheckpoint(t.ID, t.Checkpoint); perr != nil {
+			n.log.Error("park stopped thought", "thought", t.ID, "err", perr)
 		}
 		return
 	}

@@ -23,11 +23,17 @@ import (
 type Action string
 
 const (
-	ActionAttach  Action = "attach"
-	ActionSteer   Action = "steer"
-	ActionPause   Action = "pause"
-	ActionResume  Action = "resume"
-	ActionCancel  Action = "cancel"
+	ActionAttach Action = "attach"
+	ActionSteer  Action = "steer"
+	ActionPause  Action = "pause"
+	ActionResume Action = "resume"
+	ActionCancel Action = "cancel"
+	// ActionStop is the active-cancel / stop gesture on a running thought
+	// (ADR 0050 decision 10).
+	ActionStop Action = "stop"
+	// ActionEnd is the explicit portal close of an awaiting conversation
+	// (ADR 0050 decision 10).
+	ActionEnd     Action = "end"
 	ActionEnqueue Action = "enqueue"
 	ActionBump    Action = "bump"
 	ActionRetry   Action = "retry"
@@ -193,6 +199,60 @@ func (c *Control) Cancel(actor Actor, thoughtID string) error {
 	return ts.Cancel(thoughtID)
 }
 
+// conversationCloser is the narrow slice of the thought system the explicit
+// end needs. It lives on the concrete *thought.Queue, not on ThoughtSystem,
+// so Control asserts it rather than widening the component interface.
+type conversationCloser interface {
+	CloseAwaiting(id, source string) error
+}
+
+// thoughtStopper is the narrow slice of the thought system the active-cancel /
+// stop gesture needs (also on the concrete *thought.Queue).
+type thoughtStopper interface {
+	Stop(id string) error
+}
+
+// EndConversation explicitly closes an awaiting conversation on behalf of
+// actor (ADR 0050 decision 10). Authorization fails closed and is checked
+// first; the queue's CloseAwaiting validates that the thought is in
+// awaiting_input (any other state is rejected with its lifecycle error),
+// transitions it to complete — never cancelled — and stamps closed_by with
+// "portal".
+func (c *Control) EndConversation(actor Actor, thoughtID string) error {
+	if err := c.authorize(ActionEnd, actor); err != nil {
+		return err
+	}
+	ts, err := c.thoughtSystem()
+	if err != nil {
+		return err
+	}
+	closer, ok := ts.(conversationCloser)
+	if !ok {
+		return fmt.Errorf("portal: end conversation %s: thought system cannot close awaiting conversations", thoughtID)
+	}
+	return closer.CloseAwaiting(thoughtID, "portal")
+}
+
+// StopTurn aborts a running thought's in-flight inference on behalf of actor
+// (the active-cancel / stop gesture, ADR 0050 decision 10). Authorization
+// fails closed and is checked first; the queue refuses a thought that is not
+// running with a clear error, and the runner parks it paused with the partial
+// output persisted.
+func (c *Control) StopTurn(actor Actor, thoughtID string) error {
+	if err := c.authorize(ActionStop, actor); err != nil {
+		return err
+	}
+	ts, err := c.thoughtSystem()
+	if err != nil {
+		return err
+	}
+	stopper, ok := ts.(thoughtStopper)
+	if !ok {
+		return fmt.Errorf("portal: stop thought %s: thought system cannot stop a running turn", thoughtID)
+	}
+	return stopper.Stop(thoughtID)
+}
+
 // BumpPriority changes a queued thought's priority.
 func (c *Control) BumpPriority(actor Actor, thoughtID string, prio int) error {
 	if err := c.authorize(ActionBump, actor); err != nil {
@@ -234,5 +294,10 @@ func (c *Control) Enqueue(actor Actor, t *thought.Thought) error {
 	return ts.Enqueue(t)
 }
 
-// Compile-time check: Control is a portal component.
-var _ Portal = (*Control)(nil)
+// Compile-time checks: Control is a portal component and implements the
+// optional conversation-end and turn-stop capabilities.
+var (
+	_ Portal            = (*Control)(nil)
+	_ ConversationEnder = (*Control)(nil)
+	_ TurnStopper       = (*Control)(nil)
+)

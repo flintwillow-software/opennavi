@@ -73,6 +73,25 @@ type Addressed interface {
 	Addr() string
 }
 
+// ConversationEnder is an OPTIONAL capability a portal may implement: an
+// explicit portal end of an awaiting conversation (ADR 0050 decision 10). It is
+// separate from Portal so existing portal implementations do not break — a
+// portal that can end a conversation satisfies it; Control does, and the
+// gateway delegates it when its wrapped control portal does. The end applies
+// only to an awaiting conversation (the queue's CloseAwaiting validates the
+// state) and stamps closed_by with the portal source.
+type ConversationEnder interface {
+	EndConversation(actor Actor, thoughtID string) error
+}
+
+// TurnStopper is an OPTIONAL capability a portal may implement: the
+// active-cancel / stop gesture that aborts a running thought's turn inference
+// (ADR 0050 decision 10). It never marks the thought cancelled; the runner
+// parks it paused with its partial output persisted and the thread resumable.
+type TurnStopper interface {
+	StopTurn(actor Actor, thoughtID string) error
+}
+
 // Portal is the human-facing control surface over a thought system:
 // a serve lifecycle, attach (authorize an identity), the
 // lifecycle/steering control actions, and scheduling. Observation

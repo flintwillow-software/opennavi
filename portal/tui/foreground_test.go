@@ -281,3 +281,136 @@ func menuOffersEnd(actions []view.Action) bool {
 	}
 	return false
 }
+
+// runningConversationModel builds a model whose only thought is a running
+// conversation on the `current` tab (claimed by the real queue, not a badge).
+func runningConversationModel(t *testing.T) (*tuiModel, *thought.Queue, *multiSurface) {
+	t.Helper()
+	q := newQueue(t)
+	s := &multiSurface{q: q}
+	if err := q.Enqueue(conversation("conv", 3)); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := q.Dequeue(); !ok || got.ID != "conv" {
+		t.Fatalf("claim = %+v, %v; want conv", got, ok)
+	}
+	m := newMultiModel(t, q, s)
+	m.refreshList()
+	m.goTab(tabCurrent)
+	return m, q, s
+}
+
+// TestStopGestureStopsRunningConversation is the NAVI-667 TUI gate for the
+// active-cancel gesture: the `stop` action (`x`) is surfaced for a running
+// conversation (not for awaiting/dormant states), typed `x` is text while the
+// steer box has focus, and once blurred it dispatches the declared `stop`
+// action through the object surface — the one write path — which reaches
+// Queue.Stop and parks the thought paused.
+func TestStopGestureStopsRunningConversation(t *testing.T) {
+	m, q, s := runningConversationModel(t)
+	m.theme = newThemeFor(false)
+	resize(m, 100, 30)
+
+	// The turn stopper is the runtime bridge; this harness parks the thought
+	// the way the runner does when a stop aborts its inference.
+	q.SetTurnStopper(func(id string) error { return q.PauseWithCheckpoint(id, nil) })
+
+	if m.currentID != "conv" {
+		t.Fatalf("current target = %q, want the running conversation conv", m.currentID)
+	}
+
+	ty, ok := m.currentType()
+	if !ok {
+		t.Fatal("no current type")
+	}
+	if !menuOffersStop(m.actionsFor(ty, "conv")) {
+		t.Error("action menu does not offer `stop` for a running conversation")
+	}
+	if !actionApplies("stop", "running") {
+		t.Error("`stop` must apply to a running thought")
+	}
+	for _, st := range []string{"pending", "paused", "awaiting_input", "complete", "failed", "cancelled"} {
+		if actionApplies("stop", st) {
+			t.Errorf("`stop` must not apply to %s", st)
+		}
+	}
+
+	// Focused input: `x` is text, not the stop gesture.
+	keyRunes(t, m, "x")
+	if m.input.String() != "x" {
+		t.Fatalf("focused x did not type into the box: %q", m.input.String())
+	}
+	s.mu.Lock()
+	actedCount := len(s.acted)
+	s.mu.Unlock()
+	if actedCount != 0 {
+		t.Fatalf("typing `x` dispatched an action: %v", s.acted)
+	}
+
+	// Clear the buffer, blur, and press the stop binding.
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if m.inputFocused {
+		t.Fatal("esc on an empty buffer did not blur the input")
+	}
+	keyRunes(t, m, "x")
+
+	s.mu.Lock()
+	acted := append([]string(nil), s.acted...)
+	s.mu.Unlock()
+	if len(acted) != 1 || acted[0] != "thought/conv/stop" {
+		t.Fatalf("surface saw %v, want [thought/conv/stop]", acted)
+	}
+	got, err := q.GetThought("conv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != thought.ThoughtPaused {
+		t.Errorf("status after stop = %q, want paused (not cancelled/complete)", got.Status)
+	}
+	if !strings.Contains(m.status, "stop → conv") {
+		t.Errorf("status = %q, want the stop confirmation", m.status)
+	}
+	drain(m)
+	if got := m.statusOf("conv"); got != string(thought.ThoughtPaused) {
+		t.Errorf("live status after stop = %q, want paused", got)
+	}
+}
+
+// TestClosingChatWindowIsNoOpOnTheThought: closing the chat window / quitting
+// the view is NOT ending or cancelling the conversation (ADR 0050 decision 10;
+// operator ruling 2026-12-16). An awaiting conversation stays awaiting and a
+// running one keeps running — the view exits, the thought does not change.
+func TestClosingChatWindowIsNoOpOnTheThought(t *testing.T) {
+	// Awaiting conversation: quitting leaves it awaiting.
+	m, q, _ := awaitingModel(t)
+	m.theme = newThemeFor(false)
+	resize(m, 100, 30)
+	if quit := m.key(tea.KeyMsg{Type: tea.KeyCtrlC}); !quit {
+		t.Fatal("ctrl+c did not quit the view")
+	}
+	if got, _ := q.GetThought("conv"); got.Status != thought.ThoughtAwaitingInput {
+		t.Fatalf("quitting the view changed an awaiting conversation to %q", got.Status)
+	}
+
+	// Running conversation: quitting leaves it running.
+	rm, rq, _ := runningConversationModel(t)
+	rm.theme = newThemeFor(false)
+	resize(rm, 100, 30)
+	if quit := rm.key(tea.KeyMsg{Type: tea.KeyCtrlC}); !quit {
+		t.Fatal("ctrl+c did not quit the view")
+	}
+	if got, _ := rq.GetThought("conv"); got.Status != thought.ThoughtRunning {
+		t.Fatalf("quitting the view changed a running conversation to %q", got.Status)
+	}
+}
+
+// menuOffersStop reports whether the action list contains the stop action.
+func menuOffersStop(actions []view.Action) bool {
+	for _, a := range actions {
+		if a.Name == "stop" {
+			return true
+		}
+	}
+	return false
+}

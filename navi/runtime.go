@@ -379,6 +379,10 @@ func (n *Navi) applyQueueConfig(file *config.RuntimeConfig) error {
 		return fmt.Errorf("navi: thought queue (runtime config): %w", err)
 	}
 	q.SetAssembler(n.assembleThought)
+	if n.inflight != nil {
+		q.SetSteeringRouter(n.inflight.steer)
+		q.SetTurnStopper(n.inflight.abort)
+	}
 	n.Thoughts = q
 
 	// The datastore is bound by now, so adopt persisted work into the
