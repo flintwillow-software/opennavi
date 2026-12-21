@@ -4,6 +4,7 @@
  actions · t-run                                                                                                        
                                                                                                                         
    s  pause                                                                                                             
+   x  stop                                                                                                              
    p  bump                                                                                                              
                                                                                                                         
  esc to close                                                                                                           
@@ -35,6 +36,5 @@
                                                                                                                         
                                                                                                                         
                                                                                                                         
-                                                                                                                        
  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── 
-                                       actions for t-run                                        actions: s pause p bump 
+                                    actions for t-run                                    actions: s pause x stop p bump 

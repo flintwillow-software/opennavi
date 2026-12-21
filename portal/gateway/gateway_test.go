@@ -108,3 +108,69 @@ func TestGatewayFailsClosedWithoutAuthorizer(t *testing.T) {
 		t.Fatalf("stream without authorizer = %d, want 403", resp.StatusCode)
 	}
 }
+
+// TestGatewayControlEndAndStop is the NAVI-667 gateway gate: a remote client
+// reaches the explicit conversation end and the active-cancel / stop gestures
+// through /portal/control (delegated to the control portal's optional
+// capabilities), with the queue's own validation and state effects.
+func TestGatewayControlEndAndStop(t *testing.T) {
+	gw, _, q := newGateway(t, allowAll{})
+	base := "http://" + gw.BoundAddr()
+
+	// Explicit end: an awaiting conversation completes with closed_by=portal.
+	if err := q.Enqueue(&thought.Thought{
+		ID: "conv", Prompt: "chat", Priority: 4,
+		Metadata: map[string]string{thought.MetadataRole: thought.RoleConversation},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := q.Dequeue(); !ok {
+		t.Fatal("no claim for conv")
+	}
+	if err := q.EndTurn("conv", "answer"); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.Post(base+"/portal/control", "application/json",
+		strings.NewReader(`{"action":"end","thoughtID":"conv"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("end status = %d, want 200", resp.StatusCode)
+	}
+	got, err := q.GetThought("conv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != thought.ThoughtComplete || got.Metadata[thought.MetadataClosedBy] != "portal" {
+		t.Fatalf("after control end: status=%q closed_by=%q", got.Status, got.Metadata[thought.MetadataClosedBy])
+	}
+
+	// Active cancel / stop: a running thought's turn stopper is invoked.
+	if err := q.Enqueue(&thought.Thought{ID: "run", Prompt: "work", Priority: 4}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := q.Dequeue(); !ok {
+		t.Fatal("no claim for run")
+	}
+	stopped := make(chan string, 1)
+	q.SetTurnStopper(func(id string) error { stopped <- id; return nil })
+	resp, err = http.Post(base+"/portal/control", "application/json",
+		strings.NewReader(`{"action":"stop","thoughtID":"run"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("stop status = %d, want 200", resp.StatusCode)
+	}
+	select {
+	case id := <-stopped:
+		if id != "run" {
+			t.Fatalf("stopper received %q, want run", id)
+		}
+	default:
+		t.Fatal("stop control action did not reach the turn stopper")
+	}
+}

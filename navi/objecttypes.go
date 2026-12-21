@@ -130,6 +130,10 @@ func thoughtType() object.Type {
 				"properties": {"message": {"type": "string", "description": "Message to wake the awaiting conversation with"}},
 				"required": ["message"]
 			}`)},
+			// stop is the portal's active-cancel gesture (ADR 0050 decision 10):
+			// it aborts the running turn's inference and parks the thought
+			// paused with its partial output persisted, never cancelled.
+			{Name: "stop", Label: "Stop"},
 			{Name: "pause", Label: "Pause"},
 			{Name: "resume", Label: "Resume"},
 			{Name: "cancel", Label: "Cancel", Confirm: true},

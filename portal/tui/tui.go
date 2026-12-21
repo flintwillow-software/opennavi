@@ -1412,7 +1412,7 @@ func (m *tuiModel) key(k tea.KeyMsg) bool {
 // (`s`) from "start writing a word containing s" — the action letters are
 // reserved while blurred, and any other rune resumes typing.
 func (m *tuiModel) isActionLetter(k tea.KeyMsg) bool {
-	return matchesAny(k, m.keys.Pause, m.keys.Resume, m.keys.Cancel, m.keys.End,
+	return matchesAny(k, m.keys.Pause, m.keys.Stop, m.keys.Resume, m.keys.Cancel, m.keys.End,
 		m.keys.Retry, m.keys.RisePri, m.keys.DropPri)
 }
 
@@ -1425,6 +1425,12 @@ func (m *tuiModel) actionKey(k tea.KeyMsg) bool {
 	// dispatch cannot disagree.
 	if matchesAny(k, m.keys.End) {
 		m.actOnFocused("end")
+		return false
+	}
+	// `stop` is the active-cancel gesture on a running thought (ADR 0050
+	// decision 10): it stops the turn's inference, not the conversation.
+	if matchesAny(k, m.keys.Stop) {
+		m.actOnFocused("stop")
 		return false
 	}
 	switch k.String() {
@@ -1765,6 +1771,10 @@ func actionApplies(action, status string) bool {
 		// The explicit portal close applies only to an awaiting conversation;
 		// stopping a running turn is a different gesture (ADR 0050 decision 10).
 		return status == "awaiting_input"
+	case "stop":
+		// The active-cancel / stop gesture applies only to a running turn
+		// (ADR 0050 decision 10).
+		return status == "running"
 	case "retry":
 		return status == "failed"
 	case "steer":
@@ -1804,6 +1814,8 @@ func menuLetter(name string) string {
 		return "c"
 	case "end":
 		return "e"
+	case "stop":
+		return "x"
 	case "retry":
 		return "R"
 	case "bump":

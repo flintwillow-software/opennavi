@@ -1390,3 +1390,35 @@ func BenchmarkThoughtsReadCost(b *testing.B) {
 		})
 	}
 }
+
+// TestNoAgentCallableConversationEndTool is the NAVI-667 constraint that a
+// conversation is ended only by a human-facing portal: there is no
+// agent-callable end (or stop) tool, and thoughts_update's lifecycle vocabulary
+// has no end/stop state — an awaiting conversation is closed through the
+// portal's `end` object action / CloseAwaiting, never by the model.
+func TestNoAgentCallableConversationEndTool(t *testing.T) {
+	q, err := thought.NewQueue(thought.Config{MaxConcurrent: 2, SlotExhaustion: thought.PolicyQueue}, thought.NewMemoryStore())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tools, err := Tools(q)
+	if err != nil {
+		t.Fatalf("Tools: %v", err)
+	}
+	for _, tl := range tools {
+		name := strings.ToLower(tl.Def.Name)
+		if strings.Contains(name, "end") || strings.Contains(name, "close") || strings.Contains(name, "stop") {
+			t.Errorf("agent tool %q exposes a conversation end/stop; only a portal may close a chat", tl.Def.Name)
+		}
+		// The update schema's status enum is the lifecycle vocabulary the
+		// model can ask for: end/stop must not be in it.
+		if tl.Def.Name == "thoughts_update" {
+			schema := string(tl.Def.InputSchema.Raw())
+			for _, forbidden := range []string{`"end"`, `"stop"`, `"close"`} {
+				if strings.Contains(schema, forbidden) {
+					t.Errorf("thoughts_update schema exposes %s:\n%s", forbidden, schema)
+				}
+			}
+		}
+	}
+}

@@ -178,6 +178,18 @@ func (p *Portal) Cancel(_ portal.Actor, thoughtID string) error {
 	return p.act(thoughtID, "cancel", nil)
 }
 
+// EndConversation explicitly closes an awaiting conversation through the
+// declared object action (ADR 0050 decision 10).
+func (p *Portal) EndConversation(_ portal.Actor, thoughtID string) error {
+	return p.act(thoughtID, "end", nil)
+}
+
+// StopTurn stops a running thought's turn inference through the declared
+// object action (the active-cancel gesture, ADR 0050 decision 10).
+func (p *Portal) StopTurn(_ portal.Actor, thoughtID string) error {
+	return p.act(thoughtID, "stop", nil)
+}
+
 // BumpPriority changes a queued thought's priority.
 func (p *Portal) BumpPriority(_ portal.Actor, thoughtID string, prio int) error {
 	return p.act(thoughtID, "bump", map[string]any{"priority": prio})
@@ -200,6 +212,8 @@ func (p *Portal) Enqueue(_ portal.Actor, t *thought.Thought) error {
 // Compile-time checks: the in-process transport satisfies Transport and
 // the TUI portal satisfies portal.Portal.
 var (
-	_ Transport     = (*inProcessTransport)(nil)
-	_ portal.Portal = (*Portal)(nil)
+	_ Transport                = (*inProcessTransport)(nil)
+	_ portal.Portal            = (*Portal)(nil)
+	_ portal.ConversationEnder = (*Portal)(nil)
+	_ portal.TurnStopper       = (*Portal)(nil)
 )

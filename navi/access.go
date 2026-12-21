@@ -70,6 +70,10 @@ func capabilityForAction(action portal.Action) (Capability, bool) {
 		return Act("thought", "resume"), true
 	case portal.ActionCancel:
 		return Act("thought", "cancel"), true
+	case portal.ActionStop:
+		return Act("thought", "stop"), true
+	case portal.ActionEnd:
+		return Act("thought", "end"), true
 	case portal.ActionBump:
 		return Act("thought", "bump"), true
 	case portal.ActionRetry:

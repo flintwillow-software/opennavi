@@ -544,6 +544,9 @@ func New(name string, opts ...Option) *Navi {
 	n.inflight = newInFlightAgents()
 	if n.Thoughts != nil {
 		n.Thoughts.SetSteeringRouter(n.inflight.steer)
+		// The active-cancel/stop bridge (ADR 0050 decision 10): the queue
+		// validates the running state and this aborts the in-flight agent.
+		n.Thoughts.SetTurnStopper(n.inflight.abort)
 		n.watchForWork()
 	}
 	// The observation fanout merges queue lifecycle and running-agent

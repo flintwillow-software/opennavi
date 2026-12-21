@@ -50,6 +50,11 @@ func (p *thoughtProvider) act(id, action string, args map[string]any) error {
 		// The explicit portal close (ADR 0050 decision 10): complete, never
 		// cancelled, with the closing source recorded on the record.
 		return p.n.Thoughts.CloseAwaiting(id, "portal")
+	case "stop":
+		// The active-cancel gesture (ADR 0050 decision 10): abort the running
+		// turn's inference; the runner then parks the thought paused with its
+		// partial output persisted.
+		return p.n.Thoughts.Stop(id)
 	case "pause":
 		return p.n.Thoughts.Pause(id)
 	case "resume":
