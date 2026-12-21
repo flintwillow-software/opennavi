@@ -96,7 +96,7 @@ loop:
 		}
 
 		// 5. Process stream events
-		a.FireEvent(AgentEvent{Type: AgentEventTurnStart})
+		a.FireEvent(AgentEvent{Type: AgentEventTurnStart, Turn: turns, MaxTurns: maxTurns})
 
 		fullMessage := AgentMessage{Role: RoleAssistant, IsStreaming: true}
 		haveMessage := false
@@ -156,7 +156,14 @@ loop:
 			case EventMessageEnd:
 				fullMessage.IsStreaming = false
 				msg := fullMessage
-				a.FireEvent(AgentEvent{Type: AgentEventMessageEnd, Message: &msg})
+				endEv := AgentEvent{Type: AgentEventMessageEnd, Message: &msg, ContextBudget: a.Config.ContextBudget}
+				// Token usage for the round trip just completed (NAVI-703): the
+				// context meter compares InputTokens against ContextBudget.
+				if ev.Usage != nil {
+					u := *ev.Usage
+					endEv.Usage = &u
+				}
+				a.FireEvent(endEv)
 
 			case EventError:
 				err := fmt.Errorf("provider error: %s", ev.Error)

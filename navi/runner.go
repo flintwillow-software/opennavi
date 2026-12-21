@@ -323,13 +323,24 @@ func lastAssistantContent(msgs []agent.AgentMessage) string {
 // observation stream (NAVI-352): the neutral event carries a bounded
 // human-short detail, never the raw conversation.
 func agentObservation(thoughtID string, ev agent.AgentEvent) portal.Event {
-	return portal.Event{
-		Category:  portal.CategoryAgent,
-		Kind:      string(ev.Type),
-		ThoughtID: thoughtID,
-		Detail:    agentDetail(ev),
-		At:        time.Now().UTC(),
+	out := portal.Event{
+		Category:      portal.CategoryAgent,
+		Kind:          string(ev.Type),
+		ThoughtID:     thoughtID,
+		Detail:        agentDetail(ev),
+		Turn:          ev.Turn,
+		MaxTurns:      ev.MaxTurns,
+		ContextBudget: ev.ContextBudget,
+		At:            time.Now().UTC(),
 	}
+	// Usage rides message_end when the provider reported it (NAVI-703).
+	if ev.Usage != nil {
+		out.Usage = &portal.Usage{
+			InputTokens:  ev.Usage.InputTokens,
+			OutputTokens: ev.Usage.OutputTokens,
+		}
+	}
+	return out
 }
 
 // agentDetail summarizes an agent event for the stream (bounded length;

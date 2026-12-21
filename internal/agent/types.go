@@ -178,6 +178,20 @@ type AgentEvent struct {
 	Message *AgentMessage  `json:"message,omitempty"`
 	Tool    *ToolUpdate    `json:"tool,omitempty"`
 	Error   error          `json:"error,omitempty"`
+	// Usage is the token accounting for the round trip just completed
+	// (NAVI-703). Set on AgentEventMessageEnd when the provider reported
+	// usage; nil otherwise.
+	Usage *Usage `json:"usage,omitempty"`
+	// Turn and MaxTurns are the run's position against its round-trip cap
+	// (NAVI-703), carrying the same numbering the per-turn advisory uses:
+	// Turn is 1-based and MaxTurns is the effective cap (never 0). Set on
+	// AgentEventTurnStart (the turn about to run) and AgentEventTurnEnd.
+	Turn     int `json:"turn,omitempty"`
+	MaxTurns int `json:"max_turns,omitempty"`
+	// ContextBudget is the thought's context budget in tokens (0 = disabled),
+	// the denominator a context meter divides Usage.InputTokens by. Set
+	// alongside Usage on AgentEventMessageEnd.
+	ContextBudget int `json:"context_budget,omitempty"`
 	// Sequence is an optional monotonically increasing counter set by
 	// producers (or tests) to assert per-subscriber delivery order.
 	Sequence int `json:"sequence,omitempty"`
@@ -291,4 +305,18 @@ type Event struct {
 	Message *AgentMessage `json:"message,omitempty"`
 	Tool    *ToolUpdate   `json:"tool,omitempty"`
 	Error   string        `json:"error,omitempty"`
+	// Usage is the token usage the provider reported for this round trip,
+	// when it reports any (NAVI-703). It rides the message_end event; a
+	// provider that reports nothing sends a plain message_end.
+	Usage *Usage `json:"usage,omitempty"`
+}
+
+// Usage is one round trip's token accounting as the agent sees it.
+// InputTokens is the prompt size the provider measured (the size of the
+// conversation the model actually received), and OutputTokens is what it
+// produced. InputTokens is what the context meter compares against the
+// thought's ContextBudget; OutputTokens is carried for completeness.
+type Usage struct {
+	InputTokens  int `json:"input_tokens"`
+	OutputTokens int `json:"output_tokens"`
 }

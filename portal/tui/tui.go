@@ -256,6 +256,19 @@ type badge struct {
 	checkpoint bool      // thought carries a checkpoint (parked/resumable)
 }
 
+// thoughtUsage is one thought's latest token/turn accounting as the
+// observation stream reported it (NAVI-703). ContextTokens is the prompt size
+// the provider measured for the last round trip (the numerator of the context
+// meter); ContextBudget is the thought's budget in tokens (0 = no budget
+// declared, so the meter shows the count with no percentage); Turn/MaxTurns
+// are the run's round-trip position (MaxTurns 0 before the first turn).
+type thoughtUsage struct {
+	ContextTokens int
+	ContextBudget int
+	Turn          int
+	MaxTurns      int
+}
+
 // feedMsg delivers a drained mailbox batch to the model. next is the
 // cursor the batch ends at; Update advances the model's cursor with it
 // (NAVI-380 — the pump's goroutine must not touch the model).
@@ -359,6 +372,12 @@ type tuiModel struct {
 	// from the list still shows its response when opened after it ran.
 	// In-session only; durable restore is NAVI-353.
 	transcripts map[string][]turn
+	// usage is the latest token/turn accounting the observation stream
+	// reported for each thought (NAVI-703): the prompt size the provider
+	// measured, the thought's context budget, and the run's round-trip
+	// position. It feeds the context/turn meter on `current` and the
+	// single-thought view.
+	usage map[string]thoughtUsage
 	// input is the editable buffer WITH its cursor (NAVI-661): the arrow keys
 	// move the caret so a typo mid-sentence can be fixed, and edit operations
 	// live in input's methods so both input paths agree.
@@ -958,12 +977,49 @@ func (m *tuiModel) agentEvent(ev portal.Event) {
 	// the live one, so opening a completed thought's live view shows its
 	// response (in-session; durable restore is NAVI-353).
 	m.chatAgentEvent(ev)
+	// Usage/turn accounting (NAVI-703): message_end carries the provider's
+	// token counts and the budget, turn_start carries the run's round-trip
+	// position. Both feed the context/turn meter on `current` and `live`.
+	m.usageAgentEvent(ev)
 	// List view (NAVI-335): consume agent events for RUNNING thoughts —
 	// latest tool call or delta snippet on the row, plus the status
 	// activity line. Home's conversation is already fed by chatAgentEvent.
 	if m.mode == ModeList {
 		m.homeAgentEvent(ev)
 	}
+}
+
+// usageAgentEvent folds the token/turn facts an agent event carries into the
+// per-thought usage map (NAVI-703). Events without usage or turn data are
+// ignored, so the map only ever holds what the stream actually reported.
+func (m *tuiModel) usageAgentEvent(ev portal.Event) {
+	u := m.usage[ev.ThoughtID]
+	switch ev.Kind {
+	case "message_end":
+		if ev.Usage == nil && ev.ContextBudget == 0 {
+			return
+		}
+		if ev.Usage != nil {
+			u.ContextTokens = ev.Usage.InputTokens
+		}
+		if ev.ContextBudget > 0 {
+			u.ContextBudget = ev.ContextBudget
+		}
+	case "turn_start":
+		if ev.Turn == 0 {
+			return
+		}
+		u.Turn = ev.Turn
+		if ev.MaxTurns > 0 {
+			u.MaxTurns = ev.MaxTurns
+		}
+	default:
+		return
+	}
+	if m.usage == nil {
+		m.usage = make(map[string]thoughtUsage)
+	}
+	m.usage[ev.ThoughtID] = u
 }
 
 // chatAgentEvent feeds an agent event into its thought's accumulated
@@ -2253,7 +2309,13 @@ func (m *tuiModel) headerSubtitle() string {
 		// The conversation's lifecycle (`live · following`) moved to the STATUS
 		// BAR at the bottom: it is a running state, not a title, and the header
 		// row it occupied was the gap between the chrome and the transcript.
-		return ""
+		//
+		// What IS here is the context/turn meter (NAVI-703): the one fact about
+		// a running thought that is neither its identity nor its content, and
+		// that the reader wants at a glance without opening anything. Both
+		// conversation views (`current` and the single-thought `live` view)
+		// share it through this one function.
+		return m.usageMeter(m.conversationID())
 	}
 	if m.mode == ModeHome {
 		return ""
@@ -2264,6 +2326,76 @@ func (m *tuiModel) headerSubtitle() string {
 	// The running thought's output is no longer a header line either: it
 	// rides the table's last column (NAVI-702).
 	return ""
+}
+
+// usageMeter renders a thought's context and turn usage as a percentage and a
+// bar (NAVI-703), for the header's right half on `current` and `live`. It
+// returns empty when the stream has reported nothing for the thought (no
+// usage yet, e.g. a completed transcript opened after the fact).
+//
+// Two meters, in one line:
+//
+//	ctx 42% ████░░░░░░  ·  turn 3/32 9% █░░░░░░░░░
+//
+// The bar is ten cells wide, filled by display width (lipgloss-safe block
+// characters, colour-free so it survives NO_COLOR and a monochrome terminal
+// reads the percentage). A budget of 0 (none declared) or MaxTurns of 0 (before
+// the first turn) shows the count without a percentage rather than a made-up
+// denominator.
+func (m *tuiModel) usageMeter(id string) string {
+	u, ok := m.usage[id]
+	if id == "" || !ok {
+		return ""
+	}
+	var parts []string
+	if u.ContextTokens > 0 || u.ContextBudget > 0 {
+		parts = append(parts, meterPart("ctx", u.ContextTokens, u.ContextBudget, "tokens"))
+	}
+	if u.MaxTurns > 0 {
+		parts = append(parts, meterPart("turn", u.Turn, u.MaxTurns, ""))
+	}
+	return strings.Join(parts, "  ·  ")
+}
+
+// meterPart formats one percentage-and-bar meter (`label NN% ████░░░░░░`).
+// count is the used amount and total the denominator; total <= 0 means the
+// denominator is unknown, so only the count is shown. unit, when set, is
+// appended to a count-only reading (`ctx 1234 tokens`).
+func meterPart(label string, count, total int, unit string) string {
+	if total <= 0 {
+		if count <= 0 {
+			return ""
+		}
+		s := label + " " + itoa(count)
+		if unit != "" {
+			s += " " + unit
+		}
+		return s
+	}
+	pct := count * 100 / total
+	if pct > 100 {
+		pct = 100
+	}
+	if pct < 0 {
+		pct = 0
+	}
+	return label + " " + itoa(pct) + "% " + bar(pct)
+}
+
+// barWidth is the meter bar's width in display columns.
+const barWidth = 10
+
+// bar draws a horizontal meter bar of barWidth cells, filled to pct percent.
+// Plain block characters, so it survives NO_COLOR and every terminal.
+func bar(pct int) string {
+	if pct < 0 {
+		pct = 0
+	}
+	if pct > 100 {
+		pct = 100
+	}
+	filled := pct * barWidth / 100
+	return strings.Repeat("█", filled) + strings.Repeat("░", barWidth-filled)
 }
 
 // panelLabel is the label on the panel's top edge: the screen and the object
