@@ -89,6 +89,14 @@ type Queue struct {
 	terminal []*Thought // complete/cancelled: kept for inspection, not scheduled
 	slots    []Slot
 
+	// ranks holds each pending thought's DERIVED scheduling rank (NAVI-708,
+	// ADR 0055). It is recomputed from the locked snapshot at the top of
+	// every sortPending and consumed only by the pending comparator, so no
+	// call site has to know about it. Deliberately not a field on Thought:
+	// never persisted, never editable, not clone or serializer state.
+	// Guarded by q.mu.
+	ranks map[string]Rank
+
 	// unconsumedInput marks running conversations that received input during
 	// their turn (ADR 0050 decision 5). It is deliberately in-memory only: the
 	// message itself is appended to Context and persisted, so a crash mid-turn
@@ -207,6 +215,7 @@ func NewQueue(cfg Config, store Store) (*Queue, error) {
 		dirtyIDs:        make(map[string]*Thought),
 		unconsumedInput: make(map[string]bool),
 		preemptClaims:   make(map[string]string),
+		ranks:           make(map[string]Rank),
 	}
 	if err := q.recover(); err != nil {
 		return nil, err
@@ -268,27 +277,118 @@ func (q *Queue) Recover() {
 	q.reconcileOnce()
 }
 
-// sortPending orders the pending queue by (priority, created_at) — urgency
-// first, arrival second (ADR 0035 decision 4). The tiebreak is EXPLICIT
-// rather than an accident of sort.SliceStable preserving insertion order:
-// the guarantee has to hold in every path, and insertion order does not
-// survive a restart or a resume. A thought's position among equals is its
-// arrival time, so a thought touched recently (a status change, a retry, a
-// metadata write) is not promoted over one queued earlier and never
-// touched, and a resumed thought keeps its original arrival position within
-// its band rather than re-appending behind newer work.
+// Rank is a thought's derived scheduling rank (NAVI-708, ADR 0055). It is
+// computed by the queue from the locked snapshot and is deliberately NOT a
+// field on Thought: a rank is never persisted and never editable, and keeping
+// it off the struct makes that structural rather than a discipline (Thought
+// has Clone and a store serializer, either of which could drift).
 //
-// sort.Slice (not SliceStable) is correct here: the comparator is a total
-// order on the fields that matter, and equal (priority, created_at) is a
-// genuine tie with no stated preference — pinning it with stability would
-// reintroduce the implicit rule this replaces.
+// The order is urgency, then the chain bonus, then arrival, then id. id is
+// last and is unique, so the order is total and sort.Slice's outcome does not
+// depend on the input permutation.
+type Rank struct {
+	urgency    int       // the thought's declared urgency (EffectivePriority)
+	chainBonus int       // 0 = half-done chain, 1 = fresh peer (ADR 0055 decision 2)
+	arrival    time.Time // the thought's already-stamped CreatedAt
+	id         string    // total-order tiebreak
+}
+
+// less reports whether r sorts before o.
+func (r Rank) less(o Rank) bool {
+	if r.urgency != o.urgency {
+		return r.urgency < o.urgency
+	}
+	if r.chainBonus != o.chainBonus {
+		return r.chainBonus < o.chainBonus
+	}
+	if !r.arrival.Equal(o.arrival) {
+		return r.arrival.Before(o.arrival)
+	}
+	return r.id < o.id
+}
+
+// lineageRoot names the thought a chain belongs to: the first entry of the
+// lineage, or the thought itself when it heads its own chain.
+func lineageRoot(t *Thought) string {
+	if len(t.Lineage) > 0 {
+		return t.Lineage[0]
+	}
+	return t.ID
+}
+
+// rebalanceLocked recomputes q.ranks from the locked snapshot (NAVI-708,
+// ADR 0055). It is PURE over that snapshot: it reads pending/running/paused,
+// writes only q.ranks, and performs no I/O, no clock read and no Priority
+// write. Being a deterministic function of the snapshot is what makes it
+// idempotent under concurrent enqueues: the enqueue path holds q.mu, so each
+// recompute starts from a settled snapshot and there is no incremental delta
+// that can be lost.
+//
+// The chain bonus is the whole rebalance: a pending thought whose lineage root
+// has a member running or paused — a chain that is half-done — is ranked ahead
+// of a fresh peer at the same urgency. Everything else is ADR 0035's ordering
+// (urgency, then arrival).
+func (q *Queue) rebalanceLocked() {
+	// live counts members in a live state per lineage root. A pending thought
+	// is never counted, so a non-zero count for its root means a SIBLING is
+	// running or paused.
+	live := make(map[string]int, len(q.running)+len(q.paused))
+	for _, t := range q.running {
+		live[lineageRoot(t)]++
+	}
+	for _, t := range q.paused {
+		live[lineageRoot(t)]++
+	}
+
+	// A fresh map each time, so ids that left pending do not accumulate.
+	ranks := make(map[string]Rank, len(q.pending))
+	for _, t := range q.pending {
+		bonus := 1
+		if live[lineageRoot(t)] > 0 {
+			bonus = 0
+		}
+		ranks[t.ID] = Rank{
+			urgency:    t.EffectivePriority(),
+			chainBonus: bonus,
+			arrival:    t.CreatedAt,
+			id:         t.ID,
+		}
+	}
+	q.ranks = ranks
+}
+
+// sortPending orders the pending queue by the derived rank (urgency, then the
+// chain bonus, then arrival; ADR 0055, extending ADR 0035 decision 4). The
+// arrival tiebreak is EXPLICIT rather than an accident of sort.SliceStable
+// preserving insertion order: the guarantee has to hold in every path, and
+// insertion order does not survive a restart or a resume. A thought's position
+// among equals is its arrival time, so a thought touched recently (a status
+// change, a retry, a metadata write) is not promoted over one queued earlier
+// and never touched, and a resumed thought keeps its original arrival position
+// within its band rather than re-appending behind newer work.
+//
+// rebalanceLocked runs here rather than at each call site, so every ordering
+// path — enqueue, bump, resume, respond, retry, adoption — gets the derived
+// ranking for free and none of them can forget it. sort.Slice (not
+// SliceStable) is correct: the comparator is a total order on the rank, so
+// there is no implicit insertion-order rule left to pin.
 func (q *Queue) sortPending() {
+	q.rebalanceLocked()
 	sort.Slice(q.pending, func(i, j int) bool {
 		a, b := q.pending[i], q.pending[j]
-		if pa, pb := a.EffectivePriority(), b.EffectivePriority(); pa != pb {
-			return pa < pb
+		ra, oka := q.ranks[a.ID]
+		rb, okb := q.ranks[b.ID]
+		if !oka || !okb {
+			// An id the rank map does not know: fall back to the
+			// pre-0055 order so a missing rank degrades instead of
+			// panicking. rebalanceLocked above makes this unreachable
+			// in practice.
+			if pa, pb := a.EffectivePriority(), b.EffectivePriority(); pa != pb {
+				return pa < pb
+			}
+			return a.CreatedAt.Before(b.CreatedAt)
 		}
-		return a.CreatedAt.Before(b.CreatedAt)
+		return ra.less(rb)
 	})
 }
 
