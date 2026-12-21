@@ -5,6 +5,8 @@ import (
 	"testing"
 
 	"github.com/flintwillow-software/opennavi/internal/agent"
+	"github.com/flintwillow-software/opennavi/object"
+	"github.com/flintwillow-software/opennavi/portal/view"
 )
 
 // TestQueueOutputIsTheLastColumn pins NAVI-702: the running thought's output
@@ -111,5 +113,30 @@ func TestQueueOutputSurvivesNarrowPrune(t *testing.T) {
 		if displayWidth(l) != 60 {
 			t.Errorf("line %d is %d columns, want 60: %q", i, displayWidth(l), l)
 		}
+	}
+}
+
+// TestColumnLayoutOneColumnDescriptorWithOutput: a descriptor with a single
+// column plus the live-output column must not panic or loop forever in the
+// narrow-width prune (floor 3 > len 2), and the output stays last.
+func TestColumnLayoutOneColumnDescriptorWithOutput(t *testing.T) {
+	q := newQueue(t)
+	tport, _ := newInProcess(t, q)
+	m := NewModel(tport)
+	m.theme = newThemeFor(false)
+	_ = m.Init()
+	showList(m)
+
+	one := view.Column{Field: "id", Label: "Id", Kind: object.KindString}
+	// Drive columnLayout with a one-column descriptor and an active thought.
+	m.list.Columns = []view.Column{one}
+	m.list.Rows = []view.Row{{ID: "x"}}
+	m.setBadge("x", func(b *badge) { b.activity = "working" })
+	if got := m.withOutputColumn([]view.Column{one}); len(got) != 2 || got[1].Field != outputField {
+		t.Fatalf("withOutputColumn on a one-column descriptor = %v", got)
+	}
+	cols := m.columnLayout(60)
+	if len(cols) == 0 || cols[len(cols)-1].column.Field != outputField {
+		t.Fatalf("output column lost on a one-column descriptor: %v", cols)
 	}
 }

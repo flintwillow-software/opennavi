@@ -185,7 +185,7 @@ type AgentEvent struct {
 	// Turn and MaxTurns are the run's position against its round-trip cap
 	// (NAVI-703), carrying the same numbering the per-turn advisory uses:
 	// Turn is 1-based and MaxTurns is the effective cap (never 0). Set on
-	// AgentEventTurnStart (the turn about to run) and AgentEventTurnEnd.
+	// AgentEventTurnStart (the turn about to run).
 	Turn     int `json:"turn,omitempty"`
 	MaxTurns int `json:"max_turns,omitempty"`
 	// ContextBudget is the thought's context budget in tokens (0 = disabled),

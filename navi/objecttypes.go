@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/flintwillow-software/opennavi/datastore"
+	"github.com/flintwillow-software/opennavi/internal/agent"
 	"github.com/flintwillow-software/opennavi/object"
 	"github.com/flintwillow-software/opennavi/principal"
 	"github.com/flintwillow-software/opennavi/thought"
@@ -763,5 +764,5 @@ func effectiveMaxTurns(n int) int {
 	if n > 0 {
 		return n
 	}
-	return 32 // agent.DefaultMaxTurns; the loop's own default
+	return agent.DefaultMaxTurns
 }

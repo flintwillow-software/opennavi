@@ -322,9 +322,13 @@ type tuiModel struct {
 	// configLoaded records that a navi_config fetch was attempted, so the
 	// settings page does not re-query a surface without the type every frame.
 	configLoaded bool
-	sel          int
-	mode         ModeKind
-	liveID       string
+	// configMissing is true when the surface exposes no navi_config type (as
+	// opposed to a read that failed, which lands in configErr).
+	configMissing bool
+	configErr     error
+	sel           int
+	mode          ModeKind
+	liveID        string
 	// homeID is the thought the HOME tab tracks — the CHAIN CURSOR's node. On
 	// home it is what the tile grid's selection rests on; it follows the queue
 	// (see trackRunning) so the cursor is never stranded on a gone thought.
@@ -989,16 +993,17 @@ func (m *tuiModel) agentEvent(ev portal.Event) {
 	// position. Both feed the context/turn meter on `current` and `live`.
 	m.usageAgentEvent(ev)
 	// List view (NAVI-335): consume agent events for RUNNING thoughts —
-	// latest tool call or delta snippet on the row, plus the status
-	// activity line. Home's conversation is already fed by chatAgentEvent.
+	// latest tool call or delta snippet for the queue table's Output column
+	// (NAVI-702). Home's conversation is already fed by chatAgentEvent.
 	if m.mode == ModeList {
 		m.homeAgentEvent(ev)
 	}
 }
 
 // usageAgentEvent folds the token/turn facts an agent event carries into the
-// per-thought usage map (NAVI-703). Events without usage or turn data are
-// ignored, so the map only ever holds what the stream actually reported.
+// per-thought usage map (NAVI-703). Events with neither usage nor turn data
+// are ignored, and a message_end without usage never clears a count already
+// reported — the map only ever holds what the stream actually sent.
 func (m *tuiModel) usageAgentEvent(ev portal.Event) {
 	u := m.usage[ev.ThoughtID]
 	switch ev.Kind {
@@ -1085,8 +1090,8 @@ func (m *tuiModel) chatAgentEvent(ev portal.Event) {
 	}
 }
 
-// homeAgentEvent updates the running thought's row preview + the
-// status activity line from agent events (NAVI-335).
+// homeAgentEvent updates the running thought's Output-column preview
+// (NAVI-335, NAVI-702) from agent events.
 func (m *tuiModel) homeAgentEvent(ev portal.Event) {
 	// The preview is a SINGLE-LINE queue/footer string, so control characters
 	// are neutralized BEFORE clipping: a newline carried in a content delta
@@ -2307,10 +2312,9 @@ func (m *tuiModel) render() string {
 }
 
 // headerSubtitle is the HEADER region's right-hand text: the secondary facts
-// about what you are looking at. On a conversation that is the thought's
-// lifecycle and the view's own state; on the queue it is the running
-// activity, which is the thing a reader glancing at the list wants to know
-// (NAVI-335).
+// about what you are looking at. On a conversation that is the context/turn
+// usage meter (NAVI-703); on the queue the running thought's output is the
+// table's last column (NAVI-702), not a header line.
 func (m *tuiModel) headerSubtitle() string {
 	if m.mode == ModeCurrent || m.mode == ModeLive {
 		// The conversation's lifecycle (`live · following`) moved to the STATUS
@@ -2393,7 +2397,10 @@ func meterPart(label string, count, total int, unit string) string {
 const barWidth = 10
 
 // bar draws a horizontal meter bar of barWidth cells, filled to pct percent.
-// Plain block characters, so it survives NO_COLOR and every terminal.
+// Plain block characters, so it survives NO_COLOR and every terminal. The fill
+// is floored (pct*barWidth/100), so a small non-zero percentage shows as an
+// empty bar next to its number: the percentage is the precise reading, the bar
+// the at-a-glance one.
 func bar(pct int) string {
 	if pct < 0 {
 		pct = 0
@@ -3181,19 +3188,30 @@ func (m *tuiModel) columnLayout(frameWidth int) []laidOutColumn {
 	// than the output itself.
 	keep := make([]view.Column, len(cols))
 	copy(keep, cols)
+	// floor is the fewest columns the prune may leave: identity + text, plus
+	// the output column when it is present — but never more than what is
+	// actually there (a one-column descriptor + Output leaves two columns and
+	// must not loop forever looking for a third).
 	floor := 2
-	if keep[len(keep)-1].Field == outputField {
-		floor = 3 // identity, text, and the output column
+	if len(keep) > 0 && keep[len(keep)-1].Field == outputField {
+		floor = 3
+	}
+	if floor > len(keep) {
+		floor = len(keep)
 	}
 	for len(keep) > floor {
 		if columnsMinTotal(keep, gap) <= avail {
 			break
 		}
 		// Drop the last column that is NOT the live output: the output stays
-		// the last column of the survivors.
+		// the last column of the survivors. A table that is nothing but the
+		// output column has nothing to drop.
 		drop := len(keep) - 1
 		if keep[drop].Field == outputField {
 			drop--
+		}
+		if drop < 0 {
+			break
 		}
 		keep = append(keep[:drop], keep[drop+1:]...)
 	}

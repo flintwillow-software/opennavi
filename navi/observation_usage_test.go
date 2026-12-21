@@ -36,7 +36,7 @@ func TestAgentObservationCarriesUsage(t *testing.T) {
 // the stream never invents numbers.
 func TestAgentObservationWithoutUsage(t *testing.T) {
 	ev := agentObservation("t1", agent.AgentEvent{
-		Type: agent.AgentEventContentDelta,
+		Type:    agent.AgentEventContentDelta,
 		Message: &agent.AgentMessage{Role: agent.RoleAssistant, Content: "hi"},
 	})
 	if ev.Usage != nil {

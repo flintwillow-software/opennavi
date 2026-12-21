@@ -64,25 +64,29 @@ func TestUsageAbsentWhenProviderReportsNone(t *testing.T) {
 	a := NewAgent(AgentConfig{Provider: "mock", Model: "test-model"})
 	a.Provider = &mockProvider{responses: textTurn()}
 
-	var mu = make(chan AgentEvent, 16)
-	a.Subscribe(func(ev AgentEvent) { mu <- ev }, false)
+	events := make(chan AgentEvent, 32)
+	a.Subscribe(func(ev AgentEvent) { events <- ev }, false)
 
 	if err := a.Prompt("hi", nil); err != nil {
 		t.Fatal(err)
 	}
 	a.WaitForIdle()
 
-	timeout := time.After(2 * time.Second)
+	deadline := time.After(2 * time.Second)
+	sawMessageEnd := false
 	for {
 		select {
-		case ev := <-mu:
-			if ev.Type == AgentEventMessageEnd && ev.Usage != nil {
-				t.Fatalf("usage invented for a provider that reported none: %+v", ev.Usage)
+		case ev := <-events:
+			if ev.Type == AgentEventMessageEnd {
+				sawMessageEnd = true
+				if ev.Usage != nil {
+					t.Fatalf("usage invented for a provider that reported none: %+v", ev.Usage)
+				}
 			}
-			if ev.Type == AgentEventEnd {
-				return
+		case <-deadline:
+			if !sawMessageEnd {
+				t.Fatal("never saw a message_end event — the assertion checked nothing")
 			}
-		case <-timeout:
 			return
 		}
 	}

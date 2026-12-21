@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -83,5 +84,48 @@ func TestSettingsFallsBackWithoutConfigType(t *testing.T) {
 	out := m.View()
 	if !strings.Contains(out, "navi_config") {
 		t.Errorf("settings page does not say the config type is missing:\n%s", out)
+	}
+}
+
+// failingConfigSurface exposes the navi_config type but fails the List read
+// (e.g. an auth or transport failure).
+type failingConfigSurface struct {
+	*multiSurface
+}
+
+func (s failingConfigSurface) Types() ([]object.Type, error) {
+	ts, err := s.multiSurface.Types()
+	if err != nil {
+		return nil, err
+	}
+	return append(ts, object.Type{
+		Name: "navi_config", Label: "Navi config", ID: "id",
+		Fields: []object.Field{{Name: "id", Kind: object.KindString, ReadOnly: true}},
+	}), nil
+}
+
+func (s failingConfigSurface) List(typeName string, _ object.Query) ([]object.Object, string, error) {
+	if typeName == "navi_config" {
+		return nil, "", errors.New("permission denied: read:navi_config")
+	}
+	return s.multiSurface.List(typeName, object.Query{})
+}
+
+// TestSettingsReportsReadFailure: a navi_config type that exists but whose
+// read failed is reported as a failed read, not as "no type exposed" — the
+// page must not misdiagnose an auth/transport error as a missing type.
+func TestSettingsReportsReadFailure(t *testing.T) {
+	q := newQueue(t)
+	s := failingConfigSurface{multiSurface: &multiSurface{q: q}}
+	m := newMultiModel(t, q, s)
+	resize(m, 100, 30)
+
+	m.goTab(tabSettings)
+	out := m.View()
+	if !strings.Contains(out, "read failed") || !strings.Contains(out, "permission denied") {
+		t.Errorf("settings page does not report the read failure:\n%s", out)
+	}
+	if strings.Contains(out, "no navi_config type exposed") {
+		t.Errorf("a failed read was misreported as a missing type:\n%s", out)
 	}
 }

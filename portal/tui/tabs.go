@@ -3,6 +3,7 @@ package tui
 import (
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -225,18 +226,37 @@ func (m *tuiModel) tabKey(k tea.KeyMsg) bool {
 const naviConfigTypeName = "navi_config"
 
 // loadNaviConfig fetches the `navi_config` singleton from the object surface
-// when the settings tab is entered. A surface that exposes no such type (or a
-// failed read) leaves naviConfig nil, and the page says so rather than claiming
-// values it does not have. configLoaded records that an attempt was made, so a
-// surface without the type is not re-queried on every rendered frame.
+// when the settings tab is entered. Three outcomes are remembered so the page
+// can say which happened rather than blaming a missing type for a failed read:
+//
+//   - the read succeeded: naviConfig is set;
+//   - the surface exposes no navi_config type (ErrUnknownType): configMissing
+//     is true, and the page says the type is not exposed;
+//   - the read failed for any other reason (auth, transport): configErr holds
+//     the error and the page shows it.
+//
+// configLoaded records that an attempt was made, so a surface without the type
+// is not re-queried on every rendered frame.
 func (m *tuiModel) loadNaviConfig() {
 	m.configLoaded = true
+	m.naviConfig = nil
+	m.configMissing = false
+	m.configErr = nil
 	if m.objects == nil {
+		m.configMissing = true
 		return
 	}
 	objs, _, err := m.objects.List(naviConfigTypeName, object.Query{Limit: 1})
-	if err != nil || len(objs) == 0 {
-		m.naviConfig = nil
+	if err != nil {
+		if errors.Is(err, object.ErrUnknownType) {
+			m.configMissing = true
+			return
+		}
+		m.configErr = err
+		return
+	}
+	if len(objs) == 0 {
+		m.configMissing = true
 		return
 	}
 	cfg := objs[0]
@@ -245,26 +265,28 @@ func (m *tuiModel) loadNaviConfig() {
 
 // bodySettings is the `settings` tab: the navi's effective configuration as
 // the read-only `navi_config` object (NAVI-705). When the surface exposes no
-// such type the page says so plainly rather than rendering a blank panel.
+// such type, or the read failed, the page says which rather than rendering a
+// blank panel or claiming values it does not have.
 func (m *tuiModel) bodySettings(f frame) []string {
 	out := []string{
 		"",
 		" " + m.theme.Title("settings"),
 		"",
 	}
-	if m.naviConfig == nil && !m.configLoaded {
-		// A surface that appeared after the tab was entered: try once.
+	if m.naviConfig == nil {
 		m.loadNaviConfig()
 	}
-	if m.naviConfig == nil {
-		out = append(out,
-			" "+m.theme.Subtle("no navi_config type exposed."),
-		)
+	switch {
+	case m.naviConfig != nil:
+		out = append(out, m.settingsLines(f)...)
+	case m.configErr != nil:
+		out = append(out, " "+m.theme.Subtle("navi_config read failed: ")+
+			truncate(sanitizeLine(m.configErr.Error()), f.innerWidth()-26, "…"))
+	default:
+		out = append(out, " "+m.theme.Subtle("no navi_config type exposed."))
 		if name := m.naviName(); name != "" {
 			out = append(out, "", " "+m.theme.Subtle("attached to: ")+m.theme.Title(name))
 		}
-	} else {
-		out = append(out, m.settingsLines(f)...)
 	}
 	for len(out) < f.bodyHeight() {
 		out = append(out, "")
@@ -281,6 +303,18 @@ func (m *tuiModel) settingsLines(f frame) []string {
 	var fields []object.Field
 	if err == nil {
 		fields = t.Fields
+	} else {
+		// No cached descriptor to name the fields with: fall back to the
+		// object's own field keys (sorted for a stable order) rather than
+		// reporting "no configuration" while the data is right there.
+		keys := make([]string, 0, len(cfg.Fields))
+		for k := range cfg.Fields {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			fields = append(fields, object.Field{Name: k, Label: k, Kind: object.KindString})
+		}
 	}
 	// Key-value rows: label (fixed width) then value, aligned.
 	labelW := 18
