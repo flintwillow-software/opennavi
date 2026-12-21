@@ -620,3 +620,77 @@ func ids(ts []*thought.Thought) []string {
 	}
 	return out
 }
+
+// TestPlanClosedMemoryCleanupIsNotAPlan pins NAVI-690 part (a). A plan's
+// memory cleanup depends on the plan's sinks (cleanup.go), so it lands
+// inside the drained plan's dependency-connected component and would read
+// as the sink the plan ends at. It must not: the check is formed over the
+// plan, and a completed cleanup is never closed by a check over its own
+// lineage (ADR 0016; ADR 0039 decision 5 — no cleanup off a cleanup).
+func TestPlanClosedMemoryCleanupIsNotAPlan(t *testing.T) {
+	r := newRecordingRunner()
+	r.release()
+	n := New("planclose-cleanup", WithRunner(r), WithWorkers(2))
+
+	cancel, done := startServing(t, n)
+	defer stopServing(t, cancel, done)
+
+	stage(t, n, "t1")
+	stage(t, n, "t2", "t1")
+
+	// The cleanup cleanup.go queues for a drained plan: self-scheduled,
+	// tagged as a memory cleanup, depending on the plan's sink.
+	now := time.Now().UTC()
+	if err := n.Thoughts.Enqueue(&thought.Thought{
+		ID: "cleanup-plan-1", Prompt: "move the residue out", Priority: 4,
+		Status: thought.ThoughtPending, DependsOn: []string{"t2"},
+		Metadata: map[string]string{
+			thought.MetadataRole:   thought.RoleMemoryCleanup,
+			thought.MetadataOrigin: thought.OriginSelf,
+		},
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	waitStatus(t, n, "t2", "complete")
+	check := waitForThought(t, n, isSynthesizedCheck, "the plan's closing check")
+
+	// The check reads the plan's stages, not the cleanup hanging off them.
+	if !sameIDSet(check.DependsOn, []string{"t2"}) {
+		t.Fatalf("check depends_on = %v, want the plan's sink [t2], not the cleanup", check.DependsOn)
+	}
+	if strings.Contains(check.Prompt, "cleanup-plan-1") {
+		t.Fatalf("the check was formed over the cleanup's lineage:\n%s", check.Prompt)
+	}
+
+	// And the cleanup completing is not a plan draining: no second check.
+	waitStatus(t, n, "cleanup-plan-1", "complete")
+	time.Sleep(250 * time.Millisecond)
+	if got := verifications(n); len(got) != 1 {
+		t.Fatalf("a completed memory cleanup produced a closing check of its own lineage: %v", ids(got))
+	}
+}
+
+// TestPlanClosePromptNamesTheSanctionedNextStep pins NAVI-690 part (b): the
+// prompt says what a check that finds a real gap may do next, so it does
+// not improvise a plan or a multi-thought handoff on its own.
+func TestPlanClosePromptNamesTheSanctionedNextStep(t *testing.T) {
+	now := time.Now().UTC()
+	prompt := planClosePrompt([]*thought.Thought{
+		{ID: "t1", Prompt: "do the thing", Status: thought.ThoughtComplete, CreatedAt: now, UpdatedAt: now},
+		{ID: "t2", Prompt: "finish the thing", Status: thought.ThoughtComplete, CreatedAt: now.Add(time.Second), UpdatedAt: now},
+	})
+	for _, want := range []string{
+		"Verify what the plan actually produced",
+		"not to extend it",
+		"single bounded follow-up thought",
+		"`thoughts_create`",
+		"`depends_on`",
+		"One check, at most one follow-up",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("plan-close prompt does not mention %q:\n%s", want, prompt)
+		}
+	}
+}

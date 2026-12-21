@@ -32,6 +32,14 @@ import (
 //   - a verification is a check, not a stage: it does not count toward
 //     the plan's shape, and a check is never closed with a check, so a
 //     verification never spawns another;
+//   - neither is a memory cleanup. A plan's cleanup is queued by
+//     cleanup.go depending on that plan's sinks, so it lands *inside*
+//     the drained plan's dependency-connected component and would read
+//     as a sink; a completed cleanup would then be "closed" by a check
+//     of the very lineage it descended from — the recursion ADR 0039
+//     decision 5 rules out. Cleanups are therefore left out of the
+//     subject and out of the stage reading, exactly as cleanup.go
+//     leaves them out of its own;
 //   - the synthesized check depends on the plan's sinks, so it releases
 //     only once the whole plan drained (parallel branches included);
 //   - its id derives from those sinks, so a second completion event, a
@@ -162,18 +170,26 @@ func (p *planClose) closeOne(id string, snapshot []*thought.Thought) {
 		return
 	}
 
-	if subject.IsVerification() {
-		return // a check is not a plan: never close a verification (ADR 0016)
+	if subject.IsMemoryCleanup() || subject.IsVerification() {
+		// A check is not a plan, and a memory cleanup is not one either:
+		// a cleanup descends from the plan it tidied up, so closing it
+		// would form a check over its own lineage (ADR 0016; ADR 0039
+		// decision 5 — never chain a cleanup off a cleanup).
+		return
 	}
 
 	// The plan's shape is read from its stages. A verification is the
 	// closing check, not a stage: leaving checks out of the success and
 	// sink readings is what lets a plan be re-closed when it grows, even
-	// while the superseded check is still pending.
+	// while the superseded check is still pending. A memory cleanup is
+	// left out for the same reason: it depends on the plan's sinks, so
+	// it would read as the sink the plan ends at and the check would be
+	// formed over the cleanup's lineage rather than the plan's (ADR 0039
+	// decision 5).
 	plan := thought.Plan(subject, snapshot)
 	stages := make([]*thought.Thought, 0, len(plan))
 	for _, m := range plan {
-		if !m.IsVerification() {
+		if !m.IsVerification() && !m.IsMemoryCleanup() {
 			stages = append(stages, m)
 		}
 	}
@@ -310,7 +326,11 @@ func planClosePrompt(plan []*thought.Thought) string {
 		"request, read that PR's checks too and report them — `gh pr checks <n>` for GitHub, or the " +
 		"forge's check API — a PR that is MERGEABLE but not green is not verified. Report what you " +
 		"verified, what you could not verify, and any discrepancy you found. Do not start new " +
-		"implementation work — this thought exists to check the plan's result, not to extend it.")
+		"implementation work — this thought exists to check the plan's result, not to extend it. " +
+		"If the check finds a real gap, the one sanctioned next step is a single bounded " +
+		"follow-up thought — one `thoughts_create` with `depends_on` naming this check — " +
+		"that fixes or reports exactly that gap and then stops. One check, at most one " +
+		"follow-up: do not improvise a plan or a multi-thought handoff.")
 	return b.String()
 }
 
