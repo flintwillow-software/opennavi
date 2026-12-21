@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Documentation
+- **ADR 0054 — Discord: an ordinary connector, not a new binding** (proposed, NAVI-560; amends ADR 0029 and ADR 0030). Records the Discord connector's shape against what already exists: `connector/discord` with an **Ed25519 interactions webhook** registered on the shared `connector.WebhookRouter` (the `connector/github/webhook.go` skeleton with a different verifier — the key is a public key, inline or a reference; the replay window is five minutes, runtime-configurable, settling ADR 0029 open question 1), a **connector-owned gateway loop** dialing out through the existing subscription/seen-set/`Intent` enqueue path, and `connector.SendTool` egress over `Live[C]`. ADR 0030's **outbound websocket binding is withdrawn** (one consumer, provider-specific protocol, no new seam in `connector/` or `navi/`). A Discord thread is an ADR 0050 conversation: one `Foreground` thought marked `RoleConversation`, one datastore mapping row `(guild, channel, thread) → thought id`, later messages via `Queue.Respond`, and an explicit `/end` slash command invoking `Queue.CloseAwaiting(id, "discord")` — no idle sweep, no timeout. Docs only — no code. — `Semver: patch`
+
 ## [0.9.0] - 2026-12-21
 
 ### Added
