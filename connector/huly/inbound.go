@@ -349,12 +349,19 @@ func (c *Connector) pollSubscription(ctx context.Context, cl *Client, seen *seen
 		prev, known := seen.statusOf(id)
 		if !known {
 			seen.setStatus(id, status, c.clock())
-			out = append(out, issueEvent(EventIssueAssigned, is))
+			// The description is not text on the issue document — it is a
+			// reference to a collaborator document — so it is fetched here,
+			// where the event is built. A description that cannot be read
+			// degrades to none: the event is still emitted, because a
+			// notification is never dropped for a missing description.
+			body, _ := cl.readDescription(ctx, is)
+			out = append(out, issueEvent(EventIssueAssigned, is, body))
 			continue
 		}
 		if prev != status {
 			seen.setStatus(id, status, c.clock())
-			out = append(out, issueEvent(EventIssueStatusChanged, is))
+			body, _ := cl.readDescription(ctx, is)
+			out = append(out, issueEvent(EventIssueStatusChanged, is, body))
 		}
 	}
 
@@ -397,8 +404,11 @@ func (c *Connector) pollSubscription(ctx context.Context, cl *Client, seen *seen
 	return out, nil
 }
 
-// issueEvent projects an issue document to a normalized event.
-func issueEvent(kind EventKind, is map[string]any) inboundEvent {
+// issueEvent projects an issue document to a normalized event. body is the
+// issue's description text, fetched by the caller because a description does
+// not live on the issue document — it is a reference to a collaborator
+// document.
+func issueEvent(kind EventKind, is map[string]any, body string) inboundEvent {
 	ev := inboundEvent{
 		Kind:       kind,
 		ID:         stringField(is, "_id"),
@@ -407,6 +417,7 @@ func issueEvent(kind EventKind, is map[string]any) inboundEvent {
 		Title:      stringField(is, "title"),
 		Status:     stringField(is, "status"),
 		Priority:   issuePriorityName(is),
+		Body:       body,
 	}
 	if kind == EventIssueStatusChanged {
 		// Two different status changes on one issue are two events.

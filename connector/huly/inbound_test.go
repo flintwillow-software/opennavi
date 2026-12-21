@@ -119,6 +119,92 @@ func TestInboundAssignedIssueEnqueuesThought(t *testing.T) {
 	}
 }
 
+// TestInboundAssignedIssueContextCarriesTheDescription is NAVI-691: the
+// description is fetched when the event is built, so an assigned issue's
+// thought context carries it. A description is not text on the issue document —
+// it is a reference to a collaborator document — so the projection alone could
+// never have carried it.
+func TestInboundAssignedIssueContextCarriesTheDescription(t *testing.T) {
+	f := newFakeHuly(t)
+	withDescription(f, "ref-1", markupParagraphs("What it asks for.\n\nAnd how to tell it is done."))
+	ts := &fakeTS{}
+	c := inboundClient(t, f, Config{Subscriptions: []Subscription{{
+		Name: "assigned", Project: "NAVI", Events: []EventKind{EventIssueAssigned},
+	}}})
+	seen, err := newSeenStore(nil)
+	if err != nil {
+		t.Fatalf("newSeenStore: %v", err)
+	}
+	pollOnceNow(t, c, ts, seen, time.Hour)
+
+	if ts.count() != 1 {
+		t.Fatalf("enqueued %d thoughts, want 1", ts.count())
+	}
+	got := ts.GetThoughts()[0]
+	for _, want := range []string{"What it asks for.", "And how to tell it is done."} {
+		if !strings.Contains(got.Context, want) {
+			t.Errorf("context = %q, want it to carry %q", got.Context, want)
+		}
+	}
+}
+
+// TestInboundStatusChangeContextCarriesTheDescription is the same for the
+// status-change kind, which builds its event on a later poll.
+func TestInboundStatusChangeContextCarriesTheDescription(t *testing.T) {
+	f := newFakeHuly(t)
+	withDescription(f, "ref-1", markupParagraphs("What it asks for."))
+	ts := &fakeTS{}
+	c := inboundClient(t, f, Config{Subscriptions: []Subscription{{
+		Name: "s", Project: "NAVI",
+		Events: []EventKind{EventIssueAssigned, EventIssueStatusChanged},
+	}}})
+	seen, err := newSeenStore(nil)
+	if err != nil {
+		t.Fatalf("newSeenStore: %v", err)
+	}
+	pollOnceNow(t, c, ts, seen, time.Hour) // assignment baseline
+	f.mu.Lock()
+	f.issues[0]["status"] = "In Progress"
+	f.mu.Unlock()
+	pollOnceNow(t, c, ts, seen, time.Hour)
+
+	if ts.count() != 2 {
+		t.Fatalf("enqueued %d thoughts, want 2", ts.count())
+	}
+	got := ts.GetThoughts()[1]
+	if got.Metadata["event"] != string(EventIssueStatusChanged) {
+		t.Fatalf("event = %q, want a status change", got.Metadata["event"])
+	}
+	if !strings.Contains(got.Context, "What it asks for.") {
+		t.Errorf("context = %q, want it to carry the description", got.Context)
+	}
+}
+
+// TestInboundIssueWithNoDescriptionStillEmits pins the degradation: a
+// description that cannot be produced never drops the notification.
+func TestInboundIssueWithNoDescriptionStillEmits(t *testing.T) {
+	f := newFakeHuly(t)
+	ts := &fakeTS{}
+	c := inboundClient(t, f, Config{Subscriptions: []Subscription{{
+		Name: "assigned", Project: "NAVI", Events: []EventKind{EventIssueAssigned},
+	}}})
+	seen, err := newSeenStore(nil)
+	if err != nil {
+		t.Fatalf("newSeenStore: %v", err)
+	}
+	pollOnceNow(t, c, ts, seen, time.Hour)
+
+	if ts.count() != 1 {
+		t.Fatalf("enqueued %d thoughts, want 1", ts.count())
+	}
+	if got := ts.GetThoughts()[0]; !strings.Contains(got.Context, "NAVI-408") {
+		t.Errorf("context = %q, want the issue lines", got.Context)
+	}
+	if calls := collabCalls(f); len(calls) != 0 {
+		t.Errorf("collaborator calls = %v, want none for an issue with no description", calls)
+	}
+}
+
 // TestInboundDedupesAcrossPolls pins ADR 0023 decision 5: the same assigned
 // issue is not a second thought on the next poll.
 func TestInboundDedupesAcrossPolls(t *testing.T) {
