@@ -1,7 +1,13 @@
 package tui
 
 import (
+	"errors"
+	"fmt"
+	"strconv"
+
 	tea "github.com/charmbracelet/bubbletea"
+
+	"github.com/flintwillow-software/opennavi/object"
 )
 
 // The tabs (NAVI-661, ADR 0050): the four surfaces this client offers, in a
@@ -103,6 +109,7 @@ func (m *tuiModel) goTab(i int) {
 		m.mode = ModeSettings
 		m.inputFocused = false
 		m.dagFocus = false
+		m.loadNaviConfig()
 	}
 }
 
@@ -211,30 +218,131 @@ func (m *tuiModel) tabKey(k tea.KeyMsg) bool {
 	return true
 }
 
-// bodySettings is the `settings` tab. It is deliberately a stub (NAVI-661): the
-// page exists so the tab bar is honest, and it says so rather than rendering a
-// blank panel the reader has to interpret. It names what will live here once
-// there is anything to configure.
+// naviConfigTypeName is the name of the read-only `navi_config` object type
+// the navi exposes (NAVI-705). It is a cross-package contract like the
+// `thought` type name, so the TUI names it directly rather than importing the
+// composition root.
+const naviConfigTypeName = "navi_config"
+
+// loadNaviConfig fetches the `navi_config` singleton from the object surface
+// when the settings tab is entered. A surface that exposes no such type (or a
+// failed read) leaves naviConfig nil, and the page says so rather than claiming
+// values it does not have. configLoaded records that an attempt was made, so a
+// surface without the type is not re-queried on every rendered frame.
+func (m *tuiModel) loadNaviConfig() {
+	m.configLoaded = true
+	if m.objects == nil {
+		return
+	}
+	objs, _, err := m.objects.List(naviConfigTypeName, object.Query{Limit: 1})
+	if err != nil || len(objs) == 0 {
+		m.naviConfig = nil
+		return
+	}
+	cfg := objs[0]
+	m.naviConfig = &cfg
+}
+
+// bodySettings is the `settings` tab: the navi's effective configuration as
+// the read-only `navi_config` object (NAVI-705). When the surface exposes no
+// such type the page says so plainly rather than rendering a blank panel.
 func (m *tuiModel) bodySettings(f frame) []string {
 	out := []string{
 		"",
 		" " + m.theme.Title("settings"),
 		"",
-		" " + m.theme.Subtle("nothing to configure yet."),
-		"",
-		" " + m.theme.Subtle("this page is a stub — it exists so the tab bar does not"),
-		" " + m.theme.Subtle("promise a screen that is not there."),
 	}
-	if name := m.naviName(); name != "" {
+	if m.naviConfig == nil && !m.configLoaded {
+		// A surface that appeared after the tab was entered: try once.
+		m.loadNaviConfig()
+	}
+	if m.naviConfig == nil {
 		out = append(out,
-			"",
-			" "+m.theme.Subtle("attached to: ")+m.theme.Title(name),
+			" "+m.theme.Subtle("no navi_config type exposed."),
 		)
+		if name := m.naviName(); name != "" {
+			out = append(out, "", " "+m.theme.Subtle("attached to: ")+m.theme.Title(name))
+		}
+	} else {
+		out = append(out, m.settingsLines(f)...)
 	}
 	for len(out) < f.bodyHeight() {
 		out = append(out, "")
 	}
 	return out
+}
+
+// settingsLines renders the navi_config object's fields as labelled sections,
+// using the object surface's own field labels (the detail view pattern) so a
+// field is named exactly as its descriptor names it.
+func (m *tuiModel) settingsLines(f frame) []string {
+	cfg := m.naviConfig
+	t, err := m.typesOf(naviConfigTypeName)
+	var fields []object.Field
+	if err == nil {
+		fields = t.Fields
+	}
+	// Key-value rows: label (fixed width) then value, aligned.
+	labelW := 18
+	if f.innerWidth() < 60 {
+		labelW = 12
+	}
+	var out []string
+	for _, fl := range fields {
+		if fl.Name == "id" || fl.Sensitive {
+			continue
+		}
+		v, ok := cfg.Fields[fl.Name]
+		if !ok {
+			continue
+		}
+		val := settingsValue(v)
+		if val == "" {
+			continue
+		}
+		out = append(out, " "+fit(m.theme.Subtle(fl.Label), labelW)+" "+
+			truncate(sanitizeLine(val), f.innerWidth()-labelW-2, "…"))
+	}
+	if len(out) == 0 {
+		out = append(out, " "+m.theme.Subtle("(no configuration reported)"))
+	}
+	return out
+}
+
+// typesOf finds a descriptor by name in the cached type set.
+func (m *tuiModel) typesOf(name string) (object.Type, error) {
+	for _, t := range m.types {
+		if t.Name == name {
+			return t, nil
+		}
+	}
+	return object.Type{}, errNoType
+}
+
+// errNoType is returned by typesOf when the surface does not expose a type.
+var errNoType = errors.New("tui: type not exposed")
+
+// settingsValue formats one config field value for the settings page: a
+// readable string for the kinds a config carries. Numbers and strings print
+// plainly; an empty string is skipped by the caller.
+func settingsValue(v any) string {
+	switch x := v.(type) {
+	case string:
+		return x
+	case int:
+		return itoa(x)
+	case int64:
+		return strconv.FormatInt(x, 10)
+	case float64:
+		return strconv.FormatFloat(x, 'f', -1, 64)
+	case bool:
+		if x {
+			return "true"
+		}
+		return "false"
+	default:
+		return fmt.Sprint(v)
+	}
 }
 
 // bodyCurrent is the `current` tab: one thought's conversation, plus the steer

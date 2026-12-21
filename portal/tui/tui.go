@@ -315,9 +315,16 @@ type tuiModel struct {
 	// object's descriptor-driven view (ModeDetail).
 	badges map[string]badge
 	detail *view.Detail
-	sel    int
-	mode   ModeKind
-	liveID string
+	// naviConfig is the `navi_config` object the settings tab renders
+	// (NAVI-705), fetched from the object surface when the tab is entered.
+	// nil before the first fetch or when the surface exposes no such type.
+	naviConfig *object.Object
+	// configLoaded records that a navi_config fetch was attempted, so the
+	// settings page does not re-query a surface without the type every frame.
+	configLoaded bool
+	sel          int
+	mode         ModeKind
+	liveID       string
 	// homeID is the thought the HOME tab tracks — the CHAIN CURSOR's node. On
 	// home it is what the tile grid's selection rests on; it follows the queue
 	// (see trackRunning) so the cursor is never stranded on a gone thought.

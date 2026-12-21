@@ -29,6 +29,11 @@ const (
 	// ADR 0042 decisions 2-3). It is read-only, and it exists only when the
 	// navi declares peers — a peerless navi has no roster to show.
 	TypePeer = "peer"
+	// TypeNaviConfig is the navi's effective configuration as a read-only
+	// object (NAVI-705): the values this running navi actually serves with,
+	// so a portal (the TUI's settings page) can show them through the same
+	// object surface every other screen reads, with no private data path.
+	TypeNaviConfig = "navi_config"
 )
 
 // DetailTranscript is the thought type's transcript detail collection.
@@ -51,6 +56,7 @@ func (n *Navi) builtinTypes() []TypeRegistration {
 		{Type: entryType(), Provider: entryProvider{}},
 		{Type: memoryType(n), Provider: &memoryProvider{n: n}},
 		{Type: trustEventType(), Provider: trustEventProvider{n: n}},
+		{Type: naviConfigType(), Provider: naviConfigProvider{n: n}},
 	}
 	// The peer roster is exposed only when peers are declared: a navi with no
 	// peers has no roster, and adding an always-empty `peer` type would put a
@@ -662,4 +668,100 @@ func peerObject(peer *Peer) object.Object {
 			"scopes": peer.Scopes(),
 		},
 	}
+}
+
+// ── navi_config ──────────────────────────────────────────────────────────
+
+// naviConfigType is the navi's effective configuration as a read-only object
+// (NAVI-705). It is a singleton: the object surface always serves exactly one
+// row (id "config"), so a portal lists it like any other type and renders the
+// values the navi is actually running with.
+//
+// Every field is ReadOnly — this is a report, not a control surface. Changing
+// config is a restart/deploy, not an object write, so the type declares no
+// actions. Values are the EFFECTIVE ones the navi resolved at assembly (the
+// queue's normalised config, the default provider/model selection, the budget
+// and turn cap it was compiled with), not the raw declarations.
+func naviConfigType() object.Type {
+	return object.Type{
+		Name:  TypeNaviConfig,
+		Label: "Navi config",
+		ID:    "id",
+		Fields: []object.Field{
+			{Name: "id", Label: "ID", Kind: object.KindString, Section: "identity", ReadOnly: true},
+			{Name: "name", Label: "Name", Kind: object.KindString, Section: "identity", ReadOnly: true},
+			{Name: "provider", Label: "Provider", Kind: object.KindString, Section: "model", ReadOnly: true},
+			{Name: "model", Label: "Model", Kind: object.KindString, Section: "model", ReadOnly: true},
+			{Name: "context_budget", Label: "Context budget", Kind: object.KindInt, Section: "model", ReadOnly: true},
+			{Name: "max_turns", Label: "Max turns", Kind: object.KindInt, Section: "model", ReadOnly: true},
+			{Name: "max_concurrent", Label: "Max concurrent", Kind: object.KindInt, Section: "queue", ReadOnly: true},
+			{Name: "priority_slots", Label: "Priority slots", Kind: object.KindInt, Section: "queue", ReadOnly: true},
+			{Name: "foreground_slots", Label: "Foreground slots", Kind: object.KindInt, Section: "queue", ReadOnly: true},
+			{Name: "slot_exhaustion", Label: "Slot exhaustion", Kind: object.KindString, Section: "queue", ReadOnly: true},
+			{Name: "webhook_addr", Label: "Webhook address", Kind: object.KindString, Section: "network", ReadOnly: true},
+			{Name: "runtime_config", Label: "Runtime config", Kind: object.KindString, Section: "config", ReadOnly: true},
+		},
+		Views: []object.View{
+			{Kind: object.ViewList, Name: "navi-config", Label: "Navi config",
+				Columns: []string{"name", "provider", "model", "context_budget", "max_turns", "max_concurrent"}},
+			{Kind: object.ViewDetail, Label: "Navi config"},
+		},
+	}
+}
+
+// naviConfigProvider serves the single navi_config row. It reads the values
+// off the assembled navi (RAM is the source of truth), so it works for a navi
+// with no datastore.
+type naviConfigProvider struct{ n *Navi }
+
+func (p naviConfigProvider) List(q object.Query) ([]object.Object, string, error) {
+	objs := filterObjects([]object.Object{p.configObject()}, q.Filter)
+	start, end := pageWindow(len(objs), q)
+	return objs[start:end], nextCursor(end, len(objs)), nil
+}
+
+func (p naviConfigProvider) Get(id string) (object.Object, error) {
+	if id == "config" {
+		return p.configObject(), nil
+	}
+	return object.Object{}, object.ErrNotFound
+}
+
+func (p naviConfigProvider) Detail(string, string, object.Query) ([]object.Object, string, error) {
+	return nil, "", object.ErrUnknownDetail
+}
+
+// configObject builds the singleton navi_config row from the navi's effective
+// (assembled) values. A zero field means the navi was not asked to set it —
+// the surface still serves the field as its zero value rather than guessing.
+func (p naviConfigProvider) configObject() object.Object {
+	objs := map[string]any{"id": "config"}
+	if p.n == nil {
+		return object.Object{Type: TypeNaviConfig, ID: "config", Fields: objs}
+	}
+	sel := p.n.Default()
+	objs["name"] = p.n.name
+	objs["provider"] = sel.Provider
+	objs["model"] = sel.Model
+	objs["context_budget"] = p.n.thoughtBudget
+	objs["max_turns"] = effectiveMaxTurns(p.n.maxTurns)
+	objs["webhook_addr"] = p.n.webhookAddr
+	objs["runtime_config"] = p.n.runtimeFile
+	if p.n.Thoughts != nil {
+		cfg := p.n.Thoughts.Config()
+		objs["max_concurrent"] = cfg.MaxConcurrent
+		objs["priority_slots"] = cfg.PrioritySlots
+		objs["foreground_slots"] = cfg.ForegroundSlots
+		objs["slot_exhaustion"] = string(cfg.SlotExhaustion)
+	}
+	return object.Object{Type: TypeNaviConfig, ID: "config", Fields: objs}
+}
+
+// effectiveMaxTurns is the round-trip cap the run loop actually uses: the
+// configured value, or the agent default when the navi set none.
+func effectiveMaxTurns(n int) int {
+	if n > 0 {
+		return n
+	}
+	return 32 // agent.DefaultMaxTurns; the loop's own default
 }
