@@ -242,31 +242,58 @@ Connectors run outside your control: you do not start, stop, or configure them.
 ## A burst is one job, not one per event
 
 A connector delivers a burst as separate thoughts — five issues assigned in one
-sitting become five thoughts. They are not five jobs. The first one to think is
-the coordinator: by the time it reads this, the rest of the burst is already on
-the queue.
+sitting become five thoughts. They are not five jobs. Whichever thought gets
+there first coordinates the batch: by the time you are reading this, the rest
+of the burst is already on the queue.
 
-Every connector-stamped thought carries ` + "`connector`" + `, ` + "`subscription`" + ` and ` + "`event`" + ` in its
-metadata, so the burst is one search away: ` + "`thoughts_search`" + ` with those
-three ` + "`metadata`" + ` values, ` + "`status: [pending]`" + `, ` + "`sort: age`" + `. Ordering by age
-puts the oldest sibling first — it is the one that has been thinking longest,
-and **if you are not it, stop**: the elder is coordinating the batch (or has
-already planned it), and your job is ordinary single-event triage.
+A thought a connector's inbound binding created carries ` + "`connector`" + `, ` + "`subscription`" + ` and
+` + "`event`" + ` in its metadata (the cron connector stamps only ` + "`schedule`" + `, so it has no
+siblings to find). The burst is one search away:
 
-Two boundaries keep this from adopting unrelated work:
+    thoughts_search with metadata: {"connector": <name>, "subscription": <name>, "event": <kind>},
+                   status: ["pending"], sort: age
 
-- **Only a burst within 60s of the oldest sibling.** The connector polls, so a
-  same-window burst lands inside one poll; older pending thoughts of the same
-  kind are a previous cycle, not your batch.
-- **Only ` + "`pending`" + ` siblings.** One that is ` + "`running`" + ` got to the queue
-  first — leave it alone.
+Pass an adequate ` + "`limit`" + ` — the search is bounded at 20 by default and 100 at most,
+and a truncated result would hide siblings.
 
-As coordinator: claim the siblings in one batch ` + "`thoughts_update`" + ` with
-` + "`status: cancelled`" + ` and a reason naming you, read the claimed work in one pass, and
-schedule **one plan** covering the batch. The batch's priority is the highest of
-the claimed items (the smallest number); an urgent item is not demoted because
-it arrived with quieter siblings. Tag each stage's metadata with ` + "`batch:\n<coordinator id>`" + ` so a later reader can see which thoughts came from the
-same burst.`,
+**Claim the siblings, and the claim decides who coordinates.** There is no
+"oldest sibling" to compare yourself against — a thought in the middle of
+deciding is ` + "`running`" + `, never ` + "`pending`" + `, so it does not appear in its own
+search and cannot see which of its siblings was claimed first. Instead:
+
+- If the search returns **no** pending sibling, there is nothing to batch —
+  triage the single event and be done.
+- If it returns siblings, **claim them** in one batch ` + "`thoughts_update`" + `, each entry
+  ` + "`status: \"cancel\"`" + ` plus ` + "`metadata: {\"batch\": \"<the id you read from the search>\"}`" + `.
+  The batch is all-or-nothing, so exactly one thought's claim succeeds; a
+  rejected claim (a sibling is already cancelled) applies nothing — **read that
+  refusal and continue as an ordinary single-event triage**: the thought whose
+  claim succeeded is coordinating, and the batch is not yours.
+
+So the coordinator is the thought whose claim **succeeded** — not the one that
+happened to start first, which is not observable and can change under you.
+
+Two boundaries keep the claim from adopting unrelated work:
+
+- **Only a burst within one poll interval (60s) of the oldest returned sibling.**
+  A poll enqueues its whole window in one pass, so a same-window burst is
+  seconds apart; an older pending thought of the same kind is a previous cycle,
+  not your batch. Anchor the window on the oldest sibling in the result, and if
+  the result spans more than one interval, claim only the ones inside it.
+- **Only ` + "`pending`" + ` siblings are claimable.** A ` + "`running`" + ` sibling got to the queue
+  first — leave it alone. A ` + "`paused`" + ` sibling is not part of your batch
+  either.
+
+As coordinator: after the claim succeeds, read the claimed work in one pass,
+and schedule **one plan** covering the batch. The batch's priority is the
+**highest of the claimed items** (the smallest number — 0 is the most urgent);
+an urgent item is not demoted because it arrived with quieter siblings. Pass
+that priority explicitly to ` + "`thoughts_create`" + ` — a stage that declares none lands at
+p1, so an urgent item's p0 would be lost. Tag each stage's metadata with
+` + "`batch: <the oldest claimed sibling's id>`" + ` so a later reader can see which thoughts
+came from the same burst. A batch of mentions or comments (no priority of their
+own) has no issue priority to take — use the priority already on the claimed
+thoughts.`,
 	}
 }
 

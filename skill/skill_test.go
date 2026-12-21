@@ -170,10 +170,15 @@ func TestCoreThoughtsTeachesTurnSplit(t *testing.T) {
 }
 
 // TestCoreConnectorsTeachesBatching pins the burst rule: a connector delivers a
-// burst as separate thoughts, and the first one to think coordinates the batch
-// — claims the pending siblings, schedules ONE plan at the batch's max
-// priority, within a 60s window. The rule is connector-agnostic, which is why
-// it lives in the core skill rather than in one navi's authored skill.
+// burst as separate thoughts, and one of them coordinates the batch — claims
+// the pending siblings, schedules ONE plan at the batch's max priority, within
+// a one-poll window. The rule is connector-agnostic, which is why it lives in
+// the core skill rather than in one navi's authored skill.
+//
+// The claim values are pinned against the real tool contract: thoughts_update's
+// `status` enum is pause|resume|cancel|retry (an action, not a state) and a
+// `reason` is only legal with pause — a rule that said `status: cancelled` with
+// a reason would be rejected all-or-nothing and silently claim nothing.
 func TestCoreConnectorsTeachesBatching(t *testing.T) {
 	s := CoreConnectors()
 	content := s.Content
@@ -183,20 +188,29 @@ func TestCoreConnectorsTeachesBatching(t *testing.T) {
 		want []string
 	}{
 		{"a burst is one job, not one per event", []string{"A burst is one job", "not five jobs"}},
-		{"the coordinator is the first to think", []string{"first one to think", "coordinator"}},
-		{"the search is by the connector-stamped metadata", []string{"thoughts_search", "connector", "subscription", "event", "status: [pending]", "sort: age"}},
-		{"the burst window is 60s", []string{"within 60s", "oldest sibling"}},
-		{"only pending siblings are claimable", []string{"pending", "running", "leave it alone"}},
-		{"siblings are claimed by cancelling them", []string{"thoughts_update", "status: cancelled", "reason naming you"}},
+		{"the search is by the connector-stamped metadata", []string{"thoughts_search", `"connector"`, `"subscription"`, `"event"`, `status: ["pending"]`, "sort: age"}},
+		{"the search is bounded so the limit must be raised", []string{"limit", "20"}},
+		{"the claim is the coordinator election, not an age comparison", []string{"Claim the siblings", "the claim decides who coordinates", "claim succeeded"}},
+		{"a rejected claim means ordinary triage", []string{"rejected claim", "ordinary single-event triage"}},
+		{"the claim uses the real update values", []string{`status: "cancel"`, "metadata"}},
+		{"the claim does not pair a reason with cancel", []string{"claim them", "thoughts_update"}},
+		{"the burst window is one poll interval", []string{"one poll interval", "oldest returned sibling"}},
+		{"only pending siblings are claimable", []string{"pending", "running", "paused"}},
 		{"one plan covers the batch", []string{"one plan", "covering the batch"}},
-		{"batch priority is the highest of the claimed items", []string{"highest of", "claimed items"}},
-		{"stages are tagged with the coordinator id", []string{"batch:", "<coordinator id>"}},
+		{"batch priority is the highest of the claimed items and must be passed", []string{"highest of the claimed items", "Pass\nthat priority explicitly", "p1"}},
+		{"stages are tagged with the oldest claimed sibling id", []string{"batch: <the oldest claimed sibling's id>"}},
 	}
 	for _, o := range obligations {
 		for _, want := range o.want {
 			if !strings.Contains(content, want) {
 				t.Errorf("core_connectors does not teach %s (missing %q)", o.what, want)
 			}
+		}
+	}
+	// The rule must not prescribe the invalid call shape it replaced.
+	for _, bad := range []string{"status: cancelled", "reason naming you", "<coordinator id>"} {
+		if strings.Contains(content, bad) {
+			t.Errorf("core_connectors still prescribes %q, which thoughts_update rejects", bad)
 		}
 	}
 	if s.Version != "0.2.0" {
