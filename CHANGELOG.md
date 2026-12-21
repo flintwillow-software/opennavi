@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Idle portal SSE streams are kept alive (NAVI-391)** — the gateway stream handler now emits a periodic `: keepalive` comment while no events are pending, so an idle portal connection is no longer dropped by an intermediary read timeout; the comment carries no event and is ignored by clients (gateway writer and client parsing each covered by a test). — `Semver: patch`
+
 ## [0.9.0] - 2026-12-21
 
 ### Added
