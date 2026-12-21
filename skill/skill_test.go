@@ -170,49 +170,79 @@ func TestCoreThoughtsTeachesTurnSplit(t *testing.T) {
 }
 
 // TestCoreConnectorsTeachesBatching pins the burst rule: a connector delivers a
-// burst as separate thoughts, and one of them coordinates the batch — claims
-// the pending siblings, schedules ONE plan at the batch's max priority, within
-// a one-poll window. The rule is connector-agnostic, which is why it lives in
-// the core skill rather than in one navi's authored skill.
+// burst as separate thoughts, and one of them coordinates the batch — it claims
+// the pending siblings and, if the claim commits, schedules ONE plan at the
+// batch's max priority within a one-poll window. The rule is connector-agnostic,
+// which is why it lives in the core skill rather than in one navi's authored
+// skill.
 //
-// The claim values are pinned against the real tool contract: thoughts_update's
-// `status` enum is pause|resume|cancel|retry (an action, not a state) and a
-// `reason` is only legal with pause — a rule that said `status: cancelled` with
-// a reason would be rejected all-or-nothing and silently claim nothing.
+// It pins the real tool contract, not phrasing: thoughts_update's `status` enum
+// is pause|resume|cancel|retry (an action, not a state) and a `reason` is only
+// legal with pause, so the claim must be `status: cancel` with no reason and a
+// metadata tag; the search must carry the connector-stamped metadata keys, an
+// explicit limit, and the event-kind vocabulary so a thought can pick its own
+// kind from its notification; the election is a claim that is not retried.
 func TestCoreConnectorsTeachesBatching(t *testing.T) {
 	s := CoreConnectors()
 	content := s.Content
 
-	obligations := []struct {
-		what string
-		want []string
-	}{
-		{"a burst is one job, not one per event", []string{"A burst is one job", "not five jobs"}},
-		{"the search is by the connector-stamped metadata", []string{"thoughts_search", `"connector"`, `"subscription"`, `"event"`, `status: ["pending"]`, "sort: age"}},
-		{"the search is bounded so the limit must be raised", []string{"limit", "20"}},
-		{"the claim is the coordinator election, not an age comparison", []string{"Claim the siblings", "the claim decides who coordinates", "claim succeeded"}},
-		{"a rejected claim means ordinary triage", []string{"rejected claim", "ordinary single-event triage"}},
-		{"the claim uses the real update values", []string{`status: "cancel"`, "metadata"}},
-		{"the claim does not pair a reason with cancel", []string{"claim them", "thoughts_update"}},
-		{"the burst window is one poll interval", []string{"one poll interval", "oldest returned sibling"}},
-		{"only pending siblings are claimable", []string{"pending", "running", "paused"}},
-		{"one plan covers the batch", []string{"one plan", "covering the batch"}},
-		{"batch priority is the highest of the claimed items and must be passed", []string{"highest of the claimed items", "Pass\nthat priority explicitly", "p1"}},
-		{"stages are tagged with the oldest claimed sibling id", []string{"batch: <the oldest claimed sibling's id>"}},
-	}
-	for _, o := range obligations {
-		for _, want := range o.want {
-			if !strings.Contains(content, want) {
-				t.Errorf("core_connectors does not teach %s (missing %q)", o.what, want)
-			}
+	// The search query: the metadata keys it filters on, the pending filter,
+	// the age order, a raised limit, and the kind vocabulary the thought can
+	// actually resolve from its own notification (no <your own ...> placeholders).
+	for _, want := range []string{
+		`metadata: {"connector": "<name>", "subscription": "<name>", "event": "<kind>"}`,
+		`status: ["pending"]`,
+		"sort: age",
+		"limit: 50",
+		"issue_assigned", "issue_mentioned", "issue_status_changed", "comment_on_my_issue",
+	} {
+		if !strings.Contains(content, want) {
+			t.Errorf("core_connectors search query missing %q", want)
 		}
 	}
-	// The rule must not prescribe the invalid call shape it replaced.
-	for _, bad := range []string{"status: cancelled", "reason naming you", "<coordinator id>"} {
-		if strings.Contains(content, bad) {
-			t.Errorf("core_connectors still prescribes %q, which thoughts_update rejects", bad)
+	if strings.Contains(content, "<your own event kind>") || strings.Contains(content, `"subscription": <name>`) {
+		t.Error("core_connectors leaves an unaddressable placeholder the thought cannot resolve")
+	}
+
+	// The election: claimed, all-or-nothing, first to commit wins, not retried.
+	for _, want := range []string{
+		"**claim** decides which",
+		"one batch",
+		"status: cancel",
+		`metadata: {batch: <the oldest id you read from the search>}`,
+		"all-or-nothing",
+		"first to commit wins",
+		"Do not retry the claim",
+		"single-event triage",
+	} {
+		if !strings.Contains(content, want) {
+			t.Errorf("core_connectors claim rule missing %q", want)
 		}
 	}
+	// No `reason` with the cancel, and no state name where an action belongs.
+	if strings.Contains(content, "status: cancelled") {
+		t.Error("core_connectors prescribes status: cancelled; the enum is cancel")
+	}
+	if strings.Contains(content, "reason naming") || strings.Contains(content, "reason:") {
+		t.Error("core_connectors pairs a reason with a cancel; reason is pause-only")
+	}
+
+	// The boundaries and the coordinator's obligations.
+	for _, want := range []string{
+		"one poll interval",
+		"oldest returned sibling",
+		"running", "paused",
+		"one plan",
+		"highest",
+		"Pass that priority",
+		"p1",
+		"batch: <the oldest claimed sibling's id>",
+	} {
+		if !strings.Contains(content, want) {
+			t.Errorf("core_connectors batch rule missing %q", want)
+		}
+	}
+
 	if s.Version != "0.2.0" {
 		t.Errorf("core_connectors version = %q, want 0.2.0 (batch rule)", s.Version)
 	}
