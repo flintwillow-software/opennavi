@@ -308,7 +308,7 @@ func (f frame) render(header string, body []string, footer string) string {
 		if st == nil {
 			st = f.theme.Warn
 		}
-		content = append(content, fit(" "+st(f.notice), f.width))
+		content = append(content, fit(" "+st(sanitizeLine(f.notice)), f.width))
 	}
 	groups = append(groups, content)
 
@@ -473,7 +473,7 @@ func (f frame) headerRegion() string {
 		if st == nil {
 			st = f.theme.Subtle
 		}
-		right = st(f.subtitle)
+		right = st(sanitizeLine(f.subtitle))
 	}
 	gap := f.width - displayWidth(left) - displayWidth(right) - 2
 	if gap < 1 {
