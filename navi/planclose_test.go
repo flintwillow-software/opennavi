@@ -214,7 +214,7 @@ func TestDrainedPlanGetsAVerificationCheck(t *testing.T) {
 	if len(check.DependsOn) != 1 || check.DependsOn[0] != "t3" {
 		t.Fatalf("check depends_on = %v, want the plan's sink [t3]", check.DependsOn)
 	}
-	for _, want := range []string{"t1", "t2", "t3", "Verify what the plan actually produced"} {
+	for _, want := range []string{"t1", "t2", "t3", "Verify what the plan actually produced", "gh pr checks"} {
 		if !strings.Contains(check.Prompt, want) {
 			t.Fatalf("check prompt does not mention %q:\n%s", want, check.Prompt)
 		}
@@ -589,6 +589,27 @@ func TestGraphChangeClosesADrainedPlanWithoutCompletion(t *testing.T) {
 	time.Sleep(250 * time.Millisecond)
 	if got := verifications(n); len(got) != 1 {
 		t.Fatalf("repeat graph change produced %d checks, want 1: %v", len(got), ids(got))
+	}
+}
+
+// TestPlanClosePromptAsksForPullRequestChecks pins NAVI-694: a plan that
+// delivered a pull request is not verified by re-running the suite, because
+// a PR can be MERGEABLE while its required checks are red (a changelog gate,
+// a lint job). The generated check is told to read the PR's own checks.
+func TestPlanClosePromptAsksForPullRequestChecks(t *testing.T) {
+	prompt := planClosePrompt([]*thought.Thought{
+		{ID: "t1", Prompt: "open the pull request"},
+		{ID: "t2", Prompt: "add the changelog entry", DependsOn: []string{"t1"}},
+	})
+	for _, want := range []string{
+		"Verify what the plan actually produced",
+		"If the plan opened a pull request",
+		"gh pr checks",
+		"MERGEABLE but not green",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("planClosePrompt does not mention %q:\n%s", want, prompt)
+		}
 	}
 }
 

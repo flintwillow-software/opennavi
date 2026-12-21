@@ -279,7 +279,9 @@ func planID(sinks []string) string {
 // planClosePrompt names the plan's stages with what each reported, then
 // asks for a concrete check. "Verify the result" alone invites a thought
 // that re-reads the transcript and agrees with itself, so the ask is
-// specific about what a check is.
+// specific about what a check is — including a delivered pull request,
+// whose own required checks are part of the result and are not covered by
+// running the suite locally.
 func planClosePrompt(plan []*thought.Thought) string {
 	const (
 		maxStages = 8
@@ -304,9 +306,11 @@ func planClosePrompt(plan []*thought.Thought) string {
 		}
 	}
 	b.WriteString("\nVerify what the plan actually produced: run the result if it is runnable " +
-		"(a build, tests, a read-back), otherwise inspect it directly. Report what you verified, " +
-		"what you could not verify, and any discrepancy you found. Do not start new implementation " +
-		"work — this thought exists to check the plan's result, not to extend it.")
+		"(a build, tests, a read-back), otherwise inspect it directly. If the plan opened a pull " +
+		"request, read that PR's checks too and report them — `gh pr checks <n>` for GitHub, or the " +
+		"forge's check API — a PR that is MERGEABLE but not green is not verified. Report what you " +
+		"verified, what you could not verify, and any discrepancy you found. Do not start new " +
+		"implementation work — this thought exists to check the plan's result, not to extend it.")
 	return b.String()
 }
 
