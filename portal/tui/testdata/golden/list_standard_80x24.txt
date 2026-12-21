@@ -1,10 +1,10 @@
  home [1] │ current [2] │ queue [3] │ settings [4]                              
  ────────────────────────────────────────────────────────────────────────────── 
-  Id         │ Prompt               │   Status   │   Priority │ Updated at      
-─────────────┼──────────────────────┼────────────┼────────────┼───────────────  
-▸ t-run      │ summarise the relea… │  running   │          2 │ YYYY-MM-DD…      
-·············┼······················┼············┼············┼···············  
-  t-pending  │ draft the migration… │  blocked   │          4 │ YYYY-MM-DD…      
+  Id         │ Prompt       │   Status   │   Priority │ Output                  
+─────────────┼──────────────┼────────────┼────────────┼────────────────────     
+▸ t-run      │ summarise t… │  running   │          2 │ ⚙ note_write            
+·············┼··············┼············┼············┼····················     
+  t-pending  │ draft the m… │  blocked   │          4 │                         
                                                                                 
                                                                                 
                                                                                 

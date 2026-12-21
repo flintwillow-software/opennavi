@@ -993,25 +993,31 @@ func TestHomeViewAgentPreview(t *testing.T) {
 	if m.mode != ModeList {
 		t.Fatal("test expects home view")
 	}
-	if !strings.Contains(m.View(), "writing a hello world") {
-		t.Errorf("delta preview missing from the row:\n%s", m.View())
+	// The running thought's live output is the queue table's LAST column
+	// (NAVI-702): the preview heads that column, truncated to its width.
+	if !strings.Contains(m.View(), "Output") || !strings.Contains(m.View(), "writing a hell") {
+		t.Errorf("delta preview missing from the Output column:\n%s", m.View())
 	}
-	// Tool activity shows on the row and in the status activity line.
+	// Tool activity replaces the delta in the same column, and is NOT repeated
+	// as a footer/header activity line any more.
 	observe(broker, "run1", agent.AgentEvent{
 		Type: agent.AgentEventToolCall,
 		Tool: &agent.ToolUpdate{ToolCallID: "c1", Name: "note_write", Input: json.RawMessage(`{"title":"x"}`)},
 	})
 	drain(m)
-	if !strings.Contains(m.View(), "⚙ note_write") || !strings.Contains(m.View(), "run1 ·") {
-		t.Errorf("tool preview / activity line missing:\n%s", m.View())
+	if !strings.Contains(m.View(), "⚙ note_write") {
+		t.Errorf("tool preview missing from the Output column:\n%s", m.View())
 	}
-	// Completion clears the activity line.
+	if strings.Contains(m.View(), "run1 ·") {
+		t.Errorf("queue page still shows the activity line in the chrome:\n%s", m.View())
+	}
+	// Completion clears the activity from the column.
 	if err := q.Complete("run1", ""); err != nil {
 		t.Fatal(err)
 	}
 	drain(m)
-	if strings.Contains(m.View(), "run1 ·") && m.active != "" {
-		t.Errorf("activity line not cleared after completion:\n%s", m.View())
+	if strings.Contains(m.View(), "⚙ note_write") && m.active != "" {
+		t.Errorf("output column not cleared after completion:\n%s", m.View())
 	}
 }
 

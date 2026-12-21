@@ -2223,11 +2223,11 @@ func (m *tuiModel) render() string {
 	if f.status == "" && m.mode == ModeHome {
 		f.status = m.homeSummary()
 	}
-	if m.mode == ModeList && m.active != "" {
-		f.status = sanitizeLine(m.activeID + " · " + m.active)
-		if m.status != "" {
-			f.status += "   " + sanitizeLine(m.status)
-		}
+	if m.mode == ModeList && m.status != "" {
+		// The running thought's output is the table's last column now, not a
+		// footer activity line (NAVI-702). A transient message still rides
+		// the status bar.
+		f.status = sanitizeLine(m.status)
 	}
 	f.help = m.helpText(f)
 
@@ -2261,9 +2261,8 @@ func (m *tuiModel) headerSubtitle() string {
 	// The queue's filter/sort moved to the STATUS BAR (left of the keybind
 	// hint): it is a property of the screen's controls, not a title, and the
 	// header row it occupied was a gap between the chrome and the table.
-	if m.active != "" {
-		return sanitizeLine(m.activeID + " · " + m.active)
-	}
+	// The running thought's output is no longer a header line either: it
+	// rides the table's last column (NAVI-702).
 	return ""
 }
 
@@ -2696,7 +2695,7 @@ func itoa(n int) string { return strconv.Itoa(n) }
 
 // bodyList draws the selected type's page from the descriptor-resolved
 // columns, decorating each row with the live overlay (status, a derived
-// blocked flag, a checkpoint marker, a running preview).
+// blocked flag, a checkpoint marker, a running output column).
 func (m *tuiModel) bodyList(f frame) []string {
 	if _, ok := m.currentType(); !ok {
 		return []string{" " + m.theme.Subtle("(waiting for the navi's object types…)")}
@@ -2718,7 +2717,7 @@ func (m *tuiModel) bodyList(f frame) []string {
 	}
 
 	// The rows are a grid: a marker gutter, the declared columns separated by
-	// a rule, and a trailing flags/activity gutter. The grid draws the
+	// a rule, and a trailing flags gutter. The grid draws the
 	// header, the rule beneath it, and the rows from ONE column model, so the
 	// header and the body cannot drift apart.
 	g := m.buildGrid(f)
@@ -2748,6 +2747,44 @@ type grid struct {
 	gutterW int
 }
 
+// outputField is the queue table's trailing live-output column. It is not a
+// declared descriptor field: the thought's current activity is model state the
+// event stream updates faster than a surface re-read, so the TUI appends this
+// column to the resolved list (NAVI-702). The field name cannot collide with a
+// declared field — no navi declares `output` on the thought type today, and a
+// collision would simply shadow the cell below.
+const outputField = "output"
+
+// outputColumn is the synthetic last column the queue table renders the
+// running thought's live output in.
+func outputColumn() view.Column {
+	return view.Column{Field: outputField, Label: "Output", Kind: object.KindText}
+}
+
+// withOutputColumn appends the live-output column to the descriptor-resolved
+// columns when the page has any activity to show (NAVI-702). A quiet page gets
+// no column, so the table looks exactly as the descriptor describes it.
+func (m *tuiModel) withOutputColumn(cols []view.Column) []view.Column {
+	if len(cols) == 0 || !m.pageHasActivity() {
+		return cols
+	}
+	for _, c := range cols {
+		if c.Field == outputField {
+			return cols
+		}
+	}
+	out := make([]view.Column, 0, len(cols)+1)
+	out = append(out, cols...)
+	return append(out, outputColumn())
+}
+
+// outputCell is the value of the queue's live-output column for one row: the
+// running thought's activity preview, empty for every other row. Single-line
+// by construction — the preview is sanitized when it lands (NAVI-704).
+func (m *tuiModel) outputCell(id string) string {
+	return m.badges[id].activity
+}
+
 // buildGrid resolves the descriptor's columns against the frame.
 func (m *tuiModel) buildGrid(f frame) grid {
 	// The marker column is two cells: the selection glyph and a space.
@@ -2756,13 +2793,9 @@ func (m *tuiModel) buildGrid(f frame) grid {
 	for _, c := range g.cols {
 		g.widths = append(g.widths, c.width)
 	}
-	// The trailing gutter holds the flags and, where there is room, the
-	// running activity preview. It is computed here and used by both the row
-	// and the spine, so the two cannot disagree about where a column ends.
+	// The trailing gutter holds only the flags (checkpoint / verification). The
+	// running thought's output is a table column now, not a gutter (NAVI-702).
 	g.gutterW = flagsReserve
-	if f.innerWidth() >= activityMinFrame && m.pageHasActivity() {
-		g.gutterW += activityReserve
-	}
 	return g
 }
 
@@ -2815,7 +2848,7 @@ func (g grid) separator(th theme) string {
 }
 
 // row renders one data row: the marker gutter, each cell aligned by its
-// column's kind, the flags, and the activity preview.
+// column's kind (the live-output column included), and the flags.
 func (g grid) row(th theme, m *tuiModel, i int, row view.Row) []string {
 	b := m.badges[row.ID]
 
@@ -2842,6 +2875,12 @@ func (g grid) row(th theme, m *tuiModel, i int, row view.Row) []string {
 		if c.column.Field == "id" {
 			raw = truncateLeft(raw, c.width, "…")
 		}
+		// The live-output column reads from the event overlay, not the
+		// declared fields: it is the running thought's preview, blank on
+		// every other row.
+		if c.column.Field == outputField {
+			raw = truncate(sanitizeLine(m.outputCell(row.ID)), c.width, "…")
+		}
 		cell := alignCell(raw, c.width, c.align)
 		// Status is an enum: colour it so the eye finds a row's state without
 		// reading every word. The text is identical either way.
@@ -2864,9 +2903,6 @@ func (g grid) row(th theme, m *tuiModel, i int, row view.Row) []string {
 	}
 	line += " " + th.Subtle(flags)
 
-	if b.activity != "" && g.gutterW > flagsReserve {
-		line += " " + th.Subtle("«"+truncate(sanitizeLine(b.activity), activityReserve-2, "…"))
-	}
 	return []string{line}
 }
 
@@ -2939,9 +2975,9 @@ type laidOutColumn struct {
 }
 
 // columnLayout sizes the descriptor's columns to the frame. It reserves room
-// for the leading marker, the trailing flags, and the activity preview, then
-// distributes what is left. A text column absorbs the slack so a prompt has
-// room to be read; everything else keeps a floor so a header stays legible.
+// for the leading marker and the trailing flags, then distributes what is
+// left. A text column absorbs the slack so a prompt has room to be read;
+// everything else keeps a floor so a header stays legible.
 func (m *tuiModel) columnLayout(frameWidth int) []laidOutColumn {
 	const (
 		// leading is the marker column: the selection glyph and the space
@@ -2966,22 +3002,20 @@ func (m *tuiModel) columnLayout(frameWidth int) []laidOutColumn {
 		return nil
 	}
 
+	// The running thought's live output is the table's LAST column now
+	// (NAVI-702), appended after the empty-column prune: its cells come from
+	// the live overlay, not from the page, so the prune cannot judge it.
+	cols = m.withOutputColumn(cols)
+	if len(cols) == 0 {
+		return nil
+	}
+
 	// The flags gutter (checkpoint / verification markers) is part of every
 	// row, so its room is reserved before the columns are sized — otherwise
 	// the markers are the first thing squeezed off the edge, and a flag that
 	// silently disappears is exactly the "advertised but does not work"
 	// defect this revamp exists to remove.
 	flags := flagsReserve
-
-	// The activity preview shares the row with the columns. Reserve room for
-	// it only when the page actually has one to show, and only when the
-	// terminal is wide enough: reserving unconditionally left a dead gap
-	// before the right rail on every page whose thoughts were not running,
-	// which is most of them.
-	activity := 0
-	if frameWidth >= activityMinFrame && m.pageHasActivity() {
-		activity = activityReserve
-	}
 
 	// Each column after the first costs a separator: " " + rule + " ".
 	seps := 0
@@ -2991,14 +3025,9 @@ func (m *tuiModel) columnLayout(frameWidth int) []laidOutColumn {
 
 	// avail is exactly the space the columns may occupy: the inner width less
 	// the marker column, the inter-column separators, and the trailing gutter
-	// (flags plus, where reserved, the activity preview). Deriving it this way
-	// — rather than subtracting loose constants — is what makes the row fill
-	// its width and the rule reach the rail.
-	gutter := flags
-	if activity > 0 {
-		gutter += activity
-	}
-	avail := frameWidth - leading - gutter - seps
+	// (flags). Deriving it this way — rather than subtracting loose constants
+	// — is what makes the row fill its width and the rule reach the rail.
+	avail := frameWidth - leading - flags - seps
 	if avail < 1 {
 		avail = 1
 	}
@@ -3007,15 +3036,29 @@ func (m *tuiModel) columnLayout(frameWidth int) []laidOutColumn {
 	// one to illegibility: an id truncated to `t-pen…` and a status truncated
 	// to `runni…` tell the reader less than three whole columns would. The
 	// identity column and the text column are never dropped; the rest go from
-	// the end until the survivors fit at their floors.
-	keep := len(cols)
-	for keep > 2 {
-		if columnsMinTotal(cols[:keep], gap) <= avail {
+	// the end until the survivors fit at their floors. The live-output column
+	// is the page's one live signal, so it is kept like the identity column:
+	// when it is the last column the prune drops the column before it rather
+	// than the output itself.
+	keep := make([]view.Column, len(cols))
+	copy(keep, cols)
+	floor := 2
+	if keep[len(keep)-1].Field == outputField {
+		floor = 3 // identity, text, and the output column
+	}
+	for len(keep) > floor {
+		if columnsMinTotal(keep, gap) <= avail {
 			break
 		}
-		keep--
+		// Drop the last column that is NOT the live output: the output stays
+		// the last column of the survivors.
+		drop := len(keep) - 1
+		if keep[drop].Field == outputField {
+			drop--
+		}
+		keep = append(keep[:drop], keep[drop+1:]...)
 	}
-	cols = cols[:keep]
+	cols = keep
 
 	// Start every column at its natural width, capped. The inter-column
 	// separators are accounted for separately (seps), so they are NOT added
@@ -3027,7 +3070,10 @@ func (m *tuiModel) columnLayout(frameWidth int) []laidOutColumn {
 		w := naturalColumnWidth(c)
 		out[i] = laidOutColumn{column: c, width: w, align: alignFor(c.Kind)}
 		total += w
-		if c.Kind == object.KindText {
+		// The live-output column is KindText but must NOT absorb the slack
+		// the prompt column grows into: it is a fixed preview, not a
+		// paragraph.
+		if c.Kind == object.KindText && c.Field != outputField {
 			textIdx = i
 		}
 	}
@@ -3100,17 +3146,11 @@ const (
 	// flagsReserve is the display columns held back for the row's marker
 	// gutter (a checkpoint `C` and a verification `V`).
 	flagsReserve = 4
-	// activityReserve is the display columns held back for the running
-	// activity preview on a row.
-	activityReserve = 16
-	// activityMinFrame is the frame width below which the preview is dropped
-	// so the columns keep their room.
-	activityMinFrame = 90
 )
 
 // pageHasActivity reports whether any row on the current page has a running
 // activity preview to draw. The column layout uses it to decide whether to
-// reserve room for that preview, so a quiet page gets the width back.
+// append the live-output column, so a quiet page gets the width back.
 func (m *tuiModel) pageHasActivity() bool {
 	for _, row := range m.list.Rows {
 		if m.badges[row.ID].activity != "" {
