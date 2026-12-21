@@ -168,3 +168,38 @@ func TestCoreThoughtsTeachesTurnSplit(t *testing.T) {
 		}
 	}
 }
+
+// TestCoreConnectorsTeachesBatching pins the burst rule: a connector delivers a
+// burst as separate thoughts, and the first one to think coordinates the batch
+// — claims the pending siblings, schedules ONE plan at the batch's max
+// priority, within a 60s window. The rule is connector-agnostic, which is why
+// it lives in the core skill rather than in one navi's authored skill.
+func TestCoreConnectorsTeachesBatching(t *testing.T) {
+	s := CoreConnectors()
+	content := s.Content
+
+	obligations := []struct {
+		what string
+		want []string
+	}{
+		{"a burst is one job, not one per event", []string{"A burst is one job", "not five jobs"}},
+		{"the coordinator is the first to think", []string{"first one to think", "coordinator"}},
+		{"the search is by the connector-stamped metadata", []string{"thoughts_search", "connector", "subscription", "event", "status: [pending]", "sort: age"}},
+		{"the burst window is 60s", []string{"within 60s", "oldest sibling"}},
+		{"only pending siblings are claimable", []string{"pending", "running", "leave it alone"}},
+		{"siblings are claimed by cancelling them", []string{"thoughts_update", "status: cancelled", "reason naming you"}},
+		{"one plan covers the batch", []string{"one plan", "covering the batch"}},
+		{"batch priority is the highest of the claimed items", []string{"highest of", "claimed items"}},
+		{"stages are tagged with the coordinator id", []string{"batch:", "<coordinator id>"}},
+	}
+	for _, o := range obligations {
+		for _, want := range o.want {
+			if !strings.Contains(content, want) {
+				t.Errorf("core_connectors does not teach %s (missing %q)", o.what, want)
+			}
+		}
+	}
+	if s.Version != "0.2.0" {
+		t.Errorf("core_connectors version = %q, want 0.2.0 (batch rule)", s.Version)
+	}
+}

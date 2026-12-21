@@ -230,14 +230,43 @@ not outlive it.`,
 func CoreConnectors() Skill {
 	return Skill{
 		Name:        "core_connectors",
-		Description: "What connectors are: inbound stimuli and outbound service tools.",
+		Description: "What connectors are: inbound stimuli, outbound service tools, and batching a burst.",
 		AutoLoad:    true,
-		Version:     "0.1.0",
+		Version:     "0.2.0",
 		Content: `Connectors integrate the navi with a service in both directions. Inbound, a
 connector turns external events into thoughts — that work appears on your queue
 like any other. Outbound, a connector may supply tools that act on its service;
 those are ordinary tools and appear in your tool list.
-Connectors run outside your control: you do not start, stop, or configure them.`,
+Connectors run outside your control: you do not start, stop, or configure them.
+
+## A burst is one job, not one per event
+
+A connector delivers a burst as separate thoughts — five issues assigned in one
+sitting become five thoughts. They are not five jobs. The first one to think is
+the coordinator: by the time it reads this, the rest of the burst is already on
+the queue.
+
+Every connector-stamped thought carries ` + "`connector`" + `, ` + "`subscription`" + ` and ` + "`event`" + ` in its
+metadata, so the burst is one search away: ` + "`thoughts_search`" + ` with those
+three ` + "`metadata`" + ` values, ` + "`status: [pending]`" + `, ` + "`sort: age`" + `. Ordering by age
+puts the oldest sibling first — it is the one that has been thinking longest,
+and **if you are not it, stop**: the elder is coordinating the batch (or has
+already planned it), and your job is ordinary single-event triage.
+
+Two boundaries keep this from adopting unrelated work:
+
+- **Only a burst within 60s of the oldest sibling.** The connector polls, so a
+  same-window burst lands inside one poll; older pending thoughts of the same
+  kind are a previous cycle, not your batch.
+- **Only ` + "`pending`" + ` siblings.** One that is ` + "`running`" + ` got to the queue
+  first — leave it alone.
+
+As coordinator: claim the siblings in one batch ` + "`thoughts_update`" + ` with
+` + "`status: cancelled`" + ` and a reason naming you, read the claimed work in one pass, and
+schedule **one plan** covering the batch. The batch's priority is the highest of
+the claimed items (the smallest number); an urgent item is not demoted because
+it arrived with quieter siblings. Tag each stage's metadata with ` + "`batch:\n<coordinator id>`" + ` so a later reader can see which thoughts came from the
+same burst.`,
 	}
 }
 
