@@ -32,8 +32,10 @@ durable record, not a second chat object — and it **cycles** instead of
 completing after one turn: `pending → running → awaiting_input → pending → …
 → complete`. Between turns it is dormant (`awaiting_input`), holds no slot, and
 waits for the user's next message (which wakes it at its own priority); only an
-explicit portal end completes it — closing the chat window is a no-op and no
-timer or idle sweep closes it. See [runtime.md](./runtime.md) and
+explicit portal end completes it — stopping a running turn is a separate
+gesture that aborts the inference and parks it `paused` with its partial output
+persisted to the transcript, and closing the chat window is a no-op; no timer
+or idle sweep closes it. See [runtime.md](./runtime.md) and
 [ADR 0050](../adr/0050-foreground-thoughts.md).
 
 **The plan graph is mutable while it runs.** A thought that discovers the plan
@@ -81,8 +83,9 @@ runtime threshold's. See [runtime.md](./runtime.md) and
 
 - **Portals** are human-facing observation and control surfaces (CLI, TUI,
   WebUI). They list, schedule, and steer thoughts, and bind the foreground
-  conversation's two actions: `respond` wakes a waiting conversation and
-  `end` explicitly closes it.
+  conversation's gestures: `respond` wakes a waiting conversation, `stop`
+  aborts a running turn (paused, resumable), and `end` explicitly closes an
+  awaiting one.
 - **Connectors** are **bidirectional service integrations** (gateway webhooks,
   cron schedules, Discord/Slack/MQTT/email adapters, GitHub). Inbound they turn
   external stimuli into thoughts and manage their lifecycles; outbound they

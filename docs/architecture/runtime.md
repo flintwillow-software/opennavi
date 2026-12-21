@@ -107,6 +107,7 @@ Handle API exposed as `n.Thoughts`:
 | `RouteMessage(id, msg)` | Lifecycle-aware delivery: queued → append, running → steer (a running conversation → Context append + unconsumed input), paused → resume, awaiting_input → respond, terminal → reject |
 | `Respond(id, msg)` | Wake an awaiting conversation: append `msg` to `Context`, `awaiting_input → pending` at the thought's own priority, emit the wake and delivery ack (`path respond`) |
 | `CloseAwaiting(id, source)` | Explicit portal end of an awaiting conversation: `awaiting_input → complete` (never `cancelled`), stamp `closed_by = source`, emit `EventCompleted` (detail `closed`) |
+| `Stop(id)` | Active-cancel of a running thought (portal `stop`): validates `running` (any other state refused with a lifecycle error naming it), hands the id to the runtime-wired `TurnStopper` outside the lock (`ErrTurnStopUnavailable` when none is registered); the runner aborts the in-flight turn, snapshots the checkpoint and persists the partial transcript, and the worker parks it `paused` deliberately (resumable via `Resume`; never `cancelled`/`complete`/`failed`) |
 | `Transcript(id, after, limit)` | Read a thought's conversation, live and historical, bounded by cursor + limit ([ADR 0011](../adr/0011-persistence-is-a-datastore-component.md)) |
 | `OnEvent(fn)` | Observe queue events (portal/connector fanout) |
 | `Pause` / `Resume` / `Cancel` / `Retry` / `BumpPriority` | Control (`Cancel` refuses a running thought — pause first — and refuses an `awaiting_input` conversation: close it instead) |
@@ -116,13 +117,19 @@ Handle API exposed as `n.Thoughts`:
 Semantics preserved from today's queue: priority scheduling, slot management,
 preemption, foreground reservation, crash recovery, park-with-checkpoint, and
 memory-first persistence with a dirty-set flusher. `Respond`,
-`CloseAwaiting`, `EndTurn`, and the graph mutations (`Update`,
+`CloseAwaiting`, `Stop`, `EndTurn`, and the graph mutations (`Update`,
 `UpdateDependencies`, `InsertBetween`) live on the concrete `*thought.Queue`
 the navi holds (`n.Thoughts`) — `ThoughtSystem` is deliberately not widened,
 so a component cannot rewire a plan and the model reaches the seam through
 `thoughts_update`; the component-facing `thought.ThoughtSystem` interface
-carries the rest, and portals reach the two conversation operations through
-the object surface's declared `respond` and `end` actions.
+carries the rest, and portals reach the gesture operations through the object
+surface's declared `respond`, `end`, and `stop` actions. The two newest portal
+capabilities are optional interfaces so existing `Portal` implementations stay
+unbroken: `portal.ConversationEnder` (`Control.EndConversation` →
+`CloseAwaiting(id, "portal")`) and `portal.TurnStopper`
+(`Control.StopTurn` → `Queue.Stop`), each authorized fail-closed by
+`portal.ActionEnd` / `portal.ActionStop` (`act:thought.end` /
+`act:thought.stop`).
 
 **Doors and granularity.** Connector messages are thought-per-message (discrete,
 schedulable work). Portals attach/steer existing thoughts or schedule new ones.
@@ -267,12 +274,22 @@ decision 10):
   the answer. The TUI's quit is just leaving the view.
 - **Stopping a running turn is a separate gesture from ending.** `Cancel` does
   not apply to a running thought (the queue refuses it: pause it first) and
-  does not close an awaiting conversation. The portal's running-thought stop
-  is its existing `pause` action: the queue moves the thought out of `running`
-  to `paused` (`ParkDeliberate`, slot released, thread resumable via
-  `Resume`) — it never marks a conversation `cancelled`. The state an actively
-  stopped conversation should land in is still an open question in ADR 0050
-  (open question 2); the shipped portal parks a running turn as `paused`.
+  does not close an awaiting conversation. The active-cancel gesture is
+  `Queue.Stop(id)` (the portal's `stop` action, `Control.StopTurn`): it
+  validates that the thought is `running` — a pending, paused, awaiting,
+  failed, or terminal thought is refused with a lifecycle error naming its
+  state — and hands the id to the runtime-wired `TurnStopper` outside the
+  queue lock (`ErrTurnStopUnavailable` when none is registered). The in-flight
+  registry marks the run user-stopped and aborts the agent (`Agent.Abort()`),
+  the runner distinguishes that from shutdown cancellation, snapshots the
+  checkpoint, and persists the partial conversation to the thought's
+  transcript (`persistConversation` → `SubmitTranscript` — the log), returning
+  a stop sentinel so the worker parks the thought with `PauseWithCheckpoint`
+  → `paused` (`ParkDeliberate`, slot released, resumable via `Resume`). It
+  never marks the thought `complete`, `cancelled`, or `failed`. The state an
+  actively stopped conversation lands in was ADR 0050's open question 2; the
+  operator ruling of 2026-12-16 settled it as **paused with the partial output
+  written to the log**, and that is what the shipped portal does.
 - **Explicit end is the `end` action → `CloseAwaiting(id, source)`.** It
   applies only to `awaiting_input`: it validates the state (any other state is
   a lifecycle error naming it), transitions to `complete` — **never
@@ -387,15 +404,17 @@ applies only when the config names none.
 
 **Surfaces.** `thought` is an object type whose `status` enum includes
 `awaiting_input` and whose declared actions include `respond` (a message that
-wakes an awaiting conversation through `Queue.Respond`) and `end` (Confirm;
-`CloseAwaiting(id, "portal")`). The TUI's status filter vocabulary includes
-`awaiting_input` so `object.Query.Filter` can select waiting conversations; the
-current-thought view names it `awaiting input` (distinct from `paused`) and
-shows a `reply ›` box; the chain DAG seeds awaiting conversations and draws
-them with their own `◌` glyph and colour rather than collapsing them into
-`paused` or the flat fallback. Sending a message to an awaiting conversation
-dispatches `respond` rather than enqueueing a new thought; the `e` binding
-(`end`) is offered only for `awaiting_input`. The metrics collector tracks the
+wakes an awaiting conversation through `Queue.Respond`), `stop` (the
+active-cancel gesture on a running thought through `Queue.Stop`), and `end`
+(Confirm; `CloseAwaiting(id, "portal")`). The TUI's status filter vocabulary
+includes `awaiting_input` so `object.Query.Filter` can select waiting
+conversations; the current-thought view names it `awaiting input` (distinct
+from `paused`) and shows a `reply ›` box; the chain DAG seeds awaiting
+conversations and draws them with their own `◌` glyph and colour rather than
+collapsing them into `paused` or the flat fallback. Sending a message to an
+awaiting conversation dispatches `respond` rather than enqueueing a new
+thought; the `x` binding (`stop`) is offered only for `running` and the `e`
+binding (`end`) only for `awaiting_input`. The metrics collector tracks the
 state exactly: `opennavi_thoughts_by_status{status="awaiting_input"}` and the
 `in_queue` gauge (pending + paused + awaiting_input) key on
 `EventAwaitingInput`, the `responded` and `auto-continued` `EventResumed`
@@ -1112,7 +1131,10 @@ The **webhook binding** is the reachable-endpoint transport alongside polling (A
   attach/control through a `portal.Authorizer` and applies the actions
   through the thought system it receives at `Start`. The gateway delegates
   to it, so a remote front-end can queue, steer, and manage thoughts in
-  another process.
+  another process. Its conversation-end and turn-stop capabilities are
+  optional interfaces (`portal.ConversationEnder`, `portal.TurnStopper`) so
+  a `Portal` implementation that does not offer them still satisfies the
+  interface; the gateway delegates both from `/portal/control`.
 
 The composition root package is named `navi`; connectors and portals never
 import it — they depend only on the component packages.
@@ -1151,9 +1173,10 @@ never widens — and the provider applies **before paging**, so a page stays ful
 and the gateway's remote binding are two bindings of the same contract, so a
 portal is written once.
 
-**Actions.** A type declares its actions — a thought steers, responds, ends,
-pauses, resumes, cancels, bumps, and retries (`respond` wakes an awaiting
-conversation through `Queue.Respond`; `end` is the explicit portal close
+**Actions.** A type declares its actions — a thought steers, responds, stops,
+ends, pauses, resumes, cancels, bumps, and retries (`respond` wakes an awaiting
+conversation through `Queue.Respond`; `stop` is the active-cancel gesture on a
+running thought through `Queue.Stop`; `end` is the explicit portal close
 through `Queue.CloseAwaiting`, Confirm-gated and bound to `awaiting_input`); a
 todo completes, starts, and removes; a note removes — with optional JSON-Schema
 arguments. `Act` resolves the type and the
