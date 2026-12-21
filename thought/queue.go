@@ -1518,12 +1518,82 @@ func (q *Queue) preemptCandidate(t *Thought) string {
 			continue // can only preempt strictly lower priority
 		}
 		if victimID == "" || r.EffectivePriority() > victimPrio ||
-			(r.EffectivePriority() == victimPrio && q.preferNormalSlotVictim(t, r, victimID)) {
+			(r.EffectivePriority() == victimPrio &&
+				(q.preferFreshVictim(t, r, victimID) || q.preferNormalSlotVictim(t, r, victimID))) {
 			victimID = r.ID
 			victimPrio = r.EffectivePriority()
 		}
 	}
 	return victimID
+}
+
+// chainDepth counts the transitive DependsOn predecessors of t that have
+// reached ThoughtComplete — the chain work already invested behind t. A
+// predecessor that is missing, or that is not complete (pending, running,
+// paused, failed, cancelled), does not count and is not walked through: only
+// completion satisfies a dependency (ADR 0015 decision 3). The graph is
+// acyclic (validated at the door), and a visited set keeps a diamond from
+// being counted twice. lookup resolves an id to its thought — pass
+// q.findByID, which also finds completed thoughts in q.terminal. Caller
+// holds q.mu. Read-only and side-effect free.
+func chainDepth(t *Thought, lookup func(string) (*Thought, bool)) int {
+	if t == nil || lookup == nil {
+		return 0
+	}
+	seen := map[string]bool{t.ID: true}
+	depth := 0
+	var walk func(th *Thought)
+	walk = func(th *Thought) {
+		for _, dep := range th.DependsOn {
+			if seen[dep] {
+				continue
+			}
+			seen[dep] = true
+			d, ok := lookup(dep)
+			if !ok || d.Status != ThoughtComplete {
+				continue // not complete: no investment behind it, and no walk through it
+			}
+			depth++
+			walk(d)
+		}
+	}
+	walk(t)
+	return depth
+}
+
+// preferFreshVictim breaks a tie between two equally-low-priority victims in
+// favour of the one with the least invested chain work: parking a fresh head
+// costs one warm-up, while parking a mid-chain head discards the progress of
+// predecessors that already completed. It is consulted BEFORE
+// preferNormalSlotVictim, and it is a preference, not a guard — a strictly
+// higher-priority preemptor is unaffected (ADR 0035 decision 2), and equal
+// depths fall through to the slot-type tiebreak. Caller holds q.mu.
+func (q *Queue) preferFreshVictim(t, candidate *Thought, currentID string) bool {
+	if t == nil || candidate == nil || currentID == "" {
+		return false
+	}
+	current, ok := q.findByID(currentID)
+	if !ok {
+		return false
+	}
+	return chainDepth(candidate, q.findByID) < chainDepth(current, q.findByID)
+}
+
+// workItemKey names the work item a thought belongs to: the Huly issue
+// identifier a planner stamps on every thought it spawns for one issue
+// (metadata["identifier"]), otherwise the thought's own id, so an
+// identifier-less thought is its own singleton group. Diagnostics only —
+// victim selection itself is decided by chainDepth. It reads DependsOn the
+// same way the scheduler does, and never the implicit_dep tag, which is a
+// plan-skip marker rather than a scheduling edge.
+func workItemKey(t *Thought) string {
+	if t == nil {
+		return ""
+	}
+	if id := t.Metadata["identifier"]; id != "" {
+		return id
+	}
+	return t.ID
 }
 
 // preferNormalSlotVictim breaks a tie between two equally-low-priority victims:
