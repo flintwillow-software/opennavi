@@ -230,14 +230,77 @@ not outlive it.`,
 func CoreConnectors() Skill {
 	return Skill{
 		Name:        "core_connectors",
-		Description: "What connectors are: inbound stimuli and outbound service tools.",
+		Description: "What connectors are: inbound stimuli, outbound service tools, and batching a burst.",
 		AutoLoad:    true,
-		Version:     "0.1.0",
+		Version:     "0.2.0",
 		Content: `Connectors integrate the navi with a service in both directions. Inbound, a
 connector turns external events into thoughts — that work appears on your queue
 like any other. Outbound, a connector may supply tools that act on its service;
 those are ordinary tools and appear in your tool list.
-Connectors run outside your control: you do not start, stop, or configure them.`,
+Connectors run outside your control: you do not start, stop, or configure them.
+
+## A burst is one job, not one per event
+
+A connector delivers a burst as separate thoughts — five issues assigned in one
+sitting become five thoughts. They are not five jobs. One of them coordinates
+the batch, and the **claim** decides which.
+
+A thought a connector's inbound binding created carries ` + "`connector`" + `, ` + "`subscription`" + ` and
+` + "`event`" + ` in its metadata (the cron connector stamps only ` + "`schedule`" + `, so it has no
+siblings to find). Your own ` + "`event`" + ` is the kind of notification you were given —
+` + "`issue_assigned`" + `, ` + "`issue_mentioned`" + `, ` + "`issue_status_changed`" + `, or
+` + "`comment_on_my_issue`" + ` (whatever your connector's kinds are called) — and your
+` + "`connector`" + ` and ` + "`subscription`" + ` are the service and subscription that delivered
+it. Search for the burst:
+
+    thoughts_search with metadata: {"connector": "<name>", "subscription": "<name>", "event": "<kind>"},
+                   status: ["pending"], sort: age, limit: 50
+
+Pass an adequate ` + "`limit`" + ` — the search is bounded at 20 by default and 100 at most,
+and a truncated result would hide siblings.
+
+**The claim elects the coordinator.** There is no "oldest sibling" to compare
+yourself against — a thought in the middle of deciding is ` + "`running`" + `, never
+` + "`pending`" + `, so it never appears in its own search, and nothing tells it its own
+id. So:
+
+- **If the search returns a sibling, claim the ones inside the window** (below)
+  in one batch ` + "`thoughts_update`" + `, each entry ` + "`status: cancel`" + ` plus
+  ` + "`metadata: {batch: <the oldest id you read from the search>}`" + `. The batch is
+  all-or-nothing: **one thought's claim commits, and the first to commit wins**.
+  If it is rejected — a sibling already left ` + "`pending`" + ` (another coordinator
+  cancelled it, or the scheduler took it ` + "`running`" + `) — nothing was applied and the
+  claim is not yours. **Do not retry the claim**: continue as an ordinary
+  single-event triage. Retrying is how two thoughts end up coordinating one
+  batch.
+- **If the search returns no pending sibling**, there is nothing to batch *yet* —
+  a connector may still be enqueueing the rest of its poll, so do not read an
+  empty result as "no burst". Triage the single event; a later sibling will find
+  you ` + "`running`" + ` and leave the batch to you.
+
+So the coordinator is the thought whose claim **committed** — not the one that
+happened to start first, which is not observable and can change under you.
+
+Two boundaries keep the claim from adopting unrelated work:
+
+- **Only a burst within one poll interval (60s) of the oldest returned sibling.**
+  A poll enqueues its whole window in one pass, so a same-window burst is
+  seconds apart; an older pending thought of the same kind is a previous cycle,
+  not your batch. Claim only the siblings inside that window — the ones outside
+  it stay pending for whoever comes next.
+- **Only ` + "`pending`" + ` siblings are claimable.** A ` + "`running`" + ` sibling got to the queue
+  first — leave it alone. A ` + "`paused`" + ` sibling is not part of your batch either
+  (it is a deliberate shelf or a preempted run, not this burst's pending work).
+
+As coordinator: after the claim commits, read the claimed work in one pass, and
+schedule **one plan** covering the batch. The batch's priority is the **highest
+of the claimed items** (the smallest number — 0 is the most urgent); an urgent
+item is not demoted because it arrived with quieter siblings. Pass that priority
+explicitly to ` + "`thoughts_create`" + ` — a stage that declares none lands at p1, so an
+urgent item's p0 would be lost. If the claimed items carry no priority of their
+own (a batch of mentions or comments), use the priority already on those
+thoughts. Tag each stage's metadata with ` + "`batch: <the oldest claimed sibling's id>`" + `
+so a later reader can see which thoughts came from the same burst.`,
 	}
 }
 
