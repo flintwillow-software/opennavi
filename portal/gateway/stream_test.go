@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -259,5 +260,85 @@ func TestGatewayStreamFailsClosedWithoutAuthorizer(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("stream without authorizer = %d, want 403", resp.StatusCode)
+	}
+}
+
+// TestGatewayStreamSendsKeepAliveWhenIdle pins NAVI-391: an idle stream puts
+// an SSE comment on the wire so an intermediary's idle timeout does not close
+// a connection that is simply quiet. The resume query keeps the opening
+// snapshot out of the way, so the only traffic on the stream is the keepalive.
+func TestGatewayStreamSendsKeepAliveWhenIdle(t *testing.T) {
+	old := streamKeepAliveInterval
+	streamKeepAliveInterval = 20 * time.Millisecond
+	defer func() { streamKeepAliveInterval = old }()
+
+	srv, _, _ := newStreamServer(t, allowAll{})
+	req, err := http.NewRequest(http.MethodGet, srv.URL+"/portal/stream?identity=u&from=1&events=1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Accept", "text/event-stream")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	lines := make(chan string, 64)
+	go func() {
+		defer close(lines)
+		sc := bufio.NewScanner(resp.Body)
+		for sc.Scan() {
+			lines <- sc.Text()
+		}
+	}()
+
+	// The keepalive is the comment line, exactly as SSE defines one. Any data
+	// frames the fake surface seeded are allowed through: what matters is
+	// that a stream with nothing to say still puts a comment on the wire.
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case line, ok := <-lines:
+			if !ok {
+				t.Fatal("stream closed before a keepalive arrived")
+			}
+			if line == strings.TrimSuffix(keepAliveLine, "\n\n") {
+				return
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for an idle-stream keepalive")
+		}
+	}
+}
+
+// TestClientIgnoresKeepAliveComment pins the other half: the client's SSE
+// reader must ignore a comment line rather than treat it as a frame, so a
+// keepalive never disturbs the frames around it.
+func TestClientIgnoresKeepAliveComment(t *testing.T) {
+	body := keepAliveLine +
+		`data: {"kind":"delta","delta":{"type":"thought","id":"t1","op":"update"},"cursor":7}` + "\n\n" +
+		keepAliveLine
+	c := NewClient("http://127.0.0.1:0", nil)
+	sc := bufio.NewScanner(strings.NewReader(body))
+	sc.Buffer(make([]byte, 0, 64*1024), 8<<20)
+
+	// readFrames returns io.EOF at the end of the fabricated stream; the
+	// point is that the comments did not derail the frame between them.
+	if err := c.readFrames(sc, false); err != nil && err != io.EOF {
+		t.Fatalf("readFrames over a keepalive-wrapped frame = %v, want nil or EOF", err)
+	}
+	deltas, _, lost := c.deltas.ReadAfter(0)
+	if lost {
+		t.Fatal("the client reported a lost window after only two keepalives")
+	}
+	if len(deltas) != 1 || deltas[0].ID != "t1" {
+		t.Fatalf("deltas = %+v, want the single framed delta between the comments", deltas)
+	}
+	c.mu.Lock()
+	cursor := c.deltaCursor
+	c.mu.Unlock()
+	if cursor != 7 {
+		t.Fatalf("resume cursor = %d, want 7 from the framed delta", cursor)
 	}
 }
