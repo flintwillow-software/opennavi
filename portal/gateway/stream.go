@@ -21,13 +21,35 @@ import (
 // stream.
 //
 // The stream pushes: the loop is woken by the surface's delta window and the
-// observation mailbox, never by a timer, so an idle host still wakes a
-// connected portal the moment a thought is enqueued externally (ADR 0019
-// decision 5).
+// observation mailbox, so an idle host still wakes a connected portal the
+// moment a thought is enqueued externally (ADR 0019 decision 5).
+//
+// A timer wakes the loop for one reason only - to write an SSE comment as a
+// keepalive (see writeKeepAlive below). An idle stream otherwise sends
+// nothing at all, and an intermediary that drops a connection silent for
+// ~60s would break the attachment; the comment carries no frame, so a client
+// that ignores it loses nothing, and the change stream itself stays
+// push-driven.
 
 // streamVersionHeader carries the frame dialect out of band, so a client can
 // refuse a stream it does not understand (ADR 0019 decision 9).
 const streamVersionHeader = "X-Navi-Stream-Version"
+
+// streamKeepAliveInterval is how often an idle stream emits an SSE comment.
+// An intermediary commonly closes a connection that has been silent for 60s
+// (nginx proxy_read_timeout, an AWS ALB idle timeout), and the stream is
+// silent exactly when nothing is happening - the case it must survive. 15s is
+// comfortably under every default seen in practice and costs one short line
+// on the wire.
+//
+// It is a variable so a test can shorten it rather than sleep through the
+// real interval.
+var streamKeepAliveInterval = 15 * time.Second
+
+// keepAliveLine is the SSE comment written as a keepalive. A comment (a line
+// beginning with a colon) is ignored by every SSE parser, so it is invisible
+// to a conforming client: it exists only to put bytes on the wire.
+const keepAliveLine = ": keepalive\n\n"
 
 // serveStream answers GET /portal/stream with an SSE stream. It authorizes
 // the attachment first (fail closed), then writes the opening snapshot unless
@@ -78,6 +100,8 @@ func (g *Gateway) serveStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
+	ticker := time.NewTicker(streamKeepAliveInterval)
+	defer ticker.Stop()
 	for {
 		// Capture the wake channels BEFORE reading, so a change that lands
 		// between the read and the select closes the captured channel and is
@@ -90,6 +114,12 @@ func (g *Gateway) serveStream(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-ticker.C:
+			// Nothing new to send: put a comment on the wire so an
+			// intermediary's idle timeout does not close the connection.
+			if !writeKeepAlive(w, flusher) {
+				return
+			}
 		case <-surfaceCh:
 		case <-obsCh:
 		}
@@ -183,6 +213,17 @@ func (g *Gateway) writeSnapshot(w http.ResponseWriter, flusher http.Flusher, act
 		Kind:   portal.FrameResult,
 		Result: &portal.Result{Snapshot: true, SnapshotDone: true},
 	}) {
+		return false
+	}
+	flusher.Flush()
+	return true
+}
+
+// writeKeepAlive writes the SSE comment that keeps an idle stream open. It
+// carries no frame, so it never advances a cursor and never reaches a client
+// that parses SSE properly. It returns false when the client is gone.
+func writeKeepAlive(w http.ResponseWriter, flusher http.Flusher) bool {
+	if _, err := io.WriteString(w, keepAliveLine); err != nil {
 		return false
 	}
 	flusher.Flush()

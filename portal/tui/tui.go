@@ -256,6 +256,19 @@ type badge struct {
 	checkpoint bool      // thought carries a checkpoint (parked/resumable)
 }
 
+// thoughtUsage is one thought's latest token/turn accounting as the
+// observation stream reported it (NAVI-703). ContextTokens is the prompt size
+// the provider measured for the last round trip (the numerator of the context
+// meter); ContextBudget is the thought's budget in tokens (0 = no budget
+// declared, so the meter shows the count with no percentage); Turn/MaxTurns
+// are the run's round-trip position (MaxTurns 0 before the first turn).
+type thoughtUsage struct {
+	ContextTokens int
+	ContextBudget int
+	Turn          int
+	MaxTurns      int
+}
+
 // feedMsg delivers a drained mailbox batch to the model. next is the
 // cursor the batch ends at; Update advances the model's cursor with it
 // (NAVI-380 — the pump's goroutine must not touch the model).
@@ -302,9 +315,27 @@ type tuiModel struct {
 	// object's descriptor-driven view (ModeDetail).
 	badges map[string]badge
 	detail *view.Detail
-	sel    int
-	mode   ModeKind
-	liveID string
+	// naviConfig is the `navi_config` object the settings tab renders
+	// (NAVI-705), fetched from the object surface when the tab is entered.
+	// nil before the first fetch or when the surface exposes no such type.
+	naviConfig *object.Object
+	// configLoaded records that a navi_config fetch was attempted, so the
+	// settings page does not re-query a surface without the type every frame.
+	configLoaded bool
+	// configMissing is true when the surface exposes no navi_config type (as
+	// opposed to a read that failed, which lands in configErr).
+	configMissing bool
+	configErr     error
+	sel           int
+	// listTop is the first row the queue table draws: the body is clipped at
+	// the frame's height (frame.render keeps the first r.main lines), so a
+	// page taller than the region MUST pick a window and move it with the
+	// selection. Without it the marker walked off the bottom of the screen and
+	// every row below the fold was unreachable — there was no scrolling at
+	// all. Maintained by bodyList.
+	listTop int
+	mode    ModeKind
+	liveID  string
 	// homeID is the thought the HOME tab tracks — the CHAIN CURSOR's node. On
 	// home it is what the tile grid's selection rests on; it follows the queue
 	// (see trackRunning) so the cursor is never stranded on a gone thought.
@@ -359,6 +390,12 @@ type tuiModel struct {
 	// from the list still shows its response when opened after it ran.
 	// In-session only; durable restore is NAVI-353.
 	transcripts map[string][]turn
+	// usage is the latest token/turn accounting the observation stream
+	// reported for each thought (NAVI-703): the prompt size the provider
+	// measured, the thought's context budget, and the run's round-trip
+	// position. It feeds the context/turn meter on `current` and the
+	// single-thought view.
+	usage map[string]thoughtUsage
 	// input is the editable buffer WITH its cursor (NAVI-661): the arrow keys
 	// move the caret so a typo mid-sentence can be fixed, and edit operations
 	// live in input's methods so both input paths agree.
@@ -958,12 +995,50 @@ func (m *tuiModel) agentEvent(ev portal.Event) {
 	// the live one, so opening a completed thought's live view shows its
 	// response (in-session; durable restore is NAVI-353).
 	m.chatAgentEvent(ev)
+	// Usage/turn accounting (NAVI-703): message_end carries the provider's
+	// token counts and the budget, turn_start carries the run's round-trip
+	// position. Both feed the context/turn meter on `current` and `live`.
+	m.usageAgentEvent(ev)
 	// List view (NAVI-335): consume agent events for RUNNING thoughts —
-	// latest tool call or delta snippet on the row, plus the status
-	// activity line. Home's conversation is already fed by chatAgentEvent.
+	// latest tool call or delta snippet for the queue table's Output column
+	// (NAVI-702). Home's conversation is already fed by chatAgentEvent.
 	if m.mode == ModeList {
 		m.homeAgentEvent(ev)
 	}
+}
+
+// usageAgentEvent folds the token/turn facts an agent event carries into the
+// per-thought usage map (NAVI-703). Events with neither usage nor turn data
+// are ignored, and a message_end without usage never clears a count already
+// reported — the map only ever holds what the stream actually sent.
+func (m *tuiModel) usageAgentEvent(ev portal.Event) {
+	u := m.usage[ev.ThoughtID]
+	switch ev.Kind {
+	case "message_end":
+		if ev.Usage == nil && ev.ContextBudget == 0 {
+			return
+		}
+		if ev.Usage != nil {
+			u.ContextTokens = ev.Usage.InputTokens
+		}
+		if ev.ContextBudget > 0 {
+			u.ContextBudget = ev.ContextBudget
+		}
+	case "turn_start":
+		if ev.Turn == 0 {
+			return
+		}
+		u.Turn = ev.Turn
+		if ev.MaxTurns > 0 {
+			u.MaxTurns = ev.MaxTurns
+		}
+	default:
+		return
+	}
+	if m.usage == nil {
+		m.usage = make(map[string]thoughtUsage)
+	}
+	m.usage[ev.ThoughtID] = u
 }
 
 // chatAgentEvent feeds an agent event into its thought's accumulated
@@ -1016,23 +1091,35 @@ func (m *tuiModel) chatAgentEvent(ev portal.Event) {
 	m.transcripts[ev.ThoughtID] = tr
 	// The shared chat renders whichever thought is on screen: the open one in
 	// live, the tracked one on home (ADR 0038 decision 5, one renderer).
+	//
+	// sync, not reset: reset is for OPENING a conversation and pins the view
+	// to the tail, so calling it on every streamed event put `following` back
+	// to true several times a second and the next render yanked a scrolled-
+	// back reader to the bottom — scrolling a live conversation was
+	// impossible.
 	if (m.mode == ModeLive && m.liveID == ev.ThoughtID) ||
 		(m.mode == ModeCurrent && m.currentID == ev.ThoughtID) {
-		m.chat.reset(tr)
+		m.chat.sync(tr)
 	}
 }
 
-// homeAgentEvent updates the running thought's row preview + the
-// status activity line from agent events (NAVI-335).
+// homeAgentEvent updates the running thought's Output-column preview
+// (NAVI-335, NAVI-702) from agent events.
 func (m *tuiModel) homeAgentEvent(ev portal.Event) {
+	// The preview is a SINGLE-LINE queue/footer string, so control characters
+	// are neutralized BEFORE clipping: a newline carried in a content delta
+	// would otherwise split the footer/header row in two and shift the whole
+	// frame, which is how the thought output ended up painted over the chrome
+	// (NAVI-704). sanitizeLine leaves UTF-8 intact, so it is safe before the
+	// width-aware clip.
 	preview := ""
 	switch ev.Kind {
 	case "content_delta":
-		preview = m.clip(ev.Detail, 24)
+		preview = m.clip(sanitizeLine(ev.Detail), 24)
 	case "tool_call":
-		preview = "⚙ " + m.clip(ev.Detail, 20)
+		preview = "⚙ " + m.clip(sanitizeLine(ev.Detail), 20)
 	case "tool_result":
-		preview = "→ " + m.clip(ev.Detail, 20)
+		preview = "→ " + m.clip(sanitizeLine(ev.Detail), 20)
 	case "agent_end":
 		preview = "done"
 	default:
@@ -2217,11 +2304,11 @@ func (m *tuiModel) render() string {
 	if f.status == "" && m.mode == ModeHome {
 		f.status = m.homeSummary()
 	}
-	if m.mode == ModeList && m.active != "" {
-		f.status = m.activeID + " · " + m.active
-		if m.status != "" {
-			f.status += "   " + m.status
-		}
+	if m.mode == ModeList && m.status != "" {
+		// The running thought's output is the table's last column now, not a
+		// footer activity line (NAVI-702). A transient message still rides
+		// the status bar.
+		f.status = sanitizeLine(m.status)
 	}
 	f.help = m.helpText(f)
 
@@ -2238,16 +2325,21 @@ func (m *tuiModel) render() string {
 }
 
 // headerSubtitle is the HEADER region's right-hand text: the secondary facts
-// about what you are looking at. On a conversation that is the thought's
-// lifecycle and the view's own state; on the queue it is the running
-// activity, which is the thing a reader glancing at the list wants to know
-// (NAVI-335).
+// about what you are looking at. On a conversation that is the context/turn
+// usage meter (NAVI-703); on the queue the running thought's output is the
+// table's last column (NAVI-702), not a header line.
 func (m *tuiModel) headerSubtitle() string {
 	if m.mode == ModeCurrent || m.mode == ModeLive {
 		// The conversation's lifecycle (`live · following`) moved to the STATUS
 		// BAR at the bottom: it is a running state, not a title, and the header
 		// row it occupied was the gap between the chrome and the transcript.
-		return ""
+		//
+		// What IS here is the context/turn meter (NAVI-703): the one fact about
+		// a running thought that is neither its identity nor its content, and
+		// that the reader wants at a glance without opening anything. Both
+		// conversation views (`current` and the single-thought `live` view)
+		// share it through this one function.
+		return m.usageMeter(m.conversationID())
 	}
 	if m.mode == ModeHome {
 		return ""
@@ -2255,10 +2347,82 @@ func (m *tuiModel) headerSubtitle() string {
 	// The queue's filter/sort moved to the STATUS BAR (left of the keybind
 	// hint): it is a property of the screen's controls, not a title, and the
 	// header row it occupied was a gap between the chrome and the table.
-	if m.active != "" {
-		return m.activeID + " · " + m.active
-	}
+	// The running thought's output is no longer a header line either: it
+	// rides the table's last column (NAVI-702).
 	return ""
+}
+
+// usageMeter renders a thought's context and turn usage as a percentage and a
+// bar (NAVI-703), for the header's right half on `current` and `live`. It
+// returns empty when the stream has reported nothing for the thought (no
+// usage yet, e.g. a completed transcript opened after the fact).
+//
+// Two meters, in one line:
+//
+//	ctx 42% ████░░░░░░  ·  turn 3/32 9% █░░░░░░░░░
+//
+// The bar is ten cells wide, filled by display width (lipgloss-safe block
+// characters, colour-free so it survives NO_COLOR and a monochrome terminal
+// reads the percentage). A budget of 0 (none declared) or MaxTurns of 0 (before
+// the first turn) shows the count without a percentage rather than a made-up
+// denominator.
+func (m *tuiModel) usageMeter(id string) string {
+	u, ok := m.usage[id]
+	if id == "" || !ok {
+		return ""
+	}
+	var parts []string
+	if u.ContextTokens > 0 || u.ContextBudget > 0 {
+		parts = append(parts, meterPart("ctx", u.ContextTokens, u.ContextBudget, "tokens"))
+	}
+	if u.MaxTurns > 0 {
+		parts = append(parts, meterPart("turn", u.Turn, u.MaxTurns, ""))
+	}
+	return strings.Join(parts, "  ·  ")
+}
+
+// meterPart formats one percentage-and-bar meter (`label NN% ████░░░░░░`).
+// count is the used amount and total the denominator; total <= 0 means the
+// denominator is unknown, so only the count is shown. unit, when set, is
+// appended to a count-only reading (`ctx 1234 tokens`).
+func meterPart(label string, count, total int, unit string) string {
+	if total <= 0 {
+		if count <= 0 {
+			return ""
+		}
+		s := label + " " + itoa(count)
+		if unit != "" {
+			s += " " + unit
+		}
+		return s
+	}
+	pct := count * 100 / total
+	if pct > 100 {
+		pct = 100
+	}
+	if pct < 0 {
+		pct = 0
+	}
+	return label + " " + itoa(pct) + "% " + bar(pct)
+}
+
+// barWidth is the meter bar's width in display columns.
+const barWidth = 10
+
+// bar draws a horizontal meter bar of barWidth cells, filled to pct percent.
+// Plain block characters, so it survives NO_COLOR and every terminal. The fill
+// is floored (pct*barWidth/100), so a small non-zero percentage shows as an
+// empty bar next to its number: the percentage is the precise reading, the bar
+// the at-a-glance one.
+func bar(pct int) string {
+	if pct < 0 {
+		pct = 0
+	}
+	if pct > 100 {
+		pct = 100
+	}
+	filled := pct * barWidth / 100
+	return strings.Repeat("█", filled) + strings.Repeat("░", barWidth-filled)
 }
 
 // panelLabel is the label on the panel's top edge: the screen and the object
@@ -2690,7 +2854,7 @@ func itoa(n int) string { return strconv.Itoa(n) }
 
 // bodyList draws the selected type's page from the descriptor-resolved
 // columns, decorating each row with the live overlay (status, a derived
-// blocked flag, a checkpoint marker, a running preview).
+// blocked flag, a checkpoint marker, a running output column).
 func (m *tuiModel) bodyList(f frame) []string {
 	if _, ok := m.currentType(); !ok {
 		return []string{" " + m.theme.Subtle("(waiting for the navi's object types…)")}
@@ -2712,22 +2876,66 @@ func (m *tuiModel) bodyList(f frame) []string {
 	}
 
 	// The rows are a grid: a marker gutter, the declared columns separated by
-	// a rule, and a trailing flags/activity gutter. The grid draws the
+	// a rule, and a trailing flags gutter. The grid draws the
 	// header, the rule beneath it, and the rows from ONE column model, so the
 	// header and the body cannot drift apart.
 	g := m.buildGrid(f)
 	out = append(out, g.header(m.theme)...)
 	out = append(out, g.rule(m.theme))
-	for i, row := range m.list.Rows {
+
+	// The body is clipped at the frame's height, so the table shows a WINDOW
+	// of rows and the window follows the selection. Each row is one line plus
+	// a dotted separator above it (none above the window's first row), so k
+	// rows need 2k-1 lines.
+	total := len(m.list.Rows)
+	rowsFor := func(lines int) int {
+		if lines < 1 {
+			return 0
+		}
+		return (lines + 1) / 2
+	}
+	avail := f.bodyHeight() - len(out)
+	visible := rowsFor(avail)
+	// Windowed: reserve the last body line for the position hint so the
+	// reader can tell the page is cut and which slice they are looking at.
+	windowed := visible < total
+	if windowed {
+		visible = rowsFor(avail - 1)
+	}
+	if visible < 1 {
+		visible = 1
+	}
+	top := m.listTop
+	if m.sel < top {
+		top = m.sel
+	}
+	if m.sel >= top+visible {
+		top = m.sel - visible + 1
+	}
+	if max := total - visible; top > max {
+		top = max
+	}
+	if top < 0 {
+		top = 0
+	}
+	m.listTop = top
+	end := top + visible
+	if end > total {
+		end = total
+	}
+	for i := top; i < end; i++ {
 		// A light dotted rule between rows, and none after the last. It says
 		// "next record in the same table" where a full rule would read as a
 		// new section, and it is a character rather than a colour, so it
 		// survives NO_COLOR. Without it, consecutive rows are three lines of
 		// text with nothing marking where one ends.
-		if i > 0 {
+		if i > top {
 			out = append(out, g.separator(m.theme))
 		}
-		out = append(out, g.row(m.theme, m, i, row)...)
+		out = append(out, g.row(m.theme, m, i, m.list.Rows[i])...)
+	}
+	if windowed {
+		out = append(out, " "+m.theme.Subtle("rows "+itoa(top+1)+"–"+itoa(end)+" of "+itoa(total)))
 	}
 	return out
 }
@@ -2742,6 +2950,44 @@ type grid struct {
 	gutterW int
 }
 
+// outputField is the queue table's trailing live-output column. It is not a
+// declared descriptor field: the thought's current activity is model state the
+// event stream updates faster than a surface re-read, so the TUI appends this
+// column to the resolved list (NAVI-702). The field name cannot collide with a
+// declared field — no navi declares `output` on the thought type today, and a
+// collision would simply shadow the cell below.
+const outputField = "output"
+
+// outputColumn is the synthetic last column the queue table renders the
+// running thought's live output in.
+func outputColumn() view.Column {
+	return view.Column{Field: outputField, Label: "Output", Kind: object.KindText}
+}
+
+// withOutputColumn appends the live-output column to the descriptor-resolved
+// columns when the page has any activity to show (NAVI-702). A quiet page gets
+// no column, so the table looks exactly as the descriptor describes it.
+func (m *tuiModel) withOutputColumn(cols []view.Column) []view.Column {
+	if len(cols) == 0 || !m.pageHasActivity() {
+		return cols
+	}
+	for _, c := range cols {
+		if c.Field == outputField {
+			return cols
+		}
+	}
+	out := make([]view.Column, 0, len(cols)+1)
+	out = append(out, cols...)
+	return append(out, outputColumn())
+}
+
+// outputCell is the value of the queue's live-output column for one row: the
+// running thought's activity preview, empty for every other row. Single-line
+// by construction — the preview is sanitized when it lands (NAVI-704).
+func (m *tuiModel) outputCell(id string) string {
+	return m.badges[id].activity
+}
+
 // buildGrid resolves the descriptor's columns against the frame.
 func (m *tuiModel) buildGrid(f frame) grid {
 	// The marker column is two cells: the selection glyph and a space.
@@ -2750,13 +2996,9 @@ func (m *tuiModel) buildGrid(f frame) grid {
 	for _, c := range g.cols {
 		g.widths = append(g.widths, c.width)
 	}
-	// The trailing gutter holds the flags and, where there is room, the
-	// running activity preview. It is computed here and used by both the row
-	// and the spine, so the two cannot disagree about where a column ends.
+	// The trailing gutter holds only the flags (checkpoint / verification). The
+	// running thought's output is a table column now, not a gutter (NAVI-702).
 	g.gutterW = flagsReserve
-	if f.innerWidth() >= activityMinFrame && m.pageHasActivity() {
-		g.gutterW += activityReserve
-	}
 	return g
 }
 
@@ -2809,7 +3051,7 @@ func (g grid) separator(th theme) string {
 }
 
 // row renders one data row: the marker gutter, each cell aligned by its
-// column's kind, the flags, and the activity preview.
+// column's kind (the live-output column included), and the flags.
 func (g grid) row(th theme, m *tuiModel, i int, row view.Row) []string {
 	b := m.badges[row.ID]
 
@@ -2836,6 +3078,12 @@ func (g grid) row(th theme, m *tuiModel, i int, row view.Row) []string {
 		if c.column.Field == "id" {
 			raw = truncateLeft(raw, c.width, "…")
 		}
+		// The live-output column reads from the event overlay, not the
+		// declared fields: it is the running thought's preview, blank on
+		// every other row.
+		if c.column.Field == outputField {
+			raw = truncate(sanitizeLine(m.outputCell(row.ID)), c.width, "…")
+		}
 		cell := alignCell(raw, c.width, c.align)
 		// Status is an enum: colour it so the eye finds a row's state without
 		// reading every word. The text is identical either way.
@@ -2858,9 +3106,6 @@ func (g grid) row(th theme, m *tuiModel, i int, row view.Row) []string {
 	}
 	line += " " + th.Subtle(flags)
 
-	if b.activity != "" && g.gutterW > flagsReserve {
-		line += " " + th.Subtle("«"+truncate(sanitizeLine(b.activity), activityReserve-2, "…"))
-	}
 	return []string{line}
 }
 
@@ -2933,9 +3178,9 @@ type laidOutColumn struct {
 }
 
 // columnLayout sizes the descriptor's columns to the frame. It reserves room
-// for the leading marker, the trailing flags, and the activity preview, then
-// distributes what is left. A text column absorbs the slack so a prompt has
-// room to be read; everything else keeps a floor so a header stays legible.
+// for the leading marker and the trailing flags, then distributes what is
+// left. A text column absorbs the slack so a prompt has room to be read;
+// everything else keeps a floor so a header stays legible.
 func (m *tuiModel) columnLayout(frameWidth int) []laidOutColumn {
 	const (
 		// leading is the marker column: the selection glyph and the space
@@ -2960,22 +3205,20 @@ func (m *tuiModel) columnLayout(frameWidth int) []laidOutColumn {
 		return nil
 	}
 
+	// The running thought's live output is the table's LAST column now
+	// (NAVI-702), appended after the empty-column prune: its cells come from
+	// the live overlay, not from the page, so the prune cannot judge it.
+	cols = m.withOutputColumn(cols)
+	if len(cols) == 0 {
+		return nil
+	}
+
 	// The flags gutter (checkpoint / verification markers) is part of every
 	// row, so its room is reserved before the columns are sized — otherwise
 	// the markers are the first thing squeezed off the edge, and a flag that
 	// silently disappears is exactly the "advertised but does not work"
 	// defect this revamp exists to remove.
 	flags := flagsReserve
-
-	// The activity preview shares the row with the columns. Reserve room for
-	// it only when the page actually has one to show, and only when the
-	// terminal is wide enough: reserving unconditionally left a dead gap
-	// before the right rail on every page whose thoughts were not running,
-	// which is most of them.
-	activity := 0
-	if frameWidth >= activityMinFrame && m.pageHasActivity() {
-		activity = activityReserve
-	}
 
 	// Each column after the first costs a separator: " " + rule + " ".
 	seps := 0
@@ -2985,14 +3228,9 @@ func (m *tuiModel) columnLayout(frameWidth int) []laidOutColumn {
 
 	// avail is exactly the space the columns may occupy: the inner width less
 	// the marker column, the inter-column separators, and the trailing gutter
-	// (flags plus, where reserved, the activity preview). Deriving it this way
-	// — rather than subtracting loose constants — is what makes the row fill
-	// its width and the rule reach the rail.
-	gutter := flags
-	if activity > 0 {
-		gutter += activity
-	}
-	avail := frameWidth - leading - gutter - seps
+	// (flags). Deriving it this way — rather than subtracting loose constants
+	// — is what makes the row fill its width and the rule reach the rail.
+	avail := frameWidth - leading - flags - seps
 	if avail < 1 {
 		avail = 1
 	}
@@ -3001,15 +3239,40 @@ func (m *tuiModel) columnLayout(frameWidth int) []laidOutColumn {
 	// one to illegibility: an id truncated to `t-pen…` and a status truncated
 	// to `runni…` tell the reader less than three whole columns would. The
 	// identity column and the text column are never dropped; the rest go from
-	// the end until the survivors fit at their floors.
-	keep := len(cols)
-	for keep > 2 {
-		if columnsMinTotal(cols[:keep], gap) <= avail {
+	// the end until the survivors fit at their floors. The live-output column
+	// is the page's one live signal, so it is kept like the identity column:
+	// when it is the last column the prune drops the column before it rather
+	// than the output itself.
+	keep := make([]view.Column, len(cols))
+	copy(keep, cols)
+	// floor is the fewest columns the prune may leave: identity + text, plus
+	// the output column when it is present — but never more than what is
+	// actually there (a one-column descriptor + Output leaves two columns and
+	// must not loop forever looking for a third).
+	floor := 2
+	if len(keep) > 0 && keep[len(keep)-1].Field == outputField {
+		floor = 3
+	}
+	if floor > len(keep) {
+		floor = len(keep)
+	}
+	for len(keep) > floor {
+		if columnsMinTotal(keep, gap) <= avail {
 			break
 		}
-		keep--
+		// Drop the last column that is NOT the live output: the output stays
+		// the last column of the survivors. A table that is nothing but the
+		// output column has nothing to drop.
+		drop := len(keep) - 1
+		if keep[drop].Field == outputField {
+			drop--
+		}
+		if drop < 0 {
+			break
+		}
+		keep = append(keep[:drop], keep[drop+1:]...)
 	}
-	cols = cols[:keep]
+	cols = keep
 
 	// Start every column at its natural width, capped. The inter-column
 	// separators are accounted for separately (seps), so they are NOT added
@@ -3021,7 +3284,10 @@ func (m *tuiModel) columnLayout(frameWidth int) []laidOutColumn {
 		w := naturalColumnWidth(c)
 		out[i] = laidOutColumn{column: c, width: w, align: alignFor(c.Kind)}
 		total += w
-		if c.Kind == object.KindText {
+		// The live-output column is KindText but must NOT absorb the slack
+		// the prompt column grows into: it is a fixed preview, not a
+		// paragraph.
+		if c.Kind == object.KindText && c.Field != outputField {
 			textIdx = i
 		}
 	}
@@ -3094,17 +3360,11 @@ const (
 	// flagsReserve is the display columns held back for the row's marker
 	// gutter (a checkpoint `C` and a verification `V`).
 	flagsReserve = 4
-	// activityReserve is the display columns held back for the running
-	// activity preview on a row.
-	activityReserve = 16
-	// activityMinFrame is the frame width below which the preview is dropped
-	// so the columns keep their room.
-	activityMinFrame = 90
 )
 
 // pageHasActivity reports whether any row on the current page has a running
 // activity preview to draw. The column layout uses it to decide whether to
-// reserve room for that preview, so a quiet page gets the width back.
+// append the live-output column, so a quiet page gets the width back.
 func (m *tuiModel) pageHasActivity() bool {
 	for _, row := range m.list.Rows {
 		if m.badges[row.ID].activity != "" {

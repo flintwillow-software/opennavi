@@ -120,10 +120,11 @@ func TestProgramSwitchesTabs(t *testing.T) {
 		t.Errorf("`3` did not draw the queue table; got:\n%s", out)
 	}
 
-	// 4 selects settings, whose stub states what it is.
+	// 4 selects settings, which shows the navi_config values when the surface
+	// exposes the type (NAVI-705) and says so plainly when it does not.
 	key4 := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'4'}}
-	if out := drawUntil(t, tm, &key4); !strings.Contains(out, "nothing to configure yet") {
-		t.Errorf("`4` did not draw the settings stub; got:\n%s", out)
+	if out := drawUntil(t, tm, &key4); !strings.Contains(out, "settings") || !strings.Contains(out, "navi_config") {
+		t.Errorf("`4` did not draw the settings tab; got:\n%s", out)
 	}
 
 	// 1 returns home, which draws the chain grid as a block diagram: boxes,

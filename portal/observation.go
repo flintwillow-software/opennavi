@@ -47,8 +47,30 @@ type Event struct {
 	Detail string `json:"detail"`
 	// Delivery is the routing path for acks; empty otherwise.
 	Delivery string `json:"delivery"`
+	// Usage carries the round trip's token accounting when the source event
+	// has one (NAVI-703): the prompt size the provider measured and what it
+	// produced. Nil on every event that is not a usage report.
+	Usage *Usage `json:"usage,omitempty"`
+	// Turn and MaxTurns report the run's position against its round-trip cap
+	// on the events that carry it (turn_start, message_end; NAVI-703). Zero
+	// when the source event has no turn accounting.
+	Turn     int `json:"turn,omitempty"`
+	MaxTurns int `json:"maxTurns,omitempty"`
+	// ContextBudget is the thought's context budget in tokens (0 = disabled),
+	// the denominator a context meter divides Usage.InputTokens by
+	// (NAVI-703). Zero when the source event has no budget.
+	ContextBudget int `json:"contextBudget,omitempty"`
 	// At is the event time.
 	At time.Time `json:"at"`
+}
+
+// Usage is one round trip's token accounting as the observation stream
+// carries it (NAVI-703). InputTokens is the prompt size the provider
+// measured — the number a context meter compares against the thought's
+// budget — and OutputTokens is what the model produced.
+type Usage struct {
+	InputTokens  int `json:"inputTokens"`
+	OutputTokens int `json:"outputTokens"`
 }
 
 // Subscription is a bounded, cursor-ed view of the observation stream.

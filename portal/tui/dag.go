@@ -567,6 +567,9 @@ func (m *tuiModel) bodyHome(f frame) []string {
 	type placed struct {
 		lines []string
 		w     int
+		// ids are the chain nodes this tile draws, so the row holding the
+		// cursor's chain can be found when the grid has to scroll.
+		ids []string
 	}
 	var rows [][]placed
 	var cur []placed
@@ -599,7 +602,7 @@ func (m *tuiModel) bodyHome(f frame) []string {
 		if used > 0 {
 			used += gap
 		}
-		cur = append(cur, placed{lines: m.tileLines(tile, nw, h), w: nw})
+		cur = append(cur, placed{lines: m.tileLines(tile, nw, h), w: nw, ids: tile.ids})
 		used += nw
 	}
 	if len(cur) > 0 {
@@ -617,7 +620,14 @@ func (m *tuiModel) bodyHome(f frame) []string {
 	}
 
 	out := make([]string, 0, h)
-	for _, row := range rows {
+	// The frame clips the body at the region height (frame.render keeps the
+	// first r.main lines), so the grid has to CHOOSE a window of rows: stopping
+	// at h silently dropped every tile below the fold while the cursor still
+	// walked onto them (moveChain reads grid.ids, which holds every tile), so
+	// the highlight vanished off-screen.
+	rendered := make([][]string, 0, len(rows))
+	rowOf := make(map[string]int, len(grid.ids)) // chain node id -> its row
+	for ri, row := range rows {
 		height := 0
 		for i := range row {
 			row[i].lines = trim(row[i].lines)
@@ -632,8 +642,14 @@ func (m *tuiModel) bodyHome(f frame) []string {
 			for len(row[i].lines) < height {
 				row[i].lines = append(row[i].lines, "")
 			}
+			for _, id := range row[i].ids {
+				if _, seen := rowOf[id]; !seen {
+					rowOf[id] = ri
+				}
+			}
 		}
-		for r := 0; r < height && len(out) < h; r++ {
+		block := make([]string, 0, height)
+		for r := 0; r < height; r++ {
 			parts := make([]string, 0, len(row))
 			for i, p := range row {
 				line := ""
@@ -645,7 +661,35 @@ func (m *tuiModel) bodyHome(f frame) []string {
 					parts = append(parts, strings.Repeat(" ", gap))
 				}
 			}
-			out = append(out, strings.Join(parts, ""))
+			block = append(block, strings.Join(parts, ""))
+		}
+		rendered = append(rendered, block)
+	}
+
+	// Pick the window of rows: the top row is the first one from which the
+	// row holding the selected chain fits on screen. A row taller than the
+	// whole body is rendered from its own top rather than skipped.
+	top := 0
+	if sel, ok := m.chainSelected(grid); ok {
+		if ri, ok := rowOf[sel]; ok {
+			for top < ri {
+				used := 0
+				for k := top; k <= ri; k++ {
+					used += len(rendered[k])
+				}
+				if used <= h {
+					break
+				}
+				top++
+			}
+		}
+	}
+	for ri := top; ri < len(rendered) && len(out) < h; ri++ {
+		for _, l := range rendered[ri] {
+			if len(out) >= h {
+				break
+			}
+			out = append(out, l)
 		}
 	}
 	return out

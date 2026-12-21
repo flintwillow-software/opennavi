@@ -1319,6 +1319,17 @@ func (q *Queue) clearVictimEdges(preemptorID string, evts *[]Event) {
 	q.sortPending()
 }
 
+// Config returns the queue's resolved configuration — the values it was
+// built with after NewQueue normalised the defaults (SlotExhaustion is never
+// empty). This is the effective config a read-only view (the navi_config
+// object type, NAVI-705) reports; it is a value copy, so a caller cannot
+// mutate the queue through it.
+func (q *Queue) Config() Config {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.cfg
+}
+
 // GetThoughts returns all known thoughts.
 func (q *Queue) GetThoughts() []*Thought {
 	q.mu.Lock()
