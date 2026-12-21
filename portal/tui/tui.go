@@ -1025,14 +1025,20 @@ func (m *tuiModel) chatAgentEvent(ev portal.Event) {
 // homeAgentEvent updates the running thought's row preview + the
 // status activity line from agent events (NAVI-335).
 func (m *tuiModel) homeAgentEvent(ev portal.Event) {
+	// The preview is a SINGLE-LINE queue/footer string, so control characters
+	// are neutralized BEFORE clipping: a newline carried in a content delta
+	// would otherwise split the footer/header row in two and shift the whole
+	// frame, which is how the thought output ended up painted over the chrome
+	// (NAVI-704). sanitizeLine leaves UTF-8 intact, so it is safe before the
+	// width-aware clip.
 	preview := ""
 	switch ev.Kind {
 	case "content_delta":
-		preview = m.clip(ev.Detail, 24)
+		preview = m.clip(sanitizeLine(ev.Detail), 24)
 	case "tool_call":
-		preview = "⚙ " + m.clip(ev.Detail, 20)
+		preview = "⚙ " + m.clip(sanitizeLine(ev.Detail), 20)
 	case "tool_result":
-		preview = "→ " + m.clip(ev.Detail, 20)
+		preview = "→ " + m.clip(sanitizeLine(ev.Detail), 20)
 	case "agent_end":
 		preview = "done"
 	default:
@@ -2218,9 +2224,9 @@ func (m *tuiModel) render() string {
 		f.status = m.homeSummary()
 	}
 	if m.mode == ModeList && m.active != "" {
-		f.status = m.activeID + " · " + m.active
+		f.status = sanitizeLine(m.activeID + " · " + m.active)
 		if m.status != "" {
-			f.status += "   " + m.status
+			f.status += "   " + sanitizeLine(m.status)
 		}
 	}
 	f.help = m.helpText(f)
@@ -2256,7 +2262,7 @@ func (m *tuiModel) headerSubtitle() string {
 	// hint): it is a property of the screen's controls, not a title, and the
 	// header row it occupied was a gap between the chrome and the table.
 	if m.active != "" {
-		return m.activeID + " · " + m.active
+		return sanitizeLine(m.activeID + " · " + m.active)
 	}
 	return ""
 }
