@@ -19,9 +19,11 @@ package discord
 
 import (
 	"context"
+	"database/sql"
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/flintwillow-software/opennavi/connector"
@@ -76,6 +78,14 @@ type Config struct {
 	// window fails closed, so a navi whose clock has drifted needs a way to
 	// widen it without a rebuild.
 	InteractionReplayWindow time.Duration
+
+	// Subscriptions declares the inbound bindings this connector serves
+	// (ADR 0054 decision 5). Empty = the connector is egress and
+	// interactions only; the gateway loop is not started.
+	Subscriptions []Subscription
+
+	// Gateway configures the gateway loop. Zero value = the defaults.
+	Gateway GatewayConfig
 }
 
 // Connector is the Discord connector's lifecycle handle. It holds no
@@ -84,19 +94,50 @@ type Config struct {
 type Connector struct {
 	cfg  Config
 	live *connector.Live[*client]
+	// stateDB is the navi state store the seen-set persists to. Nil = the
+	// in-memory seen-set (a restart forgets, the deterministic thought id is
+	// the backstop).
+	stateDB *sql.DB
+	// seen dedupes redelivered dispatches. Set at Start.
+	seen *seenStore
 	// bindings is the runtime state of the declared webhook endpoints; the
 	// public keys were resolved at Start.
 	bindings []*webhookBinding
 	// stopWebhooks unregisters the routes Start registered. Nil when no
 	// binding was declared.
 	stopWebhooks func()
+	// gwCancel stops the gateway loop; nil when none was started.
+	gwCancel context.CancelFunc
+	// gwWG tracks the single gateway goroutine, so Stop waits for it.
+	gwWG sync.WaitGroup
 }
 
 // New builds the connector from its configuration. It does no I/O and
 // registers nothing: the navi supplies its Deps at Start (ADR 0002, ADR 0004
 // rule 1 — the composition root cannot supply them earlier).
-func New(cfg Config) *Connector {
-	return &Connector{cfg: cfg, live: connector.NewLive[*client]()}
+// Option customises the connector at construction. The navi composes it,
+// so an option is a build-time decision (ADR 0004 rule 1).
+type Option func(*Connector)
+
+// WithStateStore gives the connector the navi state store, which the
+// seen-set persists to so a redelivered dispatch is suppressed across a
+// restart (ADR 0023 decision 5). Without it the seen-set is in memory and a
+// restart forgets — reported at Start, not fatal.
+func WithStateStore(db *sql.DB) Option {
+	return func(c *Connector) { c.stateDB = db }
+}
+
+// New builds the connector from its configuration. It does no I/O and
+// registers nothing: the navi supplies its Deps at Start (ADR 0002, ADR 0004
+// rule 1 — the composition root cannot supply them earlier).
+func New(cfg Config, opts ...Option) *Connector {
+	c := &Connector{cfg: cfg, live: connector.NewLive[*client]()}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(c)
+		}
+	}
+	return c
 }
 
 // Start publishes the live client, registers the declared interactions
@@ -114,11 +155,29 @@ func (c *Connector) Start(ctx context.Context, deps connector.Deps) error {
 		deps.Log.Warn("discord connector has no usable credential; its egress tools will refuse", "err", err)
 	}
 	c.live.Set(cl)
+	seen, err := newSeenStore(c.stateDB)
+	if err != nil {
+		c.live.Clear()
+		return err
+	}
+	c.seen = seen
+	if c.stateDB == nil && deps.Log != nil {
+		deps.Log.Warn("discord connector has no state store; its seen-set is in-memory only and a restart will forget what it has handled — wire WithStateStore")
+	}
 	stop, err := c.startWebhooks(ctx, deps)
 	if err != nil {
+		c.live.Clear()
 		return err
 	}
 	c.stopWebhooks = stop
+	if err := c.startGateway(ctx, deps, c.seen); err != nil {
+		if stop != nil {
+			stop()
+		}
+		c.stopWebhooks = nil
+		c.live.Clear()
+		return err
+	}
 	return nil
 }
 
@@ -126,6 +185,9 @@ func (c *Connector) Start(ctx context.Context, deps connector.Deps) error {
 // so the egress tools refuse again rather than using a client whose credential
 // is no longer meant to be served.
 func (c *Connector) Stop() error {
+	// The gateway loop first: it is the only thing still writing (into the
+	// seen-set, which may be the navi state store) while Stop runs.
+	c.stopGateway()
 	if c.stopWebhooks != nil {
 		c.stopWebhooks()
 		c.stopWebhooks = nil
