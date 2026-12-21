@@ -1,6 +1,7 @@
 // Package discord is the Discord connector: outbound egress tools over the
-// Discord REST API (v10). The interactions webhook and the gateway loop are
-// later stages of NAVI-560, on this same branch and the same pull request.
+// Discord REST API (v10), and the inbound interactions webhook. The gateway
+// loop is a later stage of NAVI-560, on this same branch and the same pull
+// request.
 //
 // It is an ordinary connector, not a new binding: its tools are egress tools
 // registered through connector.SendTool on the shared connector.Live handle
@@ -62,6 +63,19 @@ type Config struct {
 	Env func(string) string
 	// Channel is the default channel a send targets; a call may name its own.
 	Channel string
+	// Webhooks declares the interactions endpoints this connector serves. It is
+	// build-time configuration (ADR 0029 decision 1): each declaration names the
+	// public key Discord signs with, inline or as an ADR 0008 reference.
+	Webhooks []WebhookBinding
+	// Clock overrides the navi clock. Nil = time.Now. It bounds the interaction
+	// replay window and is injectable so that bound is deterministic in tests.
+	Clock func() time.Time
+	// InteractionReplayWindow is the default replay window for the declared
+	// bindings (a binding may override it). Zero =
+	// DefaultInteractionReplayWindow. Making it configurable is deliberate: the
+	// window fails closed, so a navi whose clock has drifted needs a way to
+	// widen it without a rebuild.
+	InteractionReplayWindow time.Duration
 }
 
 // Connector is the Discord connector's lifecycle handle. It holds no
@@ -70,6 +84,12 @@ type Config struct {
 type Connector struct {
 	cfg  Config
 	live *connector.Live[*client]
+	// bindings is the runtime state of the declared webhook endpoints; the
+	// public keys were resolved at Start.
+	bindings []*webhookBinding
+	// stopWebhooks unregisters the routes Start registered. Nil when no
+	// binding was declared.
+	stopWebhooks func()
 }
 
 // New builds the connector from its configuration. It does no I/O and
@@ -79,25 +99,47 @@ func New(cfg Config) *Connector {
 	return &Connector{cfg: cfg, live: connector.NewLive[*client]()}
 }
 
-// Start publishes the live client and returns nil even when the credential is
+// Start publishes the live client, registers the declared interactions
+// endpoints, and returns nil even when the credential or a public key is
 // unusable. A missing credential must NOT fail Start: a connector that
 // returned an error here would abort the whole navi, taking down every other
-// connector and the queue with it. The misconfiguration is warned instead,
-// and each call reports it to the model as itself.
+// connector and the queue with it. The misconfiguration is warned instead, and
+// each call reports it to the model as itself — and an unresolvable public key
+// refuses deliveries (fail closed, ADR 0020 decision 7) rather than failing the
+// navi. The one composition error Start does report is a declared binding with
+// no webhook router to serve it (connector.ErrNoWebhookRouter).
 func (c *Connector) Start(ctx context.Context, deps connector.Deps) error {
 	cl := newClient(c.cfg)
 	if _, err := cl.token(); err != nil && deps.Log != nil {
 		deps.Log.Warn("discord connector has no usable credential; its egress tools will refuse", "err", err)
 	}
 	c.live.Set(cl)
+	stop, err := c.startWebhooks(ctx, deps)
+	if err != nil {
+		return err
+	}
+	c.stopWebhooks = stop
 	return nil
 }
 
-// Stop unpublishes the live client, so the egress tools refuse again rather
-// than using a client whose credential is no longer meant to be served.
+// Stop unpublishes the live client and unregisters the interactions endpoints,
+// so the egress tools refuse again rather than using a client whose credential
+// is no longer meant to be served.
 func (c *Connector) Stop() error {
+	if c.stopWebhooks != nil {
+		c.stopWebhooks()
+		c.stopWebhooks = nil
+	}
 	c.live.Clear()
 	return nil
+}
+
+// clock is the navi clock the replay window is measured against.
+func (c *Connector) clock() time.Time {
+	if c.cfg.Clock != nil {
+		return c.cfg.Clock()
+	}
+	return time.Now()
 }
 
 // SendTools builds the connector's egress tools. Each is a connector.SendTool
