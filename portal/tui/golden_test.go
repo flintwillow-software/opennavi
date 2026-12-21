@@ -72,7 +72,7 @@ var fixedSizes = []struct {
 // newGoldenModel builds a model over a fixed, deterministic fixture: two
 // thoughts in different states with a running one carrying an activity
 // preview, so a golden render exercises the list, the badges, and the
-// activity column rather than an empty screen.
+// Output column (NAVI-702) rather than an empty screen.
 func newGoldenModel(t *testing.T) *tuiModel {
 	t.Helper()
 	q := newQueue(t)
@@ -101,7 +101,7 @@ func newGoldenModel(t *testing.T) *tuiModel {
 	drain(m)
 
 	// A live overlay on the running thought, so the row shows status and an
-	// activity preview rather than only declared fields.
+	// activity preview (the Output column) rather than only declared fields.
 	m.setBadge("t-run", func(b *badge) {
 		b.status = string(thought.ThoughtRunning)
 		b.activity = "⚙ note_write"

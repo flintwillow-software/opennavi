@@ -148,7 +148,16 @@ func streamFromLLM(ctx context.Context, inner llm.Provider, name string, message
 					})
 				}
 			case llm.StreamEventMessageEnd:
-				deliver(ctx, out, Event{Type: EventMessageEnd})
+				// Usage rides message_end when the provider reports it (NAVI-703);
+				// a provider that reports nothing sends a plain message_end.
+				outEv := Event{Type: EventMessageEnd}
+				if ev.Usage != nil {
+					outEv.Usage = &Usage{
+						InputTokens:  ev.Usage.InputTokens,
+						OutputTokens: ev.Usage.OutputTokens,
+					}
+				}
+				deliver(ctx, out, outEv)
 			case llm.StreamEventStop:
 				deliver(ctx, out, Event{Type: EventStop})
 				return
