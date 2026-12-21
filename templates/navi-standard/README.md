@@ -50,15 +50,32 @@ readers:
 | **Datastore** | `sqlite`, one file (`NAVI_DB`), backing the queue, transcripts, both memory tiers, tool state, and the connectors' inbound seen-sets |
 | **Models** | Ollama (default, keyless) + OpenRouter (cloud, needs a key) |
 | **Embedder** | `model/ollama` with `nomic-embed-text`, so the memory tiers are exercised, not stubbed |
-| **Memory** | `WithShortTermMemory`, `WithThoughtBudget`, `WithTokenizer`, per-scope `WithShortTermMemoryBudget` |
+| **Memory** | `WithShortTermMemory`, `WithThoughtBudget`, `WithTokenizer`, per-partition `(scope, subject)` `WithShortTermMemoryBudget` (always-loaded scopes `session` and `user` only) |
 | **Modes** | the built-in `plan` and `execute`, plus a declared `research` mode (read-only subset) |
 | **Tools** | the builtins, the stateful `todo` list (exposed on the object surface), and every connector egress tool |
 | **Connectors** | Huly (egress + inbound), GitHub (egress) |
 | **Policy** | the permission ceiling, two roles (`operator`, `reader`), and a group (`navi-peers`) |
-| **Execution** | `WithWorkers`, `WithQueueConfig` (durable reconciliation on), `WithPlanCloseCheck` |
+| **Execution** | `WithWorkers`, `WithQueueConfig` (durable reconciliation on, one reserved foreground slot), `WithPlanCloseCheck` |
 | **Observability** | `WithHealthRecorder`, `WithLogger`, `WithDatastoreFlushInterval` |
 | **Ingress** | `WithWebhooks` (one shared listener; `NAVI_WEBHOOK_ADDR`) |
 | **Portals** | control + gateway (when `NAVI_PORTAL_ADDR` is set), and the in-process TUI on a terminal |
+
+## Conversations, planning, and the mutable queue
+
+The navi's conversations are **foreground thoughts** (ADR 0050). An
+`awaiting_input` conversation holds no slot, so many can wait at once; an
+explicit portal `end` completes it (`closed_by` recorded, never `cancelled`),
+a `stop` aborts a running turn to `paused` with the partial output kept in the
+transcript, and closing the chat window is a no-op on the thought. The TUI
+surfaces the three gestures: `reply` dispatches `respond`, `x` dispatches
+`stop`, and `e` dispatches `end`; the operator role grants
+`act:thought.respond`, `act:thought.stop`, and `act:thought.end`.
+
+The SDK also ships proactive planning (a deterministic heuristic as a thought's
+first step, with each child re-checked against the compiled policy) and a
+mutable thought graph (dependency and prompt edits and rewires through the
+queue's update seam), so this template gets both without declaring anything
+extra.
 
 ## Environment
 
@@ -84,11 +101,11 @@ systems, read/write on the navi's own aggregates**.
 | `NAVI_TOKENIZER` | tiktoken encoding, or `heuristic` | `cl100k_base` |
 | `NAVI_THOUGHT_BUDGET` | per-thought context budget (tokens) | `16000` |
 | `NAVI_MAX_TURNS` | provider round trips per thought (0 = agent default, 32) | `64` |
-| `NAVI_STM_SESSION_BUDGET` | short-term memory budget, `session` scope | `2000` |
-| `NAVI_STM_USER_BUDGET` | short-term memory budget, `user` scope | `2000` |
-| `NAVI_STM_NAVI_BUDGET` | short-term memory budget, `navi` scope | `4000` |
+| `NAVI_STM_SESSION_BUDGET` | short-term memory budget per `(scope, subject)` partition, `session` scope | `2000` |
+| `NAVI_STM_USER_BUDGET` | short-term memory budget per `(scope, subject)` partition, `user` scope | `2000` |
 | `NAVI_WORKERS` | concurrent thoughts | `1` |
 | `NAVI_QUEUE_CONCURRENCY` | queue scheduler concurrency | `2` |
+| `NAVI_QUEUE_FOREGROUND_SLOTS` | reserved foreground/interactive slot count (`ForegroundSlots + PrioritySlots <= MaxConcurrent`) | `1` |
 | `NAVI_QUEUE_RECONCILE` | store-reconcile cadence | `1s` |
 | `NAVI_WEBHOOK_ADDR` | shared webhook listener address | unset (no webhook ingress) |
 | `NAVI_PORTAL_ADDR` | portal gateway listen address (headless front door) | unset |
@@ -145,9 +162,11 @@ Two roles and one group ship, as worked examples of every permission the policy
 layer supports:
 
 - **`operator`** (principal `user:operator`) — the human at the console. Full
-  portal control, every navi aggregate read/write, and **every declared tool by
-  name**. Tool grants are built from `n.Tools.All()` rather than hand-written,
-  because the ceiling lists tools by name and `call:*` would exceed it.
+  portal control, every navi aggregate read/write (including the conversation
+  actions `act:thought.respond`, `act:thought.stop`, and `act:thought.end`),
+  and **every declared tool by name**. Tool grants are built from
+  `n.Tools.All()` rather than hand-written, because the ceiling lists tools by
+  name and `call:*` would exceed it.
 - **`reader`** (a principal the trust source places in `group:readers`) —
   **read-only on external systems**: it may call the read tools
   (`huly_issue_list`, `huly_issue_search`, `huly_issue_description`,

@@ -19,6 +19,8 @@ func baseEnv(t *testing.T) {
 	t.Setenv("NAVI_PORTAL_ADDR", "")
 	t.Setenv("NAVI_DAEMON", "")
 	t.Setenv("NAVI_WEBHOOK_ADDR", "")
+	t.Setenv("NAVI_QUEUE_CONCURRENCY", "")
+	t.Setenv("NAVI_QUEUE_FOREGROUND_SLOTS", "")
 	t.Setenv("HULY_WORKSPACE", "")
 	t.Setenv("HULY_TOKEN", "")
 	t.Setenv("GITHUB_TOKEN", "")
@@ -102,6 +104,70 @@ func TestOperatorCanCallEveryDeclaredTool(t *testing.T) {
 		if !d.Allowed {
 			t.Errorf("operator cannot call %s: %s", tl.Def.Name, d.Reason)
 		}
+	}
+}
+
+// TestConversationActionsAndForegroundSlot pins the foreground-thoughts
+// surface (ADR 0050): the compiled policy lets the operator use the three
+// conversation gestures — respond, stop, end — and refuses a reader them, and
+// the composed queue reserves its interactive foreground slot by default.
+func TestConversationActionsAndForegroundSlot(t *testing.T) {
+	baseEnv(t)
+
+	n, store, err := compose()
+	if err != nil {
+		t.Fatalf("compose: %v", err)
+	}
+	defer store.Close()
+	if err := n.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+
+	actions := []string{"respond", "stop", "end"}
+
+	operator, err := navi.NewPrincipal(principal.MustParse("user:operator"))
+	if err != nil {
+		t.Fatalf("principal: %v", err)
+	}
+	for _, action := range actions {
+		d := n.Policy().Decide(navi.AccessRequest{
+			Principal:  operator,
+			Capability: navi.Act("thought", action),
+		})
+		if !d.Allowed {
+			t.Errorf("operator refused act:thought.%s: %s", action, d.Reason)
+		}
+	}
+
+	reader, err := navi.NewResolvedPrincipal(
+		principal.MustParse("user:reader-example"),
+		nil,
+		[]principal.Ref{principal.MustParse("group:readers")},
+	)
+	if err != nil {
+		t.Fatalf("principal: %v", err)
+	}
+	for _, action := range actions {
+		d := n.Policy().Decide(navi.AccessRequest{
+			Principal:  reader,
+			Capability: navi.Act("thought", action),
+		})
+		if d.Allowed {
+			t.Errorf("reader allowed act:thought.%s, want refused", action)
+		}
+	}
+
+	// The composed queue reserves exactly one foreground slot by default
+	// (NAVI_QUEUE_FOREGROUND_SLOTS=1 beside concurrency 2) and holds no
+	// priority reservation.
+	var foreground int
+	for _, slot := range n.Thoughts.Slots() {
+		if slot.Foreground {
+			foreground++
+		}
+	}
+	if foreground != 1 {
+		t.Errorf("foreground slots = %d, want 1", foreground)
 	}
 }
 
