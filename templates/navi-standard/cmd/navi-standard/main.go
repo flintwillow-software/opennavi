@@ -254,25 +254,36 @@ func declareIdentity() (*navi.Navi, error) {
 		// tiktoken encoding; empty selects cl100k_base; "heuristic" selects
 		// the ~4-runes-per-token fallback.
 		navi.WithTokenizer(declareTokenizer()),
-		// Per-scope short-term memory budgets (ADR 0039 decision 2): a burst
-		// of working state cannot consume the room reserved for notes about
-		// the human. A scope with no declared budget uses the default.
+		// Per-partition short-term memory budgets (ADR 0053 decision 4): each
+		// short-term scope's budget is measured on the (scope, subject)
+		// partition, so one principal's notes cannot consume another's room.
+		// Only the always-loaded scopes (user, session) are gated — `navi` is
+		// a long-term scope and is never budgeted. A partition with no
+		// declared budget uses the default.
 		navi.WithShortTermMemoryBudget(datastore.ScopeSession, envInt("NAVI_STM_SESSION_BUDGET", 2000)),
 		navi.WithShortTermMemoryBudget(datastore.ScopeUser, envInt("NAVI_STM_USER_BUDGET", 2000)),
-		navi.WithShortTermMemoryBudget(datastore.ScopeNavi, envInt("NAVI_STM_NAVI_BUDGET", 4000)),
 
 		// ── execution ────────────────────────────────────────────────────
 		// How many thoughts run concurrently. A local playground defaults to
 		// 1 so output is readable; a daemon would raise it.
 		navi.WithWorkers(envInt("NAVI_WORKERS", 1)),
 		// The queue's scheduling configuration: concurrency, priority slots,
-		// and the reconcile/flush cadence. This navi is DURABLE (SQLite), so
-		// reconciliation is enabled — the loop adopts thoughts persisted by
-		// another process (a `navi enqueue`, the cron connector) so external
-		// doors reach a running navi. Flush stays at the default async
-		// cadence: writes must not block a lifecycle transition on the store.
+		// the foreground reservation, and the reconcile/flush cadence. This
+		// navi is DURABLE (SQLite), so reconciliation is enabled — the loop
+		// adopts thoughts persisted by another process (a `navi enqueue`, the
+		// cron connector) so external doors reach a running navi. Flush stays
+		// at the default async cadence: writes must not block a lifecycle
+		// transition on the store.
+		//
+		// ForegroundSlots reserves the interactive/conversation lane (ADR 0050
+		// decision 4): reserved-first with spill — a foreground thought prefers
+		// its reserved slot and may spill into normal capacity, while a normal
+		// thought never claims a foreground slot. Validation requires
+		// ForegroundSlots + PrioritySlots <= MaxConcurrent; the default is 1
+		// alongside the default concurrency of 2.
 		navi.WithQueueConfig(thought.Config{
 			MaxConcurrent:     envInt("NAVI_QUEUE_CONCURRENCY", 2),
+			ForegroundSlots:   envInt("NAVI_QUEUE_FOREGROUND_SLOTS", 1),
 			ReconcileInterval: envDuration("NAVI_QUEUE_RECONCILE", time.Second),
 			FlushInterval:     0, // 0 selects the ~250ms dirty-set flusher
 			SlotExhaustion:    thought.PolicyQueue,
