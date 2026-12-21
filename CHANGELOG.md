@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **TUI: context and turn usage meters on the conversation views (NAVI-703)** — the provider's token usage and the run's round-trip position travel from the agent loop through the observation stream: `agent.AgentEvent` gains `Usage` (set on `message_end` when the provider reported usage), `Turn`/`MaxTurns` (on `turn_start`), and `ContextBudget`, and `portal.Event` carries them as structured `usage`/`turn`/`maxTurns`/`contextBudget` fields. The `current` tab and the single-thought (`live`) view render them in the header as a percentage and a bar (`ctx 42% ████░░░░░░ · turn 9% ░░░░░░░░░░`); a missing budget or pre-first-turn count degrades to a count-only reading rather than a made-up denominator. — `Semver: minor`
+- **TUI: the settings tab shows the navi's effective config (NAVI-705)** — a read-only `navi_config` singleton object type (name, provider, model, context budget, max turns, queue concurrency/slots, webhook and runtime-config path) is served through the object surface, with a `thought.Queue.Config()` accessor for the resolved queue values. The settings tab reads it through the surface and renders labelled rows, distinguishing a missing `navi_config` type from a failed read. — `Semver: minor`
+
+### Changed
+- **TUI: the running thought's output is the queue table's last column (NAVI-702)** — the trailing activity gutter and the queue page's header/footer activity lines are removed; an `Output` column is appended only when the page has activity, survives the narrow-width column prune, and clips like every other cell. Goldens updated. — `Semver: minor`
+
+### Fixed
+- **TUI: the queue page's live activity preview no longer corrupts the chrome (NAVI-704)** — the activity preview was clipped by width only, so a content delta carrying a newline put a second physical line into the queue page's header/footer string and shifted the whole frame, painting the output over the tab bar and footer. Control characters are now neutralized before clipping, with render-time sanitizing of the header subtitle and notice as a backstop. — `Semver: patch`
+
 ### Documentation
 - **ADR 0054 — Discord: an ordinary connector, not a new binding** (proposed, NAVI-560; amends ADR 0029 and ADR 0030). Records the Discord connector's shape against what already exists: `connector/discord` with an **Ed25519 interactions webhook** registered on the shared `connector.WebhookRouter` (the `connector/github/webhook.go` skeleton with a different verifier — the key is a public key, inline or a reference; the replay window is five minutes, runtime-configurable, settling ADR 0029 open question 1), a **connector-owned gateway loop** dialing out through the existing subscription/seen-set/`Intent` enqueue path, and `connector.SendTool` egress over `Live[C]`. ADR 0030's **outbound websocket binding is withdrawn** (one consumer, provider-specific protocol, no new seam in `connector/` or `navi/`). A Discord thread is an ADR 0050 conversation: one `Foreground` thought marked `RoleConversation`, one datastore mapping row `(guild, channel, thread) → thought id`, later messages via `Queue.Respond`, and an explicit `/end` slash command invoking `Queue.CloseAwaiting(id, "discord")` — no idle sweep, no timeout. Docs only — no code. — `Semver: patch`
 
