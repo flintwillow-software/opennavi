@@ -1,0 +1,173 @@
+package thought
+
+import (
+	"testing"
+	"time"
+)
+
+// ── NAVI-708 rework: the live set behind the derived rank ───────────────
+//
+// The chain bonus (ADR 0055) is derived from WHICH thoughts are live when
+// rebalanceLocked counts live[lineageRoot]. These tests pin the two ways that
+// count could go wrong, through the observable claim order (Dequeue) rather
+// than q.ranks, so they survive Rank becoming unexported.
+//
+// Polarity, read off queue.go: Rank.chainBonus is 0 for a pending thought
+// whose lineage root has a live member — a half-done chain — and 1 for a
+// fresh peer; Rank.less sorts 0 first. "Has the chain bonus" means 0.
+
+// TestCancelledRootDoesNotConferAChainBonus pins blocker 1. cancelLocked
+// parks a cancelled thought in q.running (terminal, kept for inspection), so
+// without the live-set guard in rebalanceLocked a cancelled chain root kept
+// live[root] > 0 forever and every pending member of its lineage ranked as if
+// the chain were still half-done — a phantom bonus that outranks fresh work
+// for good. A cancelled root is dead: its orphan is a fresh peer, not a
+// half-done chain, and must not be promoted over an older fresh thought.
+//
+// Mechanics: a running thought must be Paused before Cancel succeeds, and
+// cancelLocked's paused branch fails dependents — so the orphan shares only
+// the cancelled root's Lineage and must NOT depend on it.
+func TestCancelledRootDoesNotConferAChainBonus(t *testing.T) {
+	q, err := NewQueue(Config{MaxConcurrent: 3, SlotExhaustion: PolicyQueue}, NewMemoryStore())
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := time.Now().UTC()
+
+	head := newThought("head", 1)
+	head.CreatedAt = base
+	if err := q.Enqueue(head); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := q.Dequeue(); !ok || got.ID != "head" {
+		t.Fatalf("head not claimed: %v %v", got, ok)
+	}
+	if err := q.PauseWithCheckpoint("head", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Cancel("head"); err != nil {
+		t.Fatal(err)
+	}
+
+	// The fresh peer is OLDER, so arrival alone puts it first; only a phantom
+	// chain bonus could lift the orphan above it.
+	fresh := newThought("fresh", 1)
+	fresh.CreatedAt = base.Add(time.Second)
+	if err := q.Enqueue(fresh); err != nil {
+		t.Fatal(err)
+	}
+	orphan := chainNext("orphan", "head", 1, base.Add(2*time.Second))
+	if err := q.Enqueue(orphan); err != nil {
+		t.Fatal(err)
+	}
+
+	got, ok := q.Dequeue()
+	if !ok {
+		t.Fatal("nothing claimable")
+	}
+	if got.ID != "fresh" {
+		t.Fatalf("claimed %q first; a cancelled root must not confer a chain bonus on its orphan", got.ID)
+	}
+	// The orphan is not dropped — it is still scheduled, as a peer.
+	second, ok := q.Dequeue()
+	if !ok || second.ID != "orphan" {
+		t.Fatalf("second claim = %v, %v; the orphan must still be scheduled", second, ok)
+	}
+}
+
+// TestClaimReranksTheRemainingSiblings pins blocker 2. A claim moves a
+// thought out of pending and into the live set, so the lineage it heads goes
+// from "no live member" to "half-done" — a rank change for every pending
+// sibling. Dequeue was the one ordering path that did not re-rank, so the
+// siblings kept a stale fresh-peer bonus and an older fresh thought was
+// claimed ahead of them until some unrelated path happened to re-sort.
+func TestClaimReranksTheRemainingSiblings(t *testing.T) {
+	q, err := NewQueue(Config{MaxConcurrent: 3, SlotExhaustion: PolicyQueue}, NewMemoryStore())
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := time.Now().UTC()
+
+	// root is pending and oldest, so it is claimed first — and its claim is
+	// what makes the chain live.
+	root := newThought("root", 1)
+	root.CreatedAt = base
+	if err := q.Enqueue(root); err != nil {
+		t.Fatal(err)
+	}
+	// A fresh peer older than both siblings: on a stale bonus it wins.
+	fresh := newThought("fresh", 1)
+	fresh.CreatedAt = base.Add(time.Second)
+	if err := q.Enqueue(fresh); err != nil {
+		t.Fatal(err)
+	}
+	b := chainNext("b", "root", 1, base.Add(2*time.Second))
+	if err := q.Enqueue(b); err != nil {
+		t.Fatal(err)
+	}
+	c := chainNext("c", "root", 1, base.Add(3*time.Second))
+	if err := q.Enqueue(c); err != nil {
+		t.Fatal(err)
+	}
+
+	if got, ok := q.Dequeue(); !ok || got.ID != "root" {
+		t.Fatalf("root not claimed first: %v %v", got, ok)
+	}
+	// root is live now, so b and c are a half-done chain and outrank the
+	// fresh peer — the claim itself had to re-rank them.
+	got, ok := q.Dequeue()
+	if !ok {
+		t.Fatal("nothing claimable after the root")
+	}
+	if got.ID != "b" {
+		t.Fatalf("claimed %q after the root; the claim must re-rank the remaining siblings (want b)", got.ID)
+	}
+	next, ok := q.Dequeue()
+	if !ok || next.ID != "c" {
+		t.Fatalf("third claim = %v, %v; want c", next, ok)
+	}
+}
+
+// TestClaimKeepsSiblingOrderWithALiveRoot states the issue's scenario (b)
+// directly: with the chain head already running its pending siblings already
+// carry the bonus, so claiming one of them must leave the NEXT sibling — not
+// an older fresh peer — at the front. It pins the order the claim path must
+// not disturb.
+func TestClaimKeepsSiblingOrderWithALiveRoot(t *testing.T) {
+	q, err := NewQueue(Config{MaxConcurrent: 3, SlotExhaustion: PolicyQueue}, NewMemoryStore())
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := time.Now().UTC()
+
+	root := newThought("root", 1)
+	root.CreatedAt = base
+	if err := q.Enqueue(root); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := q.Dequeue(); !ok || got.ID != "root" {
+		t.Fatalf("root not claimed: %v %v", got, ok)
+	}
+	// d arrives first and is older, so only the chain bonus puts b and c
+	// ahead of it.
+	d := newThought("d", 1)
+	d.CreatedAt = base.Add(time.Second)
+	if err := q.Enqueue(d); err != nil {
+		t.Fatal(err)
+	}
+	b := chainNext("b", "root", 1, base.Add(2*time.Second))
+	if err := q.Enqueue(b); err != nil {
+		t.Fatal(err)
+	}
+	c := chainNext("c", "root", 1, base.Add(3*time.Second))
+	if err := q.Enqueue(c); err != nil {
+		t.Fatal(err)
+	}
+
+	if got, ok := q.Dequeue(); !ok || got.ID != "b" {
+		t.Fatalf("first sibling not claimed: %v %v", got, ok)
+	}
+	if got, ok := q.Dequeue(); !ok || got.ID != "c" {
+		t.Fatalf("claimed %v after b; the next sibling must stay ahead of the older fresh peer", got)
+	}
+}
