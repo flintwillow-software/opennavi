@@ -23,16 +23,34 @@ type OpenRouterProvider struct {
 	// fallback chain can retarget a request at the fallback's own model.
 	Model  string
 	client *http.Client
+	// completeClient is the non-streaming client (a larger header bound:
+	// a non-streamed response's headers arrive only after generation). Nil
+	// means "use client" — an explicitly injected test client is used as-is.
+	completeClient *http.Client
 }
 
 // NewOpenRouterProviderWithClient builds a provider with a custom HTTP
-// client (daemon wiring uses the shared client; tests inject httptest
-// clients).
+// client (tests inject httptest clients). A nil client installs the bounded
+// default pair: the streaming client (response-header/dial/TLS timeouts) and
+// the non-streaming client (larger Complete header bound).
 func NewOpenRouterProviderWithClient(baseURL, apiKey string, client *http.Client) *OpenRouterProvider {
+	complete := (*http.Client)(nil)
 	if client == nil {
-		client = http.DefaultClient
+		client = NewHTTPClient()
+		complete = NewCompleteHTTPClient()
 	}
-	return &OpenRouterProvider{BaseURL: baseURL, APIKey: apiKey, client: client}
+	return &OpenRouterProvider{BaseURL: baseURL, APIKey: apiKey, client: client, completeClient: complete}
+}
+
+// streamClient returns the client for a streamed request.
+func (p *OpenRouterProvider) streamClient() *http.Client { return p.client }
+
+// nonStreamClient returns the client for a non-streamed completion.
+func (p *OpenRouterProvider) nonStreamClient() *http.Client {
+	if p.completeClient != nil {
+		return p.completeClient
+	}
+	return p.client
 }
 
 // DefaultOpenRouterURL is the OpenRouter API base URL.
@@ -43,8 +61,9 @@ const DefaultOpenRouterURL = "https://openrouter.ai/api/v1"
 // request config has no key).
 func NewOpenRouterProvider() *OpenRouterProvider {
 	return &OpenRouterProvider{
-		BaseURL: DefaultOpenRouterURL,
-		client:  &http.Client{},
+		BaseURL:        DefaultOpenRouterURL,
+		client:         NewHTTPClient(),
+		completeClient: NewCompleteHTTPClient(),
 	}
 }
 
@@ -181,8 +200,11 @@ func (p *OpenRouterProvider) Stream(ctx context.Context, messages []Message, too
 		return nil, NewProviderError("openrouter", resp.StatusCode, strings.TrimSpace(string(snippet)))
 	}
 
+	// Bound the stream: a stalled socket used to hold the worker slot until
+	// the OS gave up (NAVI-728). The watchdog reports a read timeout, which
+	// consume surfaces as a stream error.
 	out := make(chan StreamEvent, 32)
-	go p.consume(ctx, resp.Body, out)
+	go p.consume(ctx, newIdleTimeoutReader(resp.Body, StreamIdleTimeout), out)
 	return out, nil
 }
 
@@ -206,6 +228,18 @@ func (p *OpenRouterProvider) consume(ctx context.Context, body io.ReadCloser, ou
 		if done {
 			return
 		}
+	}
+	if err := scanner.Err(); err != nil {
+		// A read failure mid-stream (a stalled body the idle watchdog
+		// closed, a reset connection) is not a clean end of stream:
+		// surface it as a stream error so the run fails and names it,
+		// rather than returning a truncated message + stop as a success
+		// (NAVI-728).
+		if ctx.Err() != nil {
+			return
+		}
+		p.send(ctx, out, StreamEvent{Type: StreamEventError, Error: fmt.Errorf("openrouter: stream read: %w", err)})
+		return
 	}
 	// Body ended without [DONE]: still emit the terminal pair so
 	// consumers see a well-formed stream.
@@ -248,14 +282,15 @@ func (p *OpenRouterProvider) Complete(ctx context.Context, messages []Message, t
 		httpReq.Header.Set("Authorization", "Bearer "+config.APIKey)
 	}
 
-	resp, err := p.client.Do(httpReq)
+	resp, err := p.nonStreamClient().Do(httpReq)
 	if err != nil {
 		return nil, fmt.Errorf("openrouter: request failed: %w", err)
 	}
-	defer resp.Body.Close()
+	body := newIdleTimeoutReader(resp.Body, StreamIdleTimeout)
+	defer body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		snippet, _ := io.ReadAll(io.LimitReader(body, 512))
 		return nil, NewProviderError("openrouter", resp.StatusCode, strings.TrimSpace(string(snippet)))
 	}
 
@@ -282,7 +317,7 @@ func (p *OpenRouterProvider) Complete(ctx context.Context, messages []Message, t
 			Message string `json:"message"`
 		} `json:"error"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&doc); err != nil {
+	if err := json.NewDecoder(body).Decode(&doc); err != nil {
 		return nil, fmt.Errorf("openrouter: decode response: %w", err)
 	}
 	if doc.Error != nil {
