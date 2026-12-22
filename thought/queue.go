@@ -237,11 +237,29 @@ func (q *Queue) recover() error {
 	}
 	for _, t := range all {
 		switch t.Status {
-		case ThoughtRunning, ThoughtPaused:
+		case ThoughtRunning:
 			t.Status = ThoughtPending
 			t.SlotID = ""
 			t.WorkerID = ""
 			q.pending = append(q.pending, t)
+		case ThoughtPaused:
+			// A park the runtime made when shutting down (ParkInterrupted)
+			// is resumed: the process that stamped it is gone. A deliberate
+			// park survives a restart — the queue must not resurrect work
+			// someone stopped (ADR 0035 decision 8, NAVI-727).
+			if t.ParkReason == ParkInterrupted {
+				t.Status = ThoughtPending
+				t.SlotID = ""
+				t.WorkerID = ""
+				t.ParkReason = ""
+				t.PreemptedBy = ""
+				t.ParkNote = ""
+				q.pending = append(q.pending, t)
+				break
+			}
+			t.SlotID = ""
+			t.WorkerID = ""
+			q.paused = append(q.paused, t)
 		case ThoughtPending, ThoughtFailed:
 			q.pending = append(q.pending, t)
 		case ThoughtAwaitingInput:
@@ -906,12 +924,19 @@ func (q *Queue) parkLocked(id string, checkpoint []byte, reason ParkReason, with
 	t.Checkpoint = checkpoint
 	if reason != "" {
 		t.ParkReason = reason
+		// A shutdown park supersedes a pending preemption: the victim is
+		// resumed by recovery on the next start, so the preemptor's release
+		// edge is stale and must not linger (and the handoff floor must not
+		// name a preemptor for a shutdown).
+		if reason == ParkInterrupted {
+			t.PreemptedBy = ""
+		}
 	} else if t.ParkReason == "" {
 		// No reason supplied and none carried: this is a deliberate park.
 		t.ParkReason = ParkDeliberate
 	}
 	if withNote {
-		q.applyHandoffFloor(t)
+		q.applyHandoffFloor(t, reason)
 	}
 	if note != "" {
 		t.ParkNote = note
@@ -983,13 +1008,18 @@ func (q *Queue) pendingDependentsLocked(id string) []string {
 // applyHandoffFloor writes the mechanical handoff note when the thought has
 // not written one of its own. Caller holds q.mu. No model call: this is the
 // whole point of the floor — it must land even when the victim was mid-step
-// and could not respond.
-func (q *Queue) applyHandoffFloor(t *Thought) {
+// and could not respond. reason names the cause in the note, so a shutdown
+// park does not tell the resumed thought it was preempted by urgent work.
+func (q *Queue) applyHandoffFloor(t *Thought, reason ParkReason) {
 	if t.HandoffNote != "" {
 		return // the thought's own handoff is the ceiling; do not clobber it
 	}
 	var b strings.Builder
-	b.WriteString("Handoff (synthesised at park time): this thought was interrupted by more urgent work.\n")
+	if reason == ParkInterrupted {
+		b.WriteString("Handoff (synthesised at park time): the navi shut down while this thought was running; it resumes from its checkpoint.\n")
+	} else {
+		b.WriteString("Handoff (synthesised at park time): this thought was interrupted by more urgent work.\n")
+	}
 	if t.PreemptedBy != "" {
 		fmt.Fprintf(&b, "Interrupted by thought %s.\n", t.PreemptedBy)
 	}
@@ -1031,9 +1061,16 @@ func (q *Queue) resumeLocked(id string, evts *[]Event) error {
 	}
 	q.paused = append(q.paused[:idx], q.paused[idx+1:]...)
 	q.pending = append(q.pending, t)
-	// The stated reason belonged to the park that just ended; a resumed
-	// thought that parks again states a fresh one.
+	// The park is over: its reason (which now gates restart recovery for
+	// ParkInterrupted), release edge and stated note all belonged to it, so
+	// a thought that parks again records a fresh one. Leaving a stale
+	// ParkInterrupted here would let a later deliberate pause be resurrected
+	// on restart; a stale PreemptedBy would keep a dead release edge.
+	t.ParkReason = ""
+	t.PreemptedBy = ""
 	t.ParkNote = ""
+	t.PreemptRequested = false
+	t.SteerRequested = false
 	q.sortPending()
 	// NAVI-338: dirty mark.
 	q.markDirty(t)
@@ -1611,8 +1648,11 @@ func (q *Queue) preemptClaimSlotFor(t *Thought) string {
 // freed foreground slot is usable by the preemptor through a one-run claim
 // exemption recorded at the victim's park (see preemptClaims), not by
 // widening findSlotFor, so the reservation still holds for ordinary
-// scheduling. The victim is still chosen by the strict priority rule alone:
-// equal or lower priority never preempts.
+// scheduling. The victim is chosen by the strict priority rule first: equal or
+// lower priority never preempts. At an equal victim priority the choice is
+// lexicographic — a strictly shallower chainDepth wins, compared inline in
+// preferVictimOnTie — and slot type is only a strict secondary at equal depth
+// (`preferNormalSlotVictim`).
 func (q *Queue) preemptCandidate(t *Thought) string {
 	victimID := ""
 	victimPrio := 0
@@ -1621,12 +1661,73 @@ func (q *Queue) preemptCandidate(t *Thought) string {
 			continue // can only preempt strictly lower priority
 		}
 		if victimID == "" || r.EffectivePriority() > victimPrio ||
-			(r.EffectivePriority() == victimPrio && q.preferNormalSlotVictim(t, r, victimID)) {
+			(r.EffectivePriority() == victimPrio && q.preferVictimOnTie(t, r, victimID)) {
 			victimID = r.ID
 			victimPrio = r.EffectivePriority()
 		}
 	}
 	return victimID
+}
+
+// chainDepth counts the transitive DependsOn predecessors of t that have
+// reached ThoughtComplete — the chain work already invested behind t. A
+// predecessor that is missing, or that is not complete (pending, running,
+// paused, failed, cancelled), does not count and is not walked through: only
+// completion satisfies a dependency (ADR 0015 decision 3). The graph is
+// acyclic (validated at the door), and a visited set keeps a diamond from
+// being counted twice. lookup resolves an id to its thought — pass
+// q.findByID, which also finds completed thoughts in q.terminal. Caller
+// holds q.mu. Read-only and side-effect free.
+func chainDepth(t *Thought, lookup func(string) (*Thought, bool)) int {
+	if t == nil || lookup == nil {
+		return 0
+	}
+	seen := map[string]bool{t.ID: true}
+	depth := 0
+	var walk func(th *Thought)
+	walk = func(th *Thought) {
+		for _, dep := range th.DependsOn {
+			if seen[dep] {
+				continue
+			}
+			seen[dep] = true
+			d, ok := lookup(dep)
+			if !ok || d.Status != ThoughtComplete {
+				continue // not complete: no investment behind it, and no walk through it
+			}
+			depth++
+			walk(d)
+		}
+	}
+	walk(t)
+	return depth
+}
+
+// preferVictimOnTie decides between two running victims of equal priority. The
+// comparison is lexicographic: chain depth comes FIRST — a strictly shallower
+// chainDepth wins. Parking a fresh head costs one warm-up; parking a mid-chain
+// head discards the progress of predecessors that already completed. Both
+// depths are computed once, here, and compared inline: keeping the comparison
+// in this method leaves no parameter that exists only as a nil guard. Slot type
+// is a strict secondary, consulted only at equal depth — equal depths fall
+// through to preferNormalSlotVictim. A strictly higher-priority preemptor is
+// unaffected either way (ADR 0035 decision 2). The guard below stays: the
+// fallthrough dereferences t.Foreground with no nil check of its own. Caller
+// holds q.mu.
+func (q *Queue) preferVictimOnTie(t, candidate *Thought, currentID string) bool {
+	if t == nil || candidate == nil || currentID == "" {
+		return false
+	}
+	current, ok := q.findByID(currentID)
+	if !ok {
+		return false
+	}
+	candDepth := chainDepth(candidate, q.findByID)
+	curDepth := chainDepth(current, q.findByID)
+	if candDepth != curDepth {
+		return candDepth < curDepth
+	}
+	return q.preferNormalSlotVictim(t, candidate, currentID)
 }
 
 // preferNormalSlotVictim breaks a tie between two equally-low-priority victims:

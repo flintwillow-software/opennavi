@@ -618,7 +618,7 @@ func TestIssueUpdateSetsStatusAssigneeAndPriority(t *testing.T) {
 	client, _ := live.Get()
 
 	out, err := client.issueUpdate(context.Background(), map[string]any{
-		"issue": "NAVI-408", "status": "In Progress", "assignee": "bastilli", "priority": "high",
+		"issue": "NAVI-408", "status": "Backlog", "assignee": "bastilli", "priority": "high",
 	})
 	if err != nil {
 		t.Fatalf("issueUpdate: %v", err)
@@ -641,7 +641,7 @@ func TestIssueUpdateSetsStatusAssigneeAndPriority(t *testing.T) {
 		t.Errorf("author = %v, want the account's primary social id", tx["modifiedBy"])
 	}
 	set, _ := tx["operations"].(map[string]any)
-	if set["status"] != "tracker:status:InProgress" {
+	if set["status"] != "tracker:status:Backlog" {
 		t.Errorf("status = %v, want the resolved reference", set["status"])
 	}
 	if set["assignee"] != "6aa2a3038376b1c099c0403d" {
@@ -867,5 +867,31 @@ func TestIssueCreateRefusesAnUnknownProject(t *testing.T) {
 	defer f.mu.Unlock()
 	if len(f.txs) != 0 {
 		t.Errorf("posted %d transactions for an unknown project, want 0", len(f.txs))
+	}
+}
+
+// TestIssueUpdateRefusesNoOpStatusUpdate pins the guard's status half: naming
+// the issue's current status changes nothing, so the update is refused rather
+// than posted as a transaction with an empty operations set (NAVI-692). The
+// pre-existing guard already refuses the arg-less case; refusing the
+// status-no-op is the same rule applied consistently.
+func TestIssueUpdateRefusesNoOpStatusUpdate(t *testing.T) {
+	f := newFakeHuly(t)
+	_, live := connectFake(t, f, map[string]string{"HULY_TOKEN": "t"})
+	client, _ := live.Get()
+	// The fake's seeded status is tracker:status:InProgress, whose NAME is
+	// "In Progress", so this resolves to curStatus and falls through to the
+	// len(set) == 0 guard. (If a name lookup is refused, use the raw id.)
+	_, err := client.issueUpdate(context.Background(), map[string]any{"issue": "NAVI-408", "status": "In Progress"})
+	if err == nil {
+		t.Fatal("a status-only update naming the current status succeeded, want a refusal")
+	}
+	if !strings.Contains(err.Error(), "nothing to update") {
+		t.Fatalf("err = %v, want it to mention %q", err, "nothing to update")
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.txs) != 0 {
+		t.Errorf("posted %d transactions for a no-op, want 0", len(f.txs))
 	}
 }

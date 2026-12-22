@@ -250,6 +250,14 @@ const (
 	// action, a thoughts_update, or a plan shelving work. It is never
 	// auto-resumed: the queue must not resurrect work someone stopped.
 	ParkDeliberate ParkReason = "deliberate"
+	// ParkInterrupted is a park caused by the runtime shutting down (the
+	// run's ctx cancelled): the worker snapshots the checkpoint and parks so
+	// the thought resumes rather than being marked failed (ADR 0035
+	// decision 3's park-not-kill promise). It is NOT a decision anyone made
+	// — the process that stamped it is gone — so a fresh queue RESUMES it:
+	// recovery turns a paused thought carrying this reason back to pending
+	// (NAVI-727). A deliberate park still stays paused across a restart.
+	ParkInterrupted ParkReason = "interrupted"
 )
 
 // OriginSelf / OriginTool tag thoughts the navi scheduled for itself

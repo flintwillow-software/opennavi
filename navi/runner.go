@@ -490,6 +490,15 @@ func (n *Navi) workLoop(ctx context.Context) {
 		// cover several thoughts, and Dequeue returns false both for
 		// "empty" and "no slot free".
 		for {
+			// A cancelled worker stops claiming (NAVI-727): once the run's
+			// ctx is done a shutdown is in progress, and claiming another
+			// thought would only park it immediately in runOne's
+			// ctx-cancel branch — a restart must not drain the entire
+			// claimable queue into seats the new process then has to
+			// unpark. Only a claim already in flight parks.
+			if ctx.Err() != nil {
+				return
+			}
 			t, ok := n.Thoughts.Dequeue()
 			if !ok {
 				break
@@ -562,8 +571,14 @@ func (n *Navi) runOne(ctx context.Context, t *thought.Thought) {
 	// resumes rather than being marked failed, carrying the checkpoint the
 	// runner snapshotted so resume continues rather than restarts. This is
 	// the park-not-kill promise the queue already keeps for the runtime.
+	//
+	// The park is stamped ParkInterrupted (NAVI-727): the process that
+	// parks a thought here is going away, so this is not a decision anyone
+	// made and the next process resumes it (reconcile turns an interrupted
+	// park back to pending). A deliberate park — the active-stop path
+	// above, a shelf, an operator pause — stays paused across a restart.
 	if ctx.Err() != nil {
-		if perr := n.Thoughts.PauseWithCheckpoint(t.ID, t.Checkpoint); perr != nil {
+		if perr := n.Thoughts.ParkWithHandoff(t.ID, t.Checkpoint, thought.ParkInterrupted); perr != nil {
 			n.log.Error("park interrupted thought", "thought", t.ID, "err", perr)
 		}
 		return
