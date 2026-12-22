@@ -117,3 +117,34 @@ func TestBudgetPivotMisParkIsSurfaced(t *testing.T) {
 		t.Errorf("child status = %s, want pending (blocked on the paused parent)", child.Status)
 	}
 }
+
+// TestSelfShelvedThoughtLogsNoError pins NAVI-712: a thought that shelves
+// itself mid-run (thoughts_update status: pause, reason … — the triage skill's
+// "not actionable" idiom) ends its turn in a non-running state, so EndTurn
+// has nothing to complete. That is a normal path and must not log ERROR: the
+// thought's own state change is the record of what happened. A genuine
+// persistence failure still logs ERROR.
+func TestSelfShelvedThoughtLogsNoError(t *testing.T) {
+	logs := &syncBuffer{}
+	logger := slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	mock := llm.NewMockProvider(
+		toolCallStream("thoughts_update", `{"id":"t1","status":"pause","reason":"not actionable: an echo"}`),
+		streamEvents("shelved"),
+	)
+	n := New("shelfpause-navi", WithProvider(mock), WithWorkers(1), WithPlanCloseCheck(false), WithLogger(logger))
+	addThoughtsTools(t, n)
+
+	if err := n.Thoughts.Enqueue(&thought.Thought{ID: "t1", Prompt: "an echo", Priority: 0}); err != nil {
+		t.Fatal(err)
+	}
+
+	cancel, done := startServing(t, n)
+	defer stopServing(t, cancel, done)
+	waitStatusWithin(t, n, "t1", "paused", 10e9)
+	time.Sleep(50 * time.Millisecond)
+
+	if text := logs.String(); strings.Contains(text, "record thought turn end") {
+		t.Errorf("a self-shelved thought logged ERROR at turn end (NAVI-712):\n%s", text)
+	}
+}

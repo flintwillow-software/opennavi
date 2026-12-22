@@ -522,11 +522,19 @@ func (n *Navi) runOne(ctx context.Context, t *thought.Thought) {
 		if cerr := n.Thoughts.EndTurn(t.ID, t.Result); cerr != nil {
 			// A thought that parked itself mid-run (status=pause) is no
 			// longer running, so EndTurn has nothing to complete. That is
-			// a normal path when it was interrupted; when it was a
-			// deliberate self-park it is the NAVI-723 mis-park and the
-			// chain it left behind is surfaced here (NAVI-709 is the
-			// structural fix).
-			if p := n.surfaceSelfPark(t.ID); p != nil {
+			// the benign end of a self-park (shelving, a budget pivot) —
+			// the thought's own state change is the record of what
+			// happened (NAVI-712). When the park was deliberate and left
+			// dependents behind, that is the NAVI-723 mis-park and the
+			// stranded chain is surfaced here (NAVI-709 is the structural
+			// fix). Anything else is a genuine persistence failure.
+			if p, deps := n.selfPark(t.ID); p != nil {
+				n.log.Debug("thought parked itself mid-run",
+					"thought", t.ID, "park_reason", string(p.ParkReason), "blocked", strings.Join(deps, ","))
+				if p.ParkReason == thought.ParkDeliberate && len(deps) > 0 {
+					n.log.Warn("thought parked with blocked dependents",
+						"thought", t.ID, "park_reason", string(p.ParkReason), "blocked", strings.Join(deps, ","))
+				}
 				return
 			}
 			n.log.Error("record thought turn end", "thought", t.ID, "err", cerr)
@@ -562,32 +570,22 @@ func (n *Navi) runOne(ctx context.Context, t *thought.Thought) {
 	}
 }
 
-// surfaceSelfPark reports a thought that a successful run left in a
-// non-running state — the model parked it (thoughts_update status=pause) mid-run
-// rather than finishing with complete. It returns the parked thought when that
-// is what happened, and logs a warning naming the dependents the park strands:
-// a parked thought never completes, so anything waiting on it is blocked
-// forever (NAVI-709, NAVI-723). The log line makes the mis-park visible in the
-// journal instead of leaving the chain to be found in the database. Returns nil
-// when the thought is not parked, so the caller reports a genuine EndTurn
-// failure as an error.
-func (n *Navi) surfaceSelfPark(id string) *thought.Thought {
+// selfPark reports a thought that a successful run left parked — the model
+// called thoughts_update with status pause on itself mid-run rather than
+// finishing with complete (a shelf, or a budget pivot). It returns the parked
+// thought and the ids of the thoughts waiting on it. A nil thought means the
+// run did not end in a park, so the caller reports the EndTurn error as a
+// genuine persistence failure (NAVI-712).
+//
+// A parked thought never completes, so anything depending on it is blocked
+// forever (NAVI-709); when the park was deliberate and left dependents behind
+// (NAVI-723) the caller warns, naming them.
+func (n *Navi) selfPark(id string) (*thought.Thought, []string) {
 	p, err := n.Thoughts.GetThought(id)
 	if err != nil || p.Status != thought.ThoughtPaused {
-		return nil
+		return nil, nil
 	}
-	deps := n.Thoughts.PendingDependents(id)
-	if len(deps) == 0 {
-		return nil
-	}
-	// A deliberate park with dependents is a mis-park — the pivot path takes
-	// complete, not pause (NAVI-723). A preemption park is the runtime's own
-	// interruption path, which the queue resumes.
-	if p.ParkReason == thought.ParkDeliberate {
-		n.log.Warn("thought parked with blocked dependents",
-			"thought", id, "park_reason", string(p.ParkReason), "blocked", strings.Join(deps, ","))
-	}
-	return p
+	return p, n.Thoughts.PendingDependents(id)
 }
 
 // watchForWork wakes the execution pool whenever the thought system
