@@ -113,6 +113,11 @@ type fakeGateway struct {
 	// readDeadline records the liveness the session negotiated. The scripted fake
 	// has no real socket, so nothing enforces it.
 	readDeadline time.Duration
+	// deliveredAt records the hand-out time of each scripted frame, keyed by
+	// its exact bytes, so a test can measure the client's reaction from the
+	// moment a frame actually reached the session — not from the moment the
+	// test happened to look.
+	deliveredAt []deliveredFrame
 }
 
 func newFakeGateway(frames ...string) *fakeGateway {
@@ -128,6 +133,9 @@ func (f *fakeGateway) ReadMessage(ctx context.Context) ([]byte, error) {
 	if len(f.frames) > 0 {
 		next := f.frames[0]
 		f.frames = f.frames[1:]
+		// Record under the SAME lock as the hand-out, so the timestamp is the
+		// delivery, not a later observation of it.
+		f.deliveredAt = append(f.deliveredAt, deliveredFrame{frame: next, at: time.Now()})
 		f.mu.Unlock()
 		return next, nil
 	}
@@ -202,6 +210,13 @@ const (
 	frameBotMsg = `{"op":0,"t":"MESSAGE_CREATE","d":{"id":"msg-bot","channel_id":"c1","guild_id":"g1","content":"beep","author":{"id":"b2","username":"helper","bot":true}}}`
 	frameOther  = `{"op":0,"t":"MESSAGE_CREATE","d":{"id":"msg-other","channel_id":"c9","guild_id":"g9","content":"elsewhere","author":{"id":"u2","username":"bob","bot":false}}}`
 )
+
+// frameHelloLong is HELLO with a six-minute heartbeat interval, used ONLY by
+// the server-beat subtest. At the shared frameHello's 250ms the client's own
+// jittered timer fires inside any window a test can measure, which is what
+// made that subtest vacuously pass; at six minutes the only op-1 frame it can
+// see is the answer to the server's beat.
+const frameHelloLong = `{"op":10,"d":{"heartbeat_interval":600000}}`
 
 // roomSubscription declares guild g1 with the message-create kind.
 func roomSubscription() Subscription {
@@ -615,6 +630,40 @@ func (f *fakeGateway) sentFrames() []map[string]any {
 	return append([]map[string]any(nil), f.sent...)
 }
 
+// deliveredFrame is one scripted frame and the moment ReadMessage handed it to
+// the session.
+type deliveredFrame struct {
+	frame []byte
+	at    time.Time
+}
+
+// deliveredCount reports how many times the given frame has been handed out.
+func (f *fakeGateway) deliveredCount(want string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, d := range f.deliveredAt {
+		if string(d.frame) == want {
+			n++
+		}
+	}
+	return n
+}
+
+// deliveredAtOf returns the hand-out time of the LAST occurrence of the given
+// frame, which is the delivery the test measures the reply against.
+func (f *fakeGateway) deliveredAtOf(want string) time.Time {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var at time.Time
+	for _, d := range f.deliveredAt {
+		if string(d.frame) == want {
+			at = d.at
+		}
+	}
+	return at
+}
+
 // ── the gateway handshake, over the injected transport ──────────────────
 
 // dialSequence returns a dialer that hands out one scripted fake per dial, so
@@ -744,28 +793,56 @@ func TestDiscordGatewayHeartbeats(t *testing.T) {
 	})
 
 	t.Run("a server beat is answered", func(t *testing.T) {
-		// The scripted beat is read right after READY, so it produces an
-		// immediate reply rather than waiting out the jittered timer.
-		gw := newFakeGateway(frameHello, frameReady, `{"op":1}`)
+		// The large interval is the whole point of the fixture: at 250ms the
+		// client's own jittered timer satisfies any positive assertion, so the
+		// previous version passed whether or not the server's beat was ever
+		// answered. At six minutes the only op-1 frame in the window is the
+		// reply to the beat.
+		//
+		// Falsification: delete the `case opHeartbeat:` reply in gateway.go
+		// (~:501-505) and this test MUST FAIL ("no op-1 frame within 500ms of
+		// the server beat"); the previous version still passed, because the
+		// jittered timer fired on its own.
+		const serverBeat = `{"op":1}`
+		gw := newFakeGateway(frameHelloLong, frameReady, serverBeat)
 		gatewayTestConnector(t, gw, roomSubscription())
-		waitFor(t, "the client's op-1 reply", func() bool {
-			sent := gw.sentFrames()
-			return len(sent) >= 1 && hasHeartbeat(sent)
-		})
-		// Discord requires the payload be JSON null, so the reply carries no
-		// d. Count beats loosely: the jittered timer may have fired too.
-		beats := 0
-		for _, f := range gw.sentFrames() {
-			if f["op"] != float64(opHeartbeat) {
-				continue
+
+		// Measure from the hand-out of the beat, NOT from waitFor's bare 3s
+		// deadline: a deadline only says the frame showed up eventually, which
+		// a jittered timer can also do.
+		waitFor(t, "the scripted server beat to be delivered", func() bool { return gw.deliveredCount(serverBeat) >= 1 })
+		delivered := gw.deliveredAtOf(serverBeat)
+
+		deadline := delivered.Add(500 * time.Millisecond)
+		var beat map[string]any
+		for beat == nil && time.Now().Before(deadline) {
+			for _, f := range gw.sentFrames() {
+				if f["op"] == float64(opHeartbeat) {
+					beat = f
+					break
+				}
 			}
-			beats++
-			if f["d"] != nil {
-				t.Errorf("heartbeat d = %v, want null", f["d"])
+			if beat == nil {
+				time.Sleep(2 * time.Millisecond)
 			}
 		}
-		if beats < 1 {
-			t.Errorf("wrote %d heartbeats, want at least 1", beats)
+		if beat == nil {
+			t.Fatalf("no op-1 frame within 500ms of the server beat delivered at %s: the beat was not answered", delivered.Format(time.RFC3339Nano))
+		}
+		// Discord requires the payload be JSON null, so the reply carries no d.
+		if beat["d"] != nil {
+			t.Errorf("heartbeat d = %v, want null", beat["d"])
+		}
+		beats := 0
+		for _, f := range gw.sentFrames() {
+			if f["op"] == float64(opHeartbeat) {
+				beats++
+			}
+		}
+		// Exactly one: a six-minute interval means the jittered timer cannot
+		// have contributed, so more than one would be a real finding.
+		if beats != 1 {
+			t.Errorf("wrote %d heartbeats after the server beat, want exactly 1 (the reply)", beats)
 		}
 	})
 }
