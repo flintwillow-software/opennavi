@@ -345,6 +345,14 @@ func (c *Connector) pollOnce(ctx context.Context, deps connector.Deps, seen *see
 		}
 		if ok {
 			seen.setWatermark(sub.Name, now)
+			// The marker is recorded only for a poll that completed without an
+			// enqueue failure, exactly like the watermark: a failed cycle stays
+			// unseeded, so the next one seeds the baseline it did not finish
+			// reading in full. A failed write is warned and otherwise ignored
+			// (setWatermark above ignores its own for the same reason).
+			if merr := seen.recordBaselineSeeded(sub.Name, now); merr != nil && deps.Log != nil {
+				deps.Log.Warn("huly: recording the cold-start marker failed; the next poll re-seeds the baseline", "subscription", sub.Name, "err", merr.Error())
+			}
 		}
 	}
 }
@@ -365,11 +373,78 @@ func (c *Connector) pollSubscription(ctx context.Context, deps connector.Deps, c
 		return nil, err
 	}
 	mine := make(map[string]bool, len(issues))
+	// A cold start SEEDS the baseline instead of replaying it (NAVI-711): with no
+	// baseline every assigned issue looks like a first sighting, so a fresh
+	// database enqueued one assignment thought per assigned issue. Whether this
+	// subscription has been seeded is a PERSISTED per-subscription marker, not an
+	// inference from an empty status table — the status table is also written by
+	// the navi's own egress tools, so emptiness cannot tell a cold start from a
+	// warm store whose statuses were all written elsewhere. It is decided ONCE,
+	// here, before the loop: evaluated per issue, the first issue would seed the
+	// table and issues 2..N would still emit.
+	seeded, serr := seen.baselineSeeded(sub.Name)
+	if serr != nil && deps.Log != nil {
+		deps.Log.Warn("huly: reading the cold-start marker failed; treating this subscription as unseeded", "subscription", sub.Name, "err", serr.Error())
+	}
+	seed := !seeded
 	for _, is := range issues {
 		id := stringField(is, "_id")
 		mine[id] = true
 		status := stringField(is, "status")
+		if seed {
+			// Seed mode: record the baseline and emit NOTHING — no description
+			// read, no event — so a later reopen reads as a transition rather
+			// than a first sighting.
+			seen.setStatus(id, status, c.clock())
+			continue
+		}
 		prev, known := seen.statusOf(id)
+		if noOpStatus(status) {
+			// Done/Canceled is not work: emit neither the assignment nor the
+			// status change, but STILL record the status so a later reopen is a
+			// transition rather than a first sighting.
+			seen.setStatus(id, status, c.clock())
+			// A terminal status is also a place a pending self-write can land: the
+			// echo must be CONSUMED here even though no event is emitted, or the
+			// record survives and can suppress a later human move to its recorded
+			// destination (NAVI-692). Best-effort: a failure is warned and the
+			// no-op still drops nothing that was owed — there is no event to emit
+			// either way, so the result of the match is deliberately ignored.
+			//
+			// The record's endpoints are read FIRST, because consuming it
+			// deletes/invalidates the row. A pending self-write explains this
+			// poll only when BOTH of its endpoints match the transition the poll
+			// held: its start must be the baseline the poll held AND its
+			// destination must be the status observed now. A pending record with
+			// a different start or a different destination cannot explain the
+			// move — the egress tool re-adopted a read the poll never saw, or
+			// wrote somewhere else — so the transition observed here is someone
+			// else's and must be emitted, not swallowed.
+			//
+			// With NO pending record there is nothing to consume and the status
+			// is a terminal no-op (Done/Canceled is not work): nothing is
+			// emitted. The emit below is only ever for a pending self-write that
+			// cannot account for the observed move.
+			// Emitting is the safe side to fail on: a change wrongly dropped is a
+			// lost event (NAVI-692), while a change wrongly emitted is only a
+			// duplicate (NAVI-711).
+			from, to, pending := cl.pendingSelfWrite(id)
+			if _, cerr := cl.consumeSelfTransition(id, prev, status); cerr != nil && deps.Log != nil {
+				deps.Log.Warn("huly: self-write invalidation failed on a no-op status; emitting the change", "err", cerr.Error())
+			}
+			if known && prev != status && pending && !(from == prev && to == status) {
+				// The fetch is gated on the subscription declaring the kind the
+				// event will carry: a comment-only subscription must not pay a
+				// collaborator RPC for a description pollOnce's kind filter would
+				// drop anyway.
+				body := ""
+				if sub.declares(EventIssueStatusChanged) {
+					body = c.readIssueDescription(ctx, deps, cl, sub, id, is)
+				}
+				out = append(out, issueEvent(EventIssueStatusChanged, is, body))
+			}
+			continue
+		}
 		if !known {
 			seen.setStatus(id, status, c.clock())
 			// The fetch is gated on the subscription declaring the kind the
@@ -726,6 +801,11 @@ type seenStore struct {
 	// tools, so the next poll can tell the echo of its own write from a change
 	// someone else made (NAVI-692). Entries are consumed on match.
 	selfWrites map[string]selfWrite
+	// seeded is the EXPLICIT per-subscription cold-start marker (NAVI-711):
+	// a row in huly_issue_status says nothing about whether the baseline was
+	// ever seeded (the egress tools and earlier polls both write statuses), so
+	// seeding is recorded in a row of its own, keyed by subscription name.
+	seeded map[string]bool
 }
 
 // selfWrite is a status this navi wrote through an egress tool: the status id it
@@ -742,7 +822,7 @@ const selfWriteDeleteScoped = `DELETE FROM huly_self_status_written WHERE issue_
 const selfWriteInvalidateStale = `DELETE FROM huly_self_status_written WHERE issue_id = ? AND status <> ?`
 
 func newSeenStore(db *sql.DB) (*seenStore, error) {
-	s := &seenStore{db: db, mem: map[string]struct{}{}, statuses: map[string]string{}, watermarks: map[string]time.Time{}, selfWrites: map[string]selfWrite{}}
+	s := &seenStore{db: db, mem: map[string]struct{}{}, statuses: map[string]string{}, watermarks: map[string]time.Time{}, selfWrites: map[string]selfWrite{}, seeded: map[string]bool{}}
 	if db != nil {
 		if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS huly_seen_events (
 			subscription TEXT NOT NULL,
@@ -775,6 +855,16 @@ func newSeenStore(db *sql.DB) (*seenStore, error) {
 			written_at DATETIME NOT NULL
 		)`); err != nil {
 			return nil, fmt.Errorf("huly: create huly_self_status_written: %w", err)
+		}
+		// huly_baseline_seeded records that a subscription has decided its cold
+		// start and seeded the baseline (NAVI-711). Emptiness of huly_issue_status
+		// cannot answer that question: the table also holds statuses written by
+		// an earlier poll and by the navi egress tools.
+		if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS huly_baseline_seeded (
+			subscription TEXT PRIMARY KEY,
+			seeded_at DATETIME NOT NULL
+		)`); err != nil {
+			return nil, fmt.Errorf("huly: create huly_baseline_seeded: %w", err)
 		}
 	}
 	return s, nil
@@ -1091,4 +1181,67 @@ func (c *Client) listCommentsSince(ctx context.Context, since time.Time) ([]map[
 	start := since.UnixMilli()
 	return c.findAllKeyset(ctx, classChatMessage, "createdOn", false, &start, nil,
 		map[string]any{"limit": commentPageSize})
+}
+
+// baselineSeeded reports whether sub has already decided its cold start, from
+// the per-subscription marker recorded the first time a poll of it succeeds
+// (NAVI-711). A row in huly_issue_status cannot answer this: that table also
+// holds statuses written by an earlier poll and by the navi's own egress
+// tools, so emptiness of it says nothing about seeding. A missing marker row
+// is a cold start, not an error; any other read failure IS reported, and the
+// caller treats it as unseeded.
+func (s *seenStore) baselineSeeded(sub string) (bool, error) {
+	if s.db == nil {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.seeded[sub], nil
+	}
+	var one int
+	err := s.db.QueryRow(`SELECT 1 FROM huly_baseline_seeded WHERE subscription = ?`, sub).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// recordBaselineSeeded marks sub's cold start as decided. The write is
+// reported so the caller can warn, but it is not fatal to the poll: an
+// unrecorded marker costs one more seeding pass after a restart (a
+// transition created before that pass is absorbed), not a lost event by
+// itself — the seed pass emits nothing, and the poll after it re-seeds from
+// the statuses observed then (NAVI-711).
+func (s *seenStore) recordBaselineSeeded(sub string, at time.Time) error {
+	if s.db == nil {
+		s.mu.Lock()
+		s.seeded[sub] = true
+		s.mu.Unlock()
+		return nil
+	}
+	_, err := s.db.Exec(`INSERT INTO huly_baseline_seeded (subscription, seeded_at) VALUES (?, ?)
+ON CONFLICT(subscription) DO UPDATE SET seeded_at = excluded.seeded_at`,
+		sub, at.UTC().Format(time.RFC3339Nano))
+	return err
+}
+
+// noOpStatus reports whether a Huly status id describes an issue that is not
+// work: Done, Canceled or Cancelled. Huly status fields arrive as ids like
+// "tracker:status:Done" — the polled issue document exposes ONLY the status id,
+// and the status CATEGORY lives on separate issue-status documents — so the last
+// ":"-separated segment is compared, CASE-INSENSITIVELY: the workspace's own
+// vocabulary spells the same terminal state both "Canceled" (the category,
+// task:statusCategory:Canceled) and "Cancelled" (the status name), and a
+// comparison that knew only one spelling would replay the other as a change.
+func noOpStatus(status string) bool {
+	last := status
+	if i := strings.LastIndex(status, ":"); i >= 0 {
+		last = status[i+1:]
+	}
+	switch {
+	case strings.EqualFold(last, "Done"), strings.EqualFold(last, "Canceled"), strings.EqualFold(last, "Cancelled"):
+		return true
+	}
+	return false
 }
