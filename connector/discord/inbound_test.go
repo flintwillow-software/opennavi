@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -257,29 +258,86 @@ func TestDiscordGatewaySuppressesAReplayedMessage(t *testing.T) {
 }
 
 func TestDiscordGatewaySuppressesAReplayedMessageAcrossAStateStore(t *testing.T) {
-	db, err := sql.Open("sqlite", ":memory:")
+	// A REAL restart: the first connector handles msg-1 over a state-store
+	// PATH, is stopped, and a FRESH connector is built over the SAME path. The
+	// redelivered msg-1 must still be suppressed — that is the whole point of
+	// persisting the seen-set (ADR 0023 decision 5), and an in-memory-only
+	// store would fail this test.
+	path := filepath.Join(t.TempDir(), "state.db")
+
+	open := func(what string) *sql.DB {
+		t.Helper()
+		db, err := sql.Open("sqlite", path)
+		if err != nil {
+			t.Fatalf("sql.Open (%s): %v", what, err)
+		}
+		return db
+	}
+	gwConfig := func(gw *fakeGateway) GatewayConfig {
+		return GatewayConfig{Dial: gw.dialer(), BackoffMin: time.Millisecond, BackoffMax: 5 * time.Millisecond}
+	}
+
+	// ── first run: handle msg-1, so the mark is persisted ───────────────
+	db1 := open("first run")
+	gw1 := newFakeGateway(frameHello, frameReady, frameMesg1)
+	cfg1 := discordCredConfig()
+	cfg1.Subscriptions = []Subscription{roomSubscription()}
+	cfg1.Gateway = gwConfig(gw1)
+	c1 := New(cfg1, WithStateStore(db1))
+	ts1 := &fakeTS{}
+	if err := c1.Start(context.Background(), connector.Deps{Log: discardLogger(), ThoughtSystem: ts1}); err != nil {
+		t.Fatalf("Start (first run): %v", err)
+	}
+	waitFor(t, "the first run to enqueue msg-1", func() bool { return ts1.count() == 1 })
+	// The mark is written after the enqueue returns, so poll the store itself
+	// rather than assume the ordering.
+	waitFor(t, "the mark to reach the state store", func() bool {
+		var one int
+		err := db1.QueryRow(`SELECT 1 FROM discord_seen_events WHERE subscription = ? AND event_id = ?`, "room", "msg-1").Scan(&one)
+		return err == nil
+	})
+	if err := c1.Stop(); err != nil {
+		t.Fatalf("Stop (first run): %v", err)
+	}
+	if err := db1.Close(); err != nil {
+		t.Fatalf("Close (first run): %v", err)
+	}
+
+	// ── second run: a FRESH connector over the same path ────────────────
+	db2 := open("second run")
+	defer func() { _ = db2.Close() }()
+	seen2, err := newSeenStore(db2)
 	if err != nil {
-		t.Fatalf("sql.Open: %v", err)
+		t.Fatalf("newSeenStore (second run): %v", err)
 	}
-	defer func() { _ = db.Close() }()
-	seen, err := newSeenStore(db)
-	if err != nil {
-		t.Fatalf("newSeenStore: %v", err)
-	}
-	now := time.Now()
-	if seen.has("room", "msg-1") {
-		t.Fatal("a fresh store already claims to have seen msg-1")
-	}
-	seen.mark("room", "msg-1", now)
-	if !seen.has("room", "msg-1") {
-		t.Fatal("mark did not persist; a replayed message would be handled twice")
+	if !seen2.has("room", "msg-1") {
+		t.Fatal("the fresh store lost the mark; the restart forgot what it had handled")
 	}
 	// The scope is per subscription, so another subscription is unaffected.
-	if seen.has("other", "msg-1") {
+	if seen2.has("other", "msg-1") {
 		t.Fatal("the seen-set is not scoped per subscription")
 	}
-}
 
+	gw2 := newFakeGateway(frameHello, frameReady, frameMesg1)
+	cfg2 := discordCredConfig()
+	cfg2.Subscriptions = []Subscription{roomSubscription()}
+	cfg2.Gateway = gwConfig(gw2)
+	c2 := New(cfg2, WithStateStore(db2))
+	ts2 := &fakeTS{}
+	if err := c2.Start(context.Background(), connector.Deps{Log: discardLogger(), ThoughtSystem: ts2}); err != nil {
+		t.Fatalf("Start (second run): %v", err)
+	}
+	defer func() { _ = c2.Stop() }()
+
+	// The session is established and the redelivery read; the persisted mark
+	// must keep the queue empty.
+	waitFor(t, "the session to be established", func() bool { return len(gw2.sentFrames()) >= 2 })
+	waitFor(t, "the redelivery to be read", func() bool { return len(gw2.sentFrames()) >= 3 })
+	time.Sleep(50 * time.Millisecond)
+	if n := ts2.count(); n != 0 {
+		t.Fatalf("the restarted connector enqueued %d thoughts, want 0 (a persisted mark must survive a restart)", n)
+	}
+}
 func TestDiscordGatewayIgnoresAnUndeclaredMessage(t *testing.T) {
 	// msg-other arrives in a guild/channel the declaration does not reach.
 	gw := newFakeGateway(frameHello, frameReady, frameOther)
