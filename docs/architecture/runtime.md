@@ -349,8 +349,9 @@ state or parks in `awaiting_input`. What changed (ADR 0050 decision 7) is that
 a **strictly-higher-priority non-foreground thought may preempt a
 lower-priority foreground thought**: `preemptCandidate` no longer skips a
 foreground-slot victim for a non-foreground preemptor. At an equal victim
-priority a non-foreground preemptor prefers a normal-slot victim
-(`preferNormalSlotVictim`) — a preference, not a guard. An `awaiting_input`
+priority the choice is lexicographic — a strictly shallower `chainDepth` wins
+(`preferFreshVictim`), and slot type is only a strict secondary at equal depth
+(`preferNormalSlotVictim`). An `awaiting_input`
 conversation is never a preemption victim: it holds no slot and is not in
 `q.running`.
 

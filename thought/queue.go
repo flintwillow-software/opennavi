@@ -1452,8 +1452,11 @@ func (q *Queue) preemptClaimSlotFor(t *Thought) string {
 // freed foreground slot is usable by the preemptor through a one-run claim
 // exemption recorded at the victim's park (see preemptClaims), not by
 // widening findSlotFor, so the reservation still holds for ordinary
-// scheduling. The victim is still chosen by the strict priority rule alone:
-// equal or lower priority never preempts.
+// scheduling. The victim is chosen by the strict priority rule first: equal or
+// lower priority never preempts. At an equal victim priority the choice is
+// lexicographic — a strictly shallower chainDepth wins (`preferFreshVictim`),
+// and slot type is only a strict secondary at equal depth
+// (`preferNormalSlotVictim`).
 func (q *Queue) preemptCandidate(t *Thought) string {
 	victimID := ""
 	victimPrio := 0
@@ -1462,8 +1465,7 @@ func (q *Queue) preemptCandidate(t *Thought) string {
 			continue // can only preempt strictly lower priority
 		}
 		if victimID == "" || r.EffectivePriority() > victimPrio ||
-			(r.EffectivePriority() == victimPrio &&
-				(q.preferFreshVictim(t, r, victimID) || q.preferNormalSlotVictim(t, r, victimID))) {
+			(r.EffectivePriority() == victimPrio && q.preferVictimOnTie(t, r, victimID)) {
 			victimID = r.ID
 			victimPrio = r.EffectivePriority()
 		}
@@ -1505,13 +1507,14 @@ func chainDepth(t *Thought, lookup func(string) (*Thought, bool)) int {
 	return depth
 }
 
-// preferFreshVictim breaks a tie between two equally-low-priority victims in
-// favour of the one with the least invested chain work: parking a fresh head
-// costs one warm-up, while parking a mid-chain head discards the progress of
-// predecessors that already completed. It is consulted BEFORE
-// preferNormalSlotVictim, and it is a preference, not a guard — a strictly
-// higher-priority preemptor is unaffected (ADR 0035 decision 2), and equal
-// depths fall through to the slot-type tiebreak. Caller holds q.mu.
+// preferFreshVictim reports whether candidate has strictly less invested chain
+// work than current: parking a fresh head costs one warm-up, while parking a
+// mid-chain head discards the progress of predecessors that already completed.
+// It is consulted only when the two depths DIFFER, and there it must strictly
+// win: it blocks the slot-type preference from promoting a strictly deeper
+// candidate. Equal depths never reach it — they fall through to
+// preferNormalSlotVictim, via preferVictimOnTie. A strictly higher-priority
+// preemptor is unaffected either way (ADR 0035 decision 2). Caller holds q.mu.
 func (q *Queue) preferFreshVictim(t, candidate *Thought, currentID string) bool {
 	if t == nil || candidate == nil || currentID == "" {
 		return false
@@ -1523,21 +1526,23 @@ func (q *Queue) preferFreshVictim(t, candidate *Thought, currentID string) bool 
 	return chainDepth(candidate, q.findByID) < chainDepth(current, q.findByID)
 }
 
-// workItemKey names the work item a thought belongs to: the Huly issue
-// identifier a planner stamps on every thought it spawns for one issue
-// (metadata["identifier"]), otherwise the thought's own id, so an
-// identifier-less thought is its own singleton group. Diagnostics only —
-// victim selection itself is decided by chainDepth. It reads DependsOn the
-// same way the scheduler does, and never the implicit_dep tag, which is a
-// plan-skip marker rather than a scheduling edge.
-func workItemKey(t *Thought) string {
-	if t == nil {
-		return ""
+// preferVictimOnTie decides between two running victims of equal priority. The
+// comparison is lexicographic: chain depth comes FIRST — a strictly shallower
+// chainDepth wins (preferFreshVictim), so a fresh head is parked before a
+// mid-chain one — and slot type is a strict secondary, consulted only at equal
+// depth (preferNormalSlotVictim). Caller holds q.mu.
+func (q *Queue) preferVictimOnTie(t, candidate *Thought, currentID string) bool {
+	if t == nil || candidate == nil || currentID == "" {
+		return false
 	}
-	if id := t.Metadata["identifier"]; id != "" {
-		return id
+	current, ok := q.findByID(currentID)
+	if !ok {
+		return false
 	}
-	return t.ID
+	if candDepth, curDepth := chainDepth(candidate, q.findByID), chainDepth(current, q.findByID); candDepth != curDepth {
+		return q.preferFreshVictim(t, candidate, currentID)
+	}
+	return q.preferNormalSlotVictim(t, candidate, currentID)
 }
 
 // preferNormalSlotVictim breaks a tie between two equally-low-priority victims:

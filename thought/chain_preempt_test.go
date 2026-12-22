@@ -330,49 +330,129 @@ func TestChainDepthSemantics(t *testing.T) {
 		t.Fatalf("chainDepth(self-dependency) = %d, want 0", got)
 	}
 
-	// ── implicit_dep is NOT a scheduling edge ─────────────────────────
-	// "child-of-mid" carries no DependsOn at all; its stale implicit_dep
-	// tag points at the COMPLETE mid. A walk that honoured that tag would
-	// report depth 1 and make a fresh head look mid-chain, which is exactly
-	// the confusion the chain tiebreak must not inherit.
-	implicit := &Thought{
-		ID: "child-of-mid", Prompt: "child-of-mid", Priority: 2, Status: ThoughtPending,
-		Metadata: map[string]string{MetadataImplicitDep: "mid"},
+	// —— implicit_dep is a TAG, not the edge: the depth is real ———————
+	// A real implicit creator child: its creator "creator" (completed just
+	// below, with no chain of its own) is named in DependsOn, and the
+	// implicit_dep tag merely records that same creator. The depth 1 comes
+	// from that real DependsOn edge — the tag on its own contributes
+	// nothing, which is why a thought whose explicit chain is satisfied
+	// cannot look mid-chain on a stale tag.
+	if err := q.Enqueue(&Thought{ID: "creator", Prompt: "creator", Priority: 2, Status: ThoughtPending}); err != nil {
+		t.Fatal(err)
 	}
-	if got := chainDepth(implicit, lookup); got != 0 {
-		t.Fatalf("chainDepth(implicit_dep pointing at a complete thought) = %d, want 0 (only DependsOn is read)", got)
+	if _, ok := q.Dequeue(); !ok {
+		t.Fatal("creator claim failed")
+	}
+	if err := q.Complete("creator", "done"); err != nil {
+		t.Fatal(err)
+	}
+	implicit := &Thought{
+		ID: "child-of-creator", Prompt: "child-of-creator", Priority: 2, Status: ThoughtPending,
+		DependsOn: []string{"creator"},
+		Metadata:  map[string]string{MetadataImplicitDep: "creator"},
+	}
+	if got := chainDepth(implicit, lookup); got != 1 {
+		t.Fatalf("chainDepth(real creator edge to a complete creator) = %d, want 1", got)
+	}
+	// The tag without the edge is depth 0: strip DependsOn and the walk sees
+	// nothing, because only DependsOn is read.
+	taggedOnly := &Thought{
+		ID: "tagged-only", Prompt: "tagged-only", Priority: 2, Status: ThoughtPending,
+		Metadata: map[string]string{MetadataImplicitDep: "creator"},
+	}
+	if got := chainDepth(taggedOnly, lookup); got != 0 {
+		t.Fatalf("chainDepth(implicit_dep tag with no DependsOn) = %d, want 0 (only DependsOn is read)", got)
 	}
 }
 
-// TestWorkItemKeyGroupsOneIssue pins the grouping helper: thoughts stamped
-// with the same Huly identifier share a key, and a thought with no
-// identifier is its own singleton group keyed on its own id.
-func TestWorkItemKeyGroupsOneIssue(t *testing.T) {
-	one := &Thought{ID: "t-one", Metadata: map[string]string{"identifier": "NAVI-707"}}
-	two := &Thought{ID: "t-two", Metadata: map[string]string{"identifier": "NAVI-707"}}
-	other := &Thought{ID: "t-other", Metadata: map[string]string{"identifier": "NAVI-708"}}
-	loose := &Thought{ID: "t-loose"}
-	implicitOnly := &Thought{ID: "t-implicit", Metadata: map[string]string{MetadataImplicitDep: "t-one"}}
+// TestPreemptTiebreakDepthBeatsSlotType pins the ORDER of the tiebreak: chain
+// depth is primary, slot type only a strict secondary at equal depth. The two
+// victims are arranged so the old slot-type-first rule and the new depth-first
+// rule disagree: "foreground-fresh" holds the foreground slot and has NO chain
+// behind it, while "normal-deep" holds a normal slot and is the head of a chain
+// whose predecessor already completed. A non-foreground p1 arrival must park
+// the FRESH victim — the old rule preferred the normal slot regardless of
+// depth, which parked the mid-chain head and threw away the completed
+// predecessor's work. The check runs in both insertion orders, so the scan
+// order cannot decide it.
+func TestPreemptTiebreakDepthBeatsSlotType(t *testing.T) {
+	build := func(t *testing.T, foregroundFirst bool) *Queue {
+		t.Helper()
+		// One normal slot (index 0) and one foreground slot (index 1).
+		q, err := NewQueue(Config{MaxConcurrent: 2, ForegroundSlots: 1}, NewMemoryStore())
+		if err != nil {
+			t.Fatal(err)
+		}
+		// pred completes first, so normal-deep has a real chain behind it.
+		if err := q.Enqueue(&Thought{ID: "pred", Prompt: "pred", Priority: 2, Status: ThoughtPending}); err != nil {
+			t.Fatal(err)
+		}
+		if claimed, ok := q.Dequeue(); !ok || claimed.ID != "pred" {
+			t.Fatalf("pred claim = %+v, %v", claimed, ok)
+		}
+		if err := q.Complete("pred", "done"); err != nil {
+			t.Fatal(err)
+		}
 
-	if got := workItemKey(one); got != "NAVI-707" {
-		t.Fatalf("workItemKey(identifier) = %q, want NAVI-707", got)
+		foregroundFresh := &Thought{ID: "foreground-fresh", Prompt: "ff", Priority: 2, Status: ThoughtPending, Foreground: true}
+		normalDeep := &Thought{
+			ID: "normal-deep", Prompt: "nd", Priority: 2, Status: ThoughtPending,
+			DependsOn: []string{"pred"},
+		}
+		order := []*Thought{foregroundFresh, normalDeep}
+		if !foregroundFirst {
+			order = []*Thought{normalDeep, foregroundFresh}
+		}
+		for _, th := range order {
+			if err := q.Enqueue(th); err != nil {
+				t.Fatal(err)
+			}
+		}
+		claimed := map[string]bool{}
+		for i := 0; i < 2; i++ {
+			c, ok := q.Dequeue()
+			if !ok {
+				t.Fatal("expected two claims")
+			}
+			claimed[c.ID] = true
+		}
+		if !claimed["foreground-fresh"] || !claimed["normal-deep"] {
+			t.Fatalf("both victims must be running, got %v", claimed)
+		}
+		return q
 	}
-	if workItemKey(one) != workItemKey(two) {
-		t.Fatalf("two thoughts of one issue must share a key: %q vs %q", workItemKey(one), workItemKey(two))
-	}
-	if workItemKey(one) == workItemKey(other) {
-		t.Fatalf("different issues must not share a key: %q", workItemKey(one))
-	}
-	if got := workItemKey(loose); got != "t-loose" {
-		t.Fatalf("workItemKey(no identifier) = %q, want its own id t-loose", got)
-	}
-	if workItemKey(loose) == workItemKey(implicitOnly) {
-		t.Fatalf("identifier-less thoughts must not be grouped by implicit_dep: %q", workItemKey(loose))
-	}
-	if got := workItemKey(implicitOnly); got != "t-implicit" {
-		t.Fatalf("workItemKey(implicit_dep only) = %q, want its own id t-implicit", got)
-	}
-	if got := workItemKey(nil); got != "" {
-		t.Fatalf("workItemKey(nil) = %q, want empty", got)
+
+	for _, foregroundFirst := range []bool{true, false} {
+		q := build(t, foregroundFirst)
+
+		// The depths the tiebreak reads, and the slot kinds it must not let
+		// outrank them.
+		q.mu.Lock()
+		ff, okFF := q.findByID("foreground-fresh")
+		nd, okND := q.findByID("normal-deep")
+		ffDepth, ndDepth := 0, 0
+		if okFF {
+			ffDepth = chainDepth(ff, q.findByID)
+		}
+		if okND {
+			ndDepth = chainDepth(nd, q.findByID)
+		}
+		q.mu.Unlock()
+		if !okFF || !okND {
+			t.Fatal("both victims must resolve while running")
+		}
+		if ffDepth != 0 || ndDepth != 1 {
+			t.Fatalf("depths = (%d, %d), want (0, 1): the fixture must separate depth from slot type", ffDepth, ndDepth)
+		}
+
+		// A non-foreground p1 arrival. Built bare and never enqueued, so the
+		// running set is exactly the two victims.
+		urgent := &Thought{ID: "urgent", Prompt: "urgent", Priority: 1, Status: ThoughtPending}
+		q.mu.Lock()
+		victim := q.preemptCandidate(urgent)
+		q.mu.Unlock()
+		if victim != "foreground-fresh" {
+			t.Fatalf("foregroundFirst=%v: tiebreak picked %q, want foreground-fresh (depth is primary, slot type only secondary)", foregroundFirst, victim)
+		}
 	}
 }
