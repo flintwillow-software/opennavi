@@ -44,6 +44,27 @@ func (s *timeoutStubProvider) Name() string                { return s.name }
 func (s *timeoutStubProvider) TokenCount([]Message) int    { return 0 }
 func (s *timeoutStubProvider) MaxContextWindow(Config) int { return 0 }
 
+// TestOpenRouterProviderInstallsBothBoundedClients: the constructor the
+// provider registry uses (nil client) must install BOTH the streaming client
+// and the non-streaming Complete client — otherwise Complete is left on the
+// streaming first-byte bound.
+func TestOpenRouterProviderInstallsBothBoundedClients(t *testing.T) {
+	p := NewOpenRouterProviderWithClient("http://example.invalid", "k", nil)
+	if p.client == nil || p.completeClient == nil {
+		t.Fatalf("default clients not installed: stream=%v complete=%v", p.client, p.completeClient)
+	}
+	if p.nonStreamClient() != p.completeClient {
+		t.Error("Complete must use the non-streaming client")
+	}
+	if q := NewOpenRouterProviderWithClient("http://example.invalid", "k", &http.Client{}); q.completeClient != nil {
+		t.Error("an injected client must be used as-is for both paths")
+	}
+	p2 := NewOllamaProviderAt("http://example.invalid")
+	if p2.client == nil || p2.completeClient == nil {
+		t.Fatal("ollama provider does not install both bounded clients")
+	}
+}
+
 // TestOpenRouterResponseHeaderTimeoutFailsFast: a server that accepts the
 // connection and never sends headers fails at the response-header timeout
 // rather than holding the worker slot forever.

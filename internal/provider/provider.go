@@ -135,10 +135,12 @@ func (s *Set) build(p model.Provider) (llm.Provider, error) {
 		if endpoint == "" {
 			endpoint = llm.DefaultOpenRouterURL
 		}
-		// The client carries the provider timeouts (response-header and
-		// dial/TLS bounds, NAVI-728): http.DefaultClient has none, so a
-		// half-dead socket would hold a worker slot until the OS gave up.
-		op := llm.NewOpenRouterProviderWithClient(endpoint, secret, llm.NewHTTPClient())
+		// nil lets the constructor install its bounded default clients
+		// (NAVI-728): the streaming client with the response-header/dial/TLS
+		// bounds and the non-streaming client with the larger Complete header
+		// bound. Passing an explicit client here would skip the complete
+		// client and leave Complete on the streaming first-byte bound.
+		op := llm.NewOpenRouterProviderWithClient(endpoint, secret, nil)
 		op.Model = p.Model
 		return op, nil
 

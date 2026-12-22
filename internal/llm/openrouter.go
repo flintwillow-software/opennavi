@@ -30,8 +30,9 @@ type OpenRouterProvider struct {
 }
 
 // NewOpenRouterProviderWithClient builds a provider with a custom HTTP
-// client (daemon wiring uses the shared client; tests inject httptest
-// clients).
+// client (tests inject httptest clients). A nil client installs the bounded
+// default pair: the streaming client (response-header/dial/TLS timeouts) and
+// the non-streaming client (larger Complete header bound).
 func NewOpenRouterProviderWithClient(baseURL, apiKey string, client *http.Client) *OpenRouterProvider {
 	complete := (*http.Client)(nil)
 	if client == nil {
