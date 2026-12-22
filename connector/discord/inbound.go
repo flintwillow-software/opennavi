@@ -1,0 +1,380 @@
+package discord
+
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/flintwillow-software/opennavi/connector"
+	"github.com/flintwillow-software/opennavi/principal"
+	"github.com/flintwillow-software/opennavi/thought"
+)
+
+// This file is the Discord connector's inbound half: the build-time
+// subscription declaration and the translation of one dispatch into a thought.
+// The delivery transport is the gateway loop (gateway.go); the interactions
+// webhook lives in webhook.go and the egress half in discord.go.
+//
+// The governing decisions are ADR 0054's:
+//
+//   - d1: the gateway loop is an INTERNAL of the connector's Start — no new
+//     contract in connector/, no new navi listener or port, no new navi option.
+//   - d5: WHICH guilds and channels the bot listens to is a BUILD-TIME
+//     declaration in the connector configuration — the Subscription shape
+//     below, visible in main.go the way the egress tools are. The runtime may
+//     NARROW that set, never add to it: a dispatch no declared subscription
+//     covers is dropped rather than routed to a default. That is also why a
+//     declaration scoped to neither a guild nor a channel is REFUSED: it would
+//     listen everywhere.
+//   - d5 (threads): a thread the bot did not start and that does not mention it
+//     is not a conversation. MentionOnly is how a shared channel is bound
+//     without answering every message in it; the rule is a declaration, never
+//     an instruction in a prompt.
+//
+// Idempotency follows ADR 0023 decision 5: a redelivered event must not spawn a
+// second thought. Discord redelivers on a resumed session and a reconnect can
+// replay dispatches, so the seen-set is persisted whenever the navi has a state
+// store.
+
+// EventKind is a declared inbound event kind. Only the kinds a subscription
+// names are ever routed; the runtime cannot add one.
+type EventKind string
+
+const (
+	// EventMessageCreate fires for a message the bot can see in a declared
+	// guild or channel (gateway dispatch MESSAGE_CREATE).
+	EventMessageCreate EventKind = "message_create"
+)
+
+// Intent is what an inbound event does to the queue. It reuses the lifecycle
+// vocabulary rather than inventing one: this binding implements spawn, and
+// refuses a declaration it cannot serve at composition time rather than
+// silently dropping events at runtime.
+type Intent string
+
+const (
+	// IntentSpawn queues a new thought.
+	IntentSpawn Intent = "spawn"
+	// IntentAttach attaches an event to an in-flight thought.
+	IntentAttach Intent = "attach"
+	// IntentSteer steers a running thought.
+	IntentSteer Intent = "steer"
+)
+
+// Subscription is one build-time inbound declaration (ADR 0054 decision 5).
+// It is declared where the connector is composed, so what the bot listens to
+// is reviewable in the deployment's own config rather than inferred from the
+// bot's permissions.
+type Subscription struct {
+	// Name uniquely identifies the subscription (also the dedupe key scope).
+	Name string
+	// Guilds are the guild (server) ids this subscription serves. An empty
+	// list declares no guild scope; it is only valid alongside Channels.
+	Guilds []string
+	// Channels are the channel ids this subscription serves, which is how a
+	// bot bound to one room in a busy guild is expressed. An empty list
+	// declares no channel scope; it is only valid alongside Guilds.
+	Channels []string
+	// MentionOnly narrows the subscription to messages that mention the bot
+	// (ADR 0054 d5, threads). It is a narrowing, so it can only remove
+	// messages from the declared set, never add one.
+	MentionOnly bool
+	// Events are the event kinds to route. Empty = no events (a no-op).
+	Events []EventKind
+	// Intent is what an event does to the queue. Empty = IntentSpawn.
+	Intent Intent
+	// Principal is the service principal the resulting thought acts as
+	// (ADR 0021 decision 10). The zero Ref selects the connector's own
+	// principal, connector:discord, so inbound work is attributed to the
+	// connector rather than laundered into the navi's service principal.
+	Principal principal.Ref
+	// Prompt is the thought prompt for an event. Empty = a generated prompt.
+	Prompt string
+	// Priority is an ADVISORY priority hint for the thoughts this subscription
+	// spawns (ADR 0035 decision 5, ADR 0036 decision 2). Nil (unset) lands at
+	// connector.DefaultPriority; a value is used verbatim, including a
+	// deliberate 0 for the urgent band. A hint is a starting position, not a
+	// verdict — only the running thought can see the queue and revise it.
+	Priority connector.PriorityHint
+}
+
+// declares reports whether the subscription names an event kind.
+func (s Subscription) declares(k EventKind) bool {
+	for _, e := range s.Events {
+		if e == k {
+			return true
+		}
+	}
+	return false
+}
+
+// covers reports whether the subscription's declaration reaches a guild and
+// channel pair. It is the runtime half of ADR 0054 d5: a dispatch is only
+// routed through a subscription that already declared it. An empty scope list
+// means "no scope of this kind is declared", not "any scope", so a
+// declaration that names a guild does not thereby serve every channel in it
+// unless its Channels list is empty — declaring the guild IS the reach in that
+// case, which is what validateSubscription requires the author to state.
+func (s Subscription) covers(guild, channel string) bool {
+	if len(s.Guilds) == 0 && len(s.Channels) == 0 {
+		return false // refused at composition; never routes
+	}
+	if len(s.Channels) > 0 && !contains(s.Channels, channel) {
+		return false
+	}
+	if len(s.Guilds) > 0 && !contains(s.Guilds, guild) {
+		return false
+	}
+	return true
+}
+
+// contains reports whether want holds got, compared exactly (Discord ids are
+// snowflakes: opaque strings, never numbers to be parsed).
+func contains(want []string, got string) bool {
+	for _, w := range want {
+		if w == got {
+			return true
+		}
+	}
+	return false
+}
+
+// inboundEvent is one dispatched stimulus, normalized away from the gateway
+// envelope so the enqueue path is testable without a socket.
+type inboundEvent struct {
+	// ID is the Discord message id (a snowflake, as a string).
+	ID string
+	// Guild is the guild the message was sent in; empty for a direct message.
+	Guild string
+	// Channel is the channel the message was sent in.
+	Channel string
+	// Author is the author's display name, for the prompt.
+	Author string
+	// AuthorID is the author's id, which is how a bot's own egress is filtered.
+	AuthorID string
+	// Content is the message text.
+	Content string
+	// Mentioned reports whether the message mentioned the bot, so a
+	// MentionOnly subscription can be applied without re-parsing content.
+	Mentioned bool
+}
+
+// where names the message's location for a generated prompt, preferring the
+// channel (the narrower scope) and falling back to the guild.
+func (e inboundEvent) where() string {
+	switch {
+	case e.Channel != "":
+		return e.Channel
+	case e.Guild != "":
+		return e.Guild
+	}
+	return "a direct message"
+}
+
+func (e inboundEvent) contextText() string {
+	var b strings.Builder
+	if e.Guild != "" {
+		fmt.Fprintf(&b, "guild: %s\n", e.Guild)
+	}
+	if e.Channel != "" {
+		fmt.Fprintf(&b, "channel: %s\n", e.Channel)
+	}
+	if e.Author != "" {
+		fmt.Fprintf(&b, "author: %s\n", e.Author)
+	}
+	if e.ID != "" {
+		fmt.Fprintf(&b, "message_id: %s\n", e.ID)
+	}
+	if e.Content != "" {
+		fmt.Fprintf(&b, "\n%s", e.Content)
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// validateSubscriptions rejects the declared set as a whole: each declaration
+// must be servable (validateSubscription), and no two may carry the same NAME.
+// The name is the subscription's identity — the seen-set keys on it and the
+// thought id is derived from it — so two declarations sharing one name collide,
+// and the duplicate is refused at composition time rather than dropped at
+// runtime.
+func validateSubscriptions(subs []Subscription) error {
+	seen := make(map[string]bool, len(subs))
+	for _, s := range subs {
+		if err := validateSubscription(s); err != nil {
+			return err
+		}
+		name := strings.TrimSpace(s.Name)
+		if seen[name] {
+			return fmt.Errorf("subscription %q: declared more than once; names must be unique", s.Name)
+		}
+		seen[name] = true
+	}
+	return nil
+}
+
+// validateSubscription rejects a declaration this binding cannot serve, at
+// composition time rather than by silently dropping events at runtime.
+func validateSubscription(s Subscription) error {
+	if strings.TrimSpace(s.Name) == "" {
+		return fmt.Errorf("subscription requires a name")
+	}
+	if s.Priority != nil && !connector.ValidPriority(*s.Priority) {
+		return fmt.Errorf("subscription %q: priority %d is outside the 0..10 scale", s.Name, *s.Priority)
+	}
+	if len(s.Guilds) == 0 && len(s.Channels) == 0 {
+		// ADR 0054 d5: the guild/channel set is the declaration. Without one
+		// the subscription would listen to every guild and channel the bot can
+		// see, which is the opposite of a declaration.
+		return fmt.Errorf("subscription %q: declare at least one guild or channel; otherwise it listens everywhere", s.Name)
+	}
+	for _, g := range s.Guilds {
+		if strings.TrimSpace(g) == "" {
+			// ADR 0054 d5: a scope entry IS the declaration. A blank one is
+			// what an unset env var yields, and covers() compares ids exactly,
+			// so it would match every message with an empty guild id — every
+			// direct message — which is the opposite of a declaration.
+			return fmt.Errorf("subscription %q: guild ids must not be blank; a blank entry would match every guild (an unset env var produces one)", s.Name)
+		}
+	}
+	for _, ch := range s.Channels {
+		if strings.TrimSpace(ch) == "" {
+			return fmt.Errorf("subscription %q: channel ids must not be blank; a blank entry would match every channel", s.Name)
+		}
+	}
+
+	intent := s.Intent
+	if intent == "" {
+		intent = IntentSpawn
+	}
+	if intent != IntentSpawn {
+		return fmt.Errorf("subscription %q: intent %q is declared but not served by the gateway binding", s.Name, intent)
+	}
+	for _, k := range s.Events {
+		switch k {
+		case EventMessageCreate:
+		default:
+			return fmt.Errorf("subscription %q: unknown event kind %q", s.Name, k)
+		}
+	}
+	return nil
+}
+
+// enqueueEvent turns one stimulus into a thought and enqueues it. The thought
+// id is deterministic from the subscription and the message id, so a
+// redelivery that slips past the seen-set still collides on the queue rather
+// than spawning a second thought. ErrDuplicateID is reported to the caller so
+// that case can be treated as handled.
+func (c *Connector) enqueueEvent(deps connector.Deps, sub Subscription, kind EventKind, ev inboundEvent, now time.Time) error {
+	prompt := strings.TrimSpace(sub.Prompt)
+	if prompt == "" {
+		if ev.Content != "" {
+			prompt = fmt.Sprintf("Discord %s in %s from %s: %s", kind, ev.where(), ev.Author, ev.Content)
+		} else {
+			prompt = fmt.Sprintf("Discord %s in %s", kind, ev.where())
+		}
+	}
+	actor := sub.Principal
+	if actor.IsZero() {
+		ref, err := principal.New(principal.KindConnector, "discord")
+		if err != nil {
+			return fmt.Errorf("discord: default service principal: %w", err)
+		}
+		actor = ref
+	}
+	t := &thought.Thought{
+		ID:     fmt.Sprintf("discord-%s-%s", sub.Name, ev.ID),
+		Prompt: prompt,
+		// Discord states no per-message priority, so the subscription's hint is
+		// the whole signal (ADR 0035 decision 5). Advisory: the triaging
+		// thought may revise it once it has seen the queue.
+		Priority:  connector.ResolvePriority(sub.Priority),
+		Context:   ev.contextText(),
+		Status:    thought.ThoughtPending,
+		CreatedAt: now.UTC(),
+		UpdatedAt: now.UTC(),
+		Metadata: map[string]string{
+			"connector":    "discord",
+			"subscription": sub.Name,
+			"event":        string(kind),
+			"guild":        ev.Guild,
+			"channel":      ev.Channel,
+			"event_id":     ev.ID,
+			"author":       ev.Author,
+			"principal":    actor.String(),
+		},
+	}
+	return deps.ThoughtSystem.Enqueue(t)
+}
+
+// ── the persisted seen-set (ADR 0023 decision 5) ────────────────────────
+
+// seenStore dedupes redelivered messages. With a state store it is a SQLite
+// table shared with the navi's session DB (the cron connector's pattern);
+// without one it is an in-memory set, and a restart then forgets what it has
+// seen — the deterministic thought id is the backstop.
+//
+// There is deliberately NO watermark table, unlike the GitHub connector's
+// store. A watermark bounds a POLL: it records how far a window has been read
+// so the next cycle re-reads from there instead of from a fixed lookback. The
+// gateway has no poll window — a dispatch arrives once, addressed to the
+// connection that is open — so there is nothing to re-read and no cursor to
+// keep. A dropped connection loses whatever arrived while it was down; that gap
+// is a property of the transport (ADR 0054 open question 1), not something a
+// watermark could cover, because Discord keeps no server-side window for this
+// session to resume from.
+type seenStore struct {
+	db  *sql.DB
+	mu  sync.Mutex
+	mem map[string]struct{}
+}
+
+func newSeenStore(db *sql.DB) (*seenStore, error) {
+	s := &seenStore{db: db, mem: map[string]struct{}{}}
+	if db != nil {
+		if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS discord_seen_events (
+			subscription TEXT NOT NULL,
+			event_id TEXT NOT NULL,
+			seen_at DATETIME NOT NULL,
+			PRIMARY KEY (subscription, event_id)
+		)`); err != nil {
+			return nil, fmt.Errorf("discord: create discord_seen_events: %w", err)
+		}
+	}
+	return s, nil
+}
+
+// has reports whether this subscription has already handled an event id. A
+// read failure reports false: an unreadable seen-set means the deterministic
+// thought id has to do the deduping, not that the event should be dropped.
+func (s *seenStore) has(sub, id string) bool {
+	if s.db == nil {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		_, ok := s.mem[sub+"\x00"+id]
+		return ok
+	}
+	var one int
+	err := s.db.QueryRow(`SELECT 1 FROM discord_seen_events WHERE subscription = ? AND event_id = ?`, sub, id).Scan(&one)
+	return err == nil
+}
+
+// mark records an event as handled. A write failure is not fatal: the event's
+// deterministic thought id still collides on the queue, so the worst case is a
+// repeat that is refused rather than a duplicate thought.
+func (s *seenStore) mark(sub, id string, at time.Time) {
+	if s.db == nil {
+		s.mu.Lock()
+		s.mem[sub+"\x00"+id] = struct{}{}
+		s.mu.Unlock()
+		return
+	}
+	_, _ = s.db.Exec(`INSERT OR IGNORE INTO discord_seen_events (subscription, event_id, seen_at) VALUES (?, ?, ?)`,
+		sub, id, at.UTC().Format(time.RFC3339Nano))
+}
+
+// errNoThoughtSystem is the composition error Start reports when subscriptions
+// are declared but the navi supplied nothing to enqueue into.
+var errNoThoughtSystem = errors.New("discord: inbound subscriptions require a thought system")
