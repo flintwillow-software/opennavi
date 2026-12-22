@@ -412,11 +412,19 @@ func (c *Connector) pollSubscription(ctx context.Context, deps connector.Deps, c
 			// either way, so the result of the match is deliberately ignored.
 			//
 			// The record's endpoints are read FIRST, because consuming it
-			// deletes/invalidates the row. A pending self-write ending at this
-			// terminal status can only explain the poll when it also STARTS at the
-			// baseline the poll held; when its start differs, the record is stale
-			// — the egress tool re-adopted a read the poll never saw — so the move
-			// observed here is someone else's and must be emitted, not swallowed.
+			// deletes/invalidates the row. A pending self-write explains this
+			// poll only when BOTH of its endpoints match the transition the poll
+			// held: its start must be the baseline the poll held AND its
+			// destination must be the status observed now. A pending record with
+			// a different start or a different destination cannot explain the
+			// move — the egress tool re-adopted a read the poll never saw, or
+			// wrote somewhere else — so the transition observed here is someone
+			// else's and must be emitted, not swallowed.
+			//
+			// With NO pending record there is nothing to consume and the status
+			// is a terminal no-op (Done/Canceled is not work): nothing is
+			// emitted. The emit below is only ever for a pending self-write that
+			// cannot account for the observed move.
 			// Emitting is the safe side to fail on: a change wrongly dropped is a
 			// lost event (NAVI-692), while a change wrongly emitted is only a
 			// duplicate (NAVI-711).
@@ -424,7 +432,7 @@ func (c *Connector) pollSubscription(ctx context.Context, deps connector.Deps, c
 			if _, cerr := cl.consumeSelfTransition(id, prev, status); cerr != nil && deps.Log != nil {
 				deps.Log.Warn("huly: self-write invalidation failed on a no-op status; emitting the change", "err", cerr.Error())
 			}
-			if known && prev != status && pending && from != prev && to == status {
+			if known && prev != status && pending && !(from == prev && to == status) {
 				// The fetch is gated on the subscription declaring the kind the
 				// event will carry: a comment-only subscription must not pay a
 				// collaborator RPC for a description pollOnce's kind filter would
@@ -1201,8 +1209,10 @@ func (s *seenStore) baselineSeeded(sub string) (bool, error) {
 
 // recordBaselineSeeded marks sub's cold start as decided. The write is
 // reported so the caller can warn, but it is not fatal to the poll: an
-// unrecorded marker only costs one more seeding pass after a restart, never a
-// lost event (NAVI-711).
+// unrecorded marker costs one more seeding pass after a restart (a
+// transition created before that pass is absorbed), not a lost event by
+// itself — the seed pass emits nothing, and the poll after it re-seeds from
+// the statuses observed then (NAVI-711).
 func (s *seenStore) recordBaselineSeeded(sub string, at time.Time) error {
 	if s.db == nil {
 		s.mu.Lock()

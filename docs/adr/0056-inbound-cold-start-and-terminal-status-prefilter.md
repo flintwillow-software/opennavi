@@ -56,10 +56,18 @@ where the baseline comes from and which statuses count as work.
    treats the subscription as unseeded.** A missing row is the ordinary
    unseeded case. Any other error is a store fault, and the connector cannot
    tell a cold start from a broken read; it takes the unseeded branch, records
-   the baseline, and emits nothing for that poll. The trade is deliberate and
-   follows [ADR 0023](./0023-connector-inbound-subscriptions-and-transport.md)'s
-   idempotency stance: a duplicate inbound thought is recoverable, a lost one is
-   not, so an uncertain read must not be allowed to suppress a seed.
+   the baseline, and emits nothing for that poll. This is the **duplicate over
+   lost** direction, but the reader should be clear about which error costs
+   what: treating a broken read as unseeded can *absorb* transitions that
+   happened before the read (a cold start emits nothing), so on that poll the
+   cost is a suppressed change, not merely an extra duplicate. The alternative —
+   treat the fault as *seeded* — replays the whole assigned set as first
+   sightings (duplicates, recoverable). The choice follows [ADR 0023](./0023-connector-inbound-subscriptions-and-transport.md)'s
+   idempotency stance — a duplicate inbound thought is recoverable, a lost one
+   is not — but it is a judgment that an occasional suppressed transition after
+   a store fault is preferable to a replay storm. It is a residual, stated
+   rather than hidden: a broken marker read can swallow transitions, and the
+   warning in the log is the only trace.
 
 3. **A terminal status is never enqueued as work, and the rule matches
    case-insensitively on the last `:`-separated segment.** `noOpStatus` returns
@@ -83,15 +91,16 @@ where the baseline comes from and which statuses count as work.
 
 5. **A pending self-write that does not explain the polled transition still
    emits.** The no-op branch suppresses a status change only when the navi's own
-   write accounts for it. `pendingSelfWrite` is read *before*
-   `consumeSelfTransition`, and that order is load-bearing: consuming
-   invalidates the row, so a read afterwards could not compare the polled
-   baseline against the record's `from`. When the record's `from` differs from
-   the polled baseline the record cannot be the cause of the transition — the
-   navi wrote to some other status and a human moved the issue — so the branch
-   emits the change instead of swallowing it. The branch still consumes
-   best-effort and ignores the match when the record *does* explain the poll,
-   which is the
+   write accounts for it, and that means BOTH endpoints match: the record's
+   `from` must be the polled baseline *and* its `to` must be the status observed
+   now. `pendingSelfWrite` is read *before* `consumeSelfTransition`, and that
+   order is load-bearing: consuming invalidates the row, so a read afterwards
+   could not compare the endpoints. When the record's `from` differs from the
+   polled baseline, or its `to` differs from the observed status, the record
+   cannot be the cause of the transition — the navi wrote somewhere else, or a
+   human moved the issue — so the branch emits the change instead of swallowing
+   it. The branch still consumes best-effort and suppresses the change when the
+   record *does* explain the poll, which is the
    [ADR 0055](./0055-self-writes-are-not-inbound-events.md) suppression,
    unchanged.
 

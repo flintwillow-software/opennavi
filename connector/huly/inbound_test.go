@@ -1115,6 +1115,11 @@ func TestInboundCommentOnlySubscriptionFetchesNoDescription(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newSeenStore: %v", err)
 	}
+	// A baseline, so this poll takes the FIRST-SIGHTING path and actually
+	// reaches the description fetch: on a cold start the seed branch returns
+	// before readIssueDescription, and collabCalls == 0 would hold even with
+	// the declares gate removed (the test would be vacuous).
+	warmBaseline(seen, "c", time.Now().UTC())
 	pollOnceNow(t, c, ts, seen, time.Hour)
 
 	if calls := collabCalls(f); len(calls) != 0 {
@@ -1373,11 +1378,16 @@ func TestInboundSelfStatusPersistsAcrossRestart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("startWired: %v", err)
 	}
+	// A warm baseline: this poll must take the ordinary status-change path
+	// (consumeSelfTransition -> suppress the echo), not the cold-start seed
+	// branch and not the terminal-status no-op branch — either of those would
+	// leave the test passing even with self-write suppression disabled.
+	warmBaseline(seen1, "s", time.Now().UTC())
 	pollOnceNow(t, c, ts, seen1, interval) // assignment baseline
 
-	addDoneStatus(f)
+	addFakeStatus(f, "tracker:status:InReview", "In Review", "task:statusCategory:Active")
 	if _, err := cl.issueUpdate(context.Background(), map[string]any{
-		"issue": "NAVI-408", "status": "Done",
+		"issue": "NAVI-408", "status": "In Review",
 	}); err != nil {
 		t.Fatalf("issueUpdate: %v", err)
 	}
@@ -1391,7 +1401,7 @@ func TestInboundSelfStatusPersistsAcrossRestart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("startWired: %v", err)
 	}
-	setFakeIssueStatus(f, "tracker:status:Done")
+	setFakeIssueStatus(f, "tracker:status:InReview")
 	pollOnceNow(t, c, ts, seen2, interval2)
 
 	if got := statusChangeThoughts(ts); got != 0 {
@@ -2293,5 +2303,87 @@ func TestInboundATransitionIntoDoneIsSuppressedButStillRecorded(t *testing.T) {
 	}
 	if got, ok := seen.statusOf(issueID); !ok || got != "tracker:status:Done" {
 		t.Fatalf("statusOf = %q (known %v), want %q: the no-op status must still be recorded so a reopen is a transition", got, ok, "tracker:status:Done")
+	}
+}
+
+// TestInboundEmitsHumanMoveIntoTerminalWithDifferentDestination pins blocker 1
+// of the NAVI-711 review: a pending self-write whose DESTINATION differs from
+// the status the poll observed cannot explain the poll either. The pending
+// record (Backlog, Done) says the navi wrote Backlog -> Done, but the poll
+// observes Backlog -> Cancelled — someone else moved the issue. The transition
+// must be emitted, not swallowed, even though the observed status is a
+// terminal no-op and the pending record's `from` matches the baseline.
+func TestInboundEmitsHumanMoveIntoTerminalWithDifferentDestination(t *testing.T) {
+	f := newFakeHuly(t)
+	ts := &fakeTS{}
+	c := inboundClient(t, f, Config{Subscriptions: []Subscription{{
+		Name: "s", Project: "NAVI",
+		Events: []EventKind{EventIssueAssigned, EventIssueStatusChanged},
+	}}})
+	cl, err := c.live.Get()
+	if err != nil {
+		t.Fatalf("live client: %v", err)
+	}
+	c.cfg.PollInterval = time.Hour
+	seen, interval, err := c.startWired(connector.Deps{ThoughtSystem: ts}, cl)
+	if err != nil {
+		t.Fatalf("startWired: %v", err)
+	}
+
+	setFakeIssueStatus(f, "tracker:status:Backlog")
+	warmBaseline(seen, "s", c.clock())
+	pollOnceNow(t, c, ts, seen, interval) // assignment baseline
+	if ts.count() != 1 {
+		t.Fatalf("baseline enqueued %d thoughts, want 1", ts.count())
+	}
+
+	// The navi records a self-write Backlog -> Done (a verdict it intended to
+	// post) but the issue is observed at Cancelled: the destination differs.
+	if err := seen.recordSelfStatus("6acd168268c57585aac3fa3f", "tracker:status:Backlog", "tracker:status:Done", c.clock()); err != nil {
+		t.Fatalf("recordSelfStatus: %v", err)
+	}
+	addFakeStatus(f, "tracker:status:Cancelled", "Cancelled", "task:statusCategory:Canceled")
+	setFakeIssueStatus(f, "tracker:status:Cancelled")
+
+	pollOnceNow(t, c, ts, seen, interval)
+	if got := statusChangeThoughts(ts); got != 1 {
+		t.Fatalf("enqueued %d status-change thoughts, want 1: a pending self-write with a different destination swallowed someone else's move", got)
+	}
+	if got := ts.count(); got != 2 {
+		t.Fatalf("enqueued %d thoughts, want 2 (assignment baseline + the human change)", got)
+	}
+}
+
+// TestInboundColdStartIsPerSubscription pins the second half of the cold-start
+// design: the seeded marker is per subscription, so one cold subscription
+// seeding its project does not make a second subscription look warm.
+func TestInboundColdStartIsPerSubscription(t *testing.T) {
+	f := newFakeHuly(t)
+	ts := &fakeTS{}
+	c := inboundClient(t, f, Config{Subscriptions: []Subscription{
+		{Name: "a", Project: "NAVI", Events: []EventKind{EventIssueAssigned}},
+		{Name: "b", Project: "NAVI", Events: []EventKind{EventIssueAssigned}},
+	}})
+	seen, err := newSeenStore(nil)
+	if err != nil {
+		t.Fatalf("newSeenStore: %v", err)
+	}
+
+	// Cold start: both subscriptions seed and emit nothing.
+	pollOnceNow(t, c, ts, seen, time.Hour)
+	if got := ts.count(); got != 0 {
+		t.Fatalf("cold start enqueued %d thoughts, want 0 (both subscriptions seed)", got)
+	}
+	if seeded, err := seen.baselineSeeded("a"); err != nil || !seeded {
+		t.Fatalf("subscription a not marked seeded: %v %v", seeded, err)
+	}
+	if seeded, err := seen.baselineSeeded("b"); err != nil || !seeded {
+		t.Fatalf("subscription b not marked seeded: %v %v", seeded, err)
+	}
+
+	// A warm poll after the seed still sees no change (no replay).
+	pollOnceNow(t, c, ts, seen, time.Hour)
+	if got := ts.count(); got != 0 {
+		t.Fatalf("warm poll replayed %d thoughts, want 0", got)
 	}
 }
