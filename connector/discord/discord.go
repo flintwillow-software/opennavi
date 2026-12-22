@@ -1,8 +1,9 @@
 // Package discord is the Discord connector: outbound egress tools over the
-// Discord REST API (v10), the Ed25519 interactions webhook, and the gateway
-// loop. It does NOT include the conversation wiring (ADR 0054 decisions 4 and
-// 6) or ConnectorHealth (decision 7) — those are NAVI-726, which keeps
-// NAVI-560 open.
+// Discord REST API (v10), the Ed25519 interactions webhook, the gateway loop,
+// and the conversation wiring of ADR 0054 decisions 4 and 6 — a Discord thread
+// maps to one conversation thought, later messages are delivered to it, and
+// /end closes it through the queue's own CloseAwaiting. ConnectorHealth
+// (decision 7) is the one clause still open, and it alone keeps NAVI-560 open.
 //
 // It is an ordinary connector, not a new binding: its tools are egress tools
 // registered through connector.SendTool on the shared connector.Live handle
