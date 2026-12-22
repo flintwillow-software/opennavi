@@ -1493,7 +1493,7 @@ func TestInboundExpiredSelfWriteRecordDoesNotSuppress(t *testing.T) {
 	// The MEM branch of consumeSelfTransition deletes the entry BEFORE it tests
 	// freshness, so the stale record is gone whether or not it looked fresh.
 	at := c.clock().Add(-3 * time.Hour)
-	if err := seen.recordSelfStatus("NAVI-408", "tracker:status:InProgress", "tracker:status:Done", at, selfStatusWindow(interval)); err != nil {
+	if err := seen.recordSelfStatus("NAVI-408", "tracker:status:InProgress", "tracker:status:Done", at); err != nil {
 		t.Fatalf("recordSelfStatus: %v", err)
 	}
 
@@ -1569,6 +1569,132 @@ func TestInboundInvalidatesStaleSelfWriteRecordInDBStore(t *testing.T) {
 	assertSelfWriteRows(t, db, "6acd168268c57585aac3fa3f", 0)
 }
 
+// TestInboundInvalidatesSelfWriteRecordOnUnchangedPoll is NAVI-692's
+// option-(a) regression: a self-write record must not be trusted on age alone.
+// The navi records an In Progress->Done write, but the next poll sees the issue
+// still at In Progress, so the record explains nothing and the poll's else
+// branch must invalidate it; the poll itself emits nothing, because nothing
+// changed. A human then moves the issue In Progress->Done inside the same
+// window, and THAT change must be enqueued: a record whose echo never arrived
+// must not survive to suppress a later real change to the same status.
+func TestInboundInvalidatesSelfWriteRecordOnUnchangedPoll(t *testing.T) {
+	f := newFakeHuly(t)
+	ts := &fakeTS{}
+	c := inboundClient(t, f, Config{Subscriptions: []Subscription{{
+		Name: "s", Project: "NAVI",
+		Events: []EventKind{EventIssueAssigned, EventIssueStatusChanged},
+	}}})
+	cl, err := c.live.Get()
+	if err != nil {
+		t.Fatalf("live client: %v", err)
+	}
+	// startWired gives the client the connector's clock (client.now = c.clock),
+	// so this test's fixed poll clock also stamps the self-write record and the
+	// record is fresh by construction rather than by wall clock.
+	c.cfg.PollInterval = time.Hour
+	seen, interval, err := c.startWired(context.Background(), connector.Deps{ThoughtSystem: ts}, cl)
+	if err != nil {
+		t.Fatalf("startWired: %v", err)
+	}
+
+	// Keyed by the Huly _id, not the display identifier: the egress path records
+	// the self-write by _id and the poll consumes it by _id.
+	if err := cl.recordSelfStatus("6acd168268c57585aac3fa3f", "tracker:status:InProgress", "tracker:status:Done"); err != nil {
+		t.Fatalf("recordSelfStatus: %v", err)
+	}
+
+	pollOnceNow(t, c, ts, seen, interval) // baseline: In Progress
+	if got := ts.count(); got != 1 {
+		t.Fatalf("baseline enqueued %d thoughts, want 1", got)
+	}
+
+	// The issue did not move, so the recorded write's echo never arrived. The
+	// poll must take the unchanged-status branch and drop the record there.
+	pollOnceNow(t, c, ts, seen, interval)
+	if got := ts.count(); got != 1 {
+		t.Fatalf("the unchanged poll left %d thoughts in total, want 1", got)
+	}
+	if got := statusChangeThoughts(ts); got != 0 {
+		t.Fatalf("the unchanged poll enqueued %d status-change thoughts, want 0", got)
+	}
+	seen.mu.Lock()
+	_, stillRecorded := seen.selfWrites["6acd168268c57585aac3fa3f"]
+	seen.mu.Unlock()
+	if stillRecorded {
+		t.Fatal("the self-write record survived a poll that saw no change, want it invalidated")
+	}
+
+	// A real change to the same status, inside the window: with the record gone
+	// this is nobody's echo and must be enqueued.
+	addDoneStatus(f)
+	setFakeIssueStatus(f, "tracker:status:Done")
+	pollOnceNow(t, c, ts, seen, interval)
+	if got := ts.count(); got != 2 {
+		t.Fatalf("enqueued %d thoughts, want 2: a stale self-write record suppressed a later real change", got)
+	}
+	if got := statusChangeThoughts(ts); got != 1 {
+		t.Fatalf("enqueued %d status-change thoughts, want 1", got)
+	}
+}
+
+// TestInboundInvalidatesSelfWriteRecordOnUnchangedPollInDBStore is the
+// database-store twin of the test above: the same unchanged poll must DELETE
+// the row (invalidateSelfStatus' scoped DELETE), so that the human change that
+// follows is emitted rather than suppressed. It is the test that fails if the
+// else branch's invalidation is dropped.
+func TestInboundInvalidatesSelfWriteRecordOnUnchangedPollInDBStore(t *testing.T) {
+	f := newFakeHuly(t)
+	db := newMemoryStateDB(t)
+
+	ts := &fakeTS{}
+	c := inboundClient(t, f, Config{Subscriptions: []Subscription{{
+		Name: "s", Project: "NAVI",
+		Events: []EventKind{EventIssueAssigned, EventIssueStatusChanged},
+	}}})
+	// Point the connector at the database before wiring: startWired reads
+	// c.stateDB, so this is the store the poll below will use.
+	c.stateDB = db
+	cl, err := c.live.Get()
+	if err != nil {
+		t.Fatalf("live client: %v", err)
+	}
+	c.cfg.PollInterval = time.Hour
+	seen, interval, err := c.startWired(context.Background(), connector.Deps{ThoughtSystem: ts}, cl)
+	if err != nil {
+		t.Fatalf("startWired: %v", err)
+	}
+
+	if err := cl.recordSelfStatus("6acd168268c57585aac3fa3f", "tracker:status:InProgress", "tracker:status:Done"); err != nil {
+		t.Fatalf("recordSelfStatus: %v", err)
+	}
+	assertSelfWriteRows(t, db, "6acd168268c57585aac3fa3f", 1)
+
+	pollOnceNow(t, c, ts, seen, interval) // baseline: In Progress
+	if got := ts.count(); got != 1 {
+		t.Fatalf("baseline enqueued %d thoughts, want 1", got)
+	}
+
+	pollOnceNow(t, c, ts, seen, interval) // unchanged: the record cannot explain it
+	if got := ts.count(); got != 1 {
+		t.Fatalf("the unchanged poll left %d thoughts in total, want 1", got)
+	}
+	if got := statusChangeThoughts(ts); got != 0 {
+		t.Fatalf("the unchanged poll enqueued %d status-change thoughts, want 0", got)
+	}
+	assertSelfWriteRows(t, db, "6acd168268c57585aac3fa3f", 0)
+
+	addDoneStatus(f)
+	setFakeIssueStatus(f, "tracker:status:Done")
+	pollOnceNow(t, c, ts, seen, interval)
+	if got := ts.count(); got != 2 {
+		t.Fatalf("enqueued %d thoughts, want 2: a stale self-write record suppressed a later real change", got)
+	}
+	if got := statusChangeThoughts(ts); got != 1 {
+		t.Fatalf("enqueued %d status-change thoughts, want 1", got)
+	}
+	assertSelfWriteRows(t, db, "6acd168268c57585aac3fa3f", 0)
+}
+
 // TestInboundInvalidatesSelfWriteRecordOnFromEndpointMismatch pins the same
 // DELETE for the other half of the match: the record's `to` endpoint is right
 // but its `from` endpoint is not, so it cannot explain the polled change and
@@ -1631,7 +1757,7 @@ func TestInboundExpiredSelfWriteRecordInDBStoreDoesNotSuppress(t *testing.T) {
 	// window, so not fresh.
 	// Keyed by the Huly _id for the same reason as above: the poll addresses the record by _id, so a record written under the identifier would never match.
 	if err := seen.recordSelfStatus("6acd168268c57585aac3fa3f", "tracker:status:InProgress", "tracker:status:Done",
-		c.clock().Add(-3*time.Hour), selfStatusWindow(time.Hour)); err != nil {
+		c.clock().Add(-3*time.Hour)); err != nil {
 		t.Fatalf("recordSelfStatus: %v", err)
 	}
 
@@ -1674,17 +1800,16 @@ func TestSelfWriteDeleteIsColumnScoped(t *testing.T) {
 		t.Fatalf("recordSelfStatus: %v", err)
 	}
 
-	const stmt = `DELETE FROM huly_self_status_written WHERE issue_id = ? AND status_before = ? AND status = ? AND written_at = ?`
 	// Wrong values: a row rewritten by a later self-write would carry these, and
 	// the delete must not take the row we did not read.
-	if _, err := db.Exec(stmt, "NAVI-408", "tracker:status:Backlog", "tracker:status:Backlog", "1970-01-01T00:00:11Z"); err != nil {
+	if _, err := db.Exec(selfWriteDeleteScoped, "NAVI-408", "tracker:status:Backlog", "tracker:status:Backlog", "1970-01-01T00:00:11Z"); err != nil {
 		t.Fatalf("exec scoped delete: %v", err)
 	}
 	assertSelfWriteRows(t, db, "NAVI-408", 1)
 
 	// The exact values recordSelfStatus stored: the fixed clock is
 	// time.UnixMilli(10_000), stored as UTC RFC3339Nano.
-	if _, err := db.Exec(stmt, "NAVI-408", "tracker:status:InProgress", "tracker:status:Done", "1970-01-01T00:00:10Z"); err != nil {
+	if _, err := db.Exec(selfWriteDeleteScoped, "NAVI-408", "tracker:status:InProgress", "tracker:status:Done", "1970-01-01T00:00:10Z"); err != nil {
 		t.Fatalf("exec scoped delete: %v", err)
 	}
 	assertSelfWriteRows(t, db, "NAVI-408", 0)

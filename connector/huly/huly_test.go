@@ -882,8 +882,12 @@ func TestIssueUpdateRefusesNoOpStatusUpdate(t *testing.T) {
 	// The fake's seeded status is tracker:status:InProgress, whose NAME is
 	// "In Progress", so this resolves to curStatus and falls through to the
 	// len(set) == 0 guard. (If a name lookup is refused, use the raw id.)
-	if _, err := client.issueUpdate(context.Background(), map[string]any{"issue": "NAVI-408", "status": "In Progress"}); err == nil {
+	_, err := client.issueUpdate(context.Background(), map[string]any{"issue": "NAVI-408", "status": "In Progress"})
+	if err == nil {
 		t.Fatal("a status-only update naming the current status succeeded, want a refusal")
+	}
+	if !strings.Contains(err.Error(), "nothing to update") {
+		t.Fatalf("err = %v, want it to mention %q", err, "nothing to update")
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()

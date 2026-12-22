@@ -110,7 +110,7 @@ func (c *Client) recordSelfStatus(issueID, from, to string) error {
 	if c.selfStatus == nil {
 		return nil
 	}
-	return c.selfStatus.recordSelfStatus(issueID, from, to, c.stamp(), c.selfWindow)
+	return c.selfStatus.recordSelfStatus(issueID, from, to, c.stamp())
 }
 
 // consumeSelfTransition consumes a pending self-write when the poll sees exactly
@@ -120,6 +120,15 @@ func (c *Client) recordSelfStatus(issueID, from, to string) error {
 // the consumption could not be decided — the caller warns and EMITS the change,
 // because a change wrongly enqueued is a duplicate and a change wrongly dropped
 // is a lost event.
+// invalidateSelfStatus drops any recorded self-write for issueID whose recorded
+// destination is not the status just observed.
+func (c *Client) invalidateSelfStatus(issueID, observed string) error {
+	if c.selfStatus == nil {
+		return nil
+	}
+	return c.selfStatus.invalidateSelfStatus(issueID, observed)
+}
+
 func (c *Client) consumeSelfTransition(issueID, from, to string) (bool, error) {
 	if c.selfStatus == nil {
 		return false, nil

@@ -152,9 +152,10 @@ func (c *Connector) Start(ctx context.Context, deps connector.Deps) error {
 // consumeSelfTransition are the documented no-ops and no self-write rows
 // accumulate for a poll that does not exist (NAVI-692). Start calls this and
 // then starts the poll loop; the split exists so a test can run the connector's
-// own wiring (the six self-write tests need a fixed clock and a synchronous
+// startWired wires the connector's polling state without starting the poll loop,
+// so a test decides when a poll happens.
 // pollOnce, which a launched pollLoop would race).
-func (c *Connector) startWired(ctx context.Context, deps connector.Deps, client *Client) (*seenStore, time.Duration, error) {
+func (c *Connector) startWired(_ context.Context, deps connector.Deps, client *Client) (*seenStore, time.Duration, error) {
 	var seen *seenStore
 	var interval time.Duration
 	if len(c.cfg.Subscriptions) > 0 {

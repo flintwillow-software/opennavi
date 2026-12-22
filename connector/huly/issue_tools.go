@@ -132,13 +132,7 @@ func (c *Client) issueUpdate(ctx context.Context, args map[string]any) (string, 
 			// poll's (A,C) comparison to match. The baseline does not move until
 			// a poll observes it, so ONE row already covers the whole chain.
 			// Fall back to the fresh read when the poll has never seen the issue
-			// (no inbound half, or a first sighting). Residual, not covered: if
-			// an EXTERNAL change lands between this write and the poll (baseline
-			// Backlog, a human moves it to Done, the navi writes Done->Backlog),
-			// the poll emits the external change and then compares the navi's
-			// return against a record whose from is the stale Backlog, so that
-			// one echo can still emit; that case needs per-issue pending
-			// destinations and is out of scope here (NAVI-692).
+			// (no inbound half, or a first sighting). Residual: an invalidation can itself fail, or a poll read can lag the navi's own write, leaving a record whose `to` matches nothing observed; it still expires at the window and the cost is one extra echo, never a lost external change.
 			from := curStatus
 			if observed, ok := c.observedStatus(stringField(issue, "_id")); ok {
 				from = observed

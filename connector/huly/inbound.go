@@ -408,6 +408,10 @@ func (c *Connector) pollSubscription(ctx context.Context, deps connector.Deps, c
 				body = c.readIssueDescription(ctx, deps, cl, sub, id, is)
 			}
 			out = append(out, issueEvent(EventIssueStatusChanged, is, body))
+		} else if err := cl.invalidateSelfStatus(id, status); err != nil && deps.Log != nil {
+			// Warn and continue: a surviving record costs at most one extra echo
+			// (the safe direction), never a lost external change.
+			deps.Log.Warn("huly: self-write invalidate failed", "err", err)
 		}
 	}
 
@@ -727,6 +731,10 @@ type selfWrite struct {
 	at     time.Time
 }
 
+const selfWriteDeleteScoped = `DELETE FROM huly_self_status_written WHERE issue_id = ? AND status_before = ? AND status = ? AND written_at = ?`
+
+const selfWriteInvalidateStale = `DELETE FROM huly_self_status_written WHERE issue_id = ? AND status <> ?`
+
 func newSeenStore(db *sql.DB) (*seenStore, error) {
 	s := &seenStore{db: db, mem: map[string]struct{}{}, statuses: map[string]string{}, watermarks: map[string]time.Time{}, selfWrites: map[string]selfWrite{}}
 	if db != nil {
@@ -832,7 +840,7 @@ func selfStatusWindow(interval time.Duration) time.Duration {
 // next poll can recognise the echo of its own write (NAVI-692). A later write
 // to the same issue replaces the record: only the most recent self-write can be
 // pending, since a poll between two writes consumes the earlier one.
-func (s *seenStore) recordSelfStatus(issueID, from, to string, at time.Time, window time.Duration) error {
+func (s *seenStore) recordSelfStatus(issueID, from, to string, at time.Time) error {
 	if s.db == nil {
 		s.mu.Lock()
 		s.selfWrites[issueID] = selfWrite{from: from, status: to, at: at}
@@ -854,6 +862,19 @@ ON CONFLICT(issue_id) DO UPDATE SET status_before = excluded.status_before, stat
 // a change wrongly enqueued is a duplicate thought, a change wrongly dropped is
 // a lost event (NAVI-692). The error is reported so the caller can warn and
 // emit anyway; a non-nil error always means "not the echo, emit".
+// invalidateSelfStatus drops any recorded self-write for issueID whose recorded
+// destination is not the status just observed.
+func (s *seenStore) invalidateSelfStatus(issueID, observed string) error {
+	if s.db == nil {
+		if w, ok := s.selfWrites[issueID]; ok && w.status != observed {
+			delete(s.selfWrites, issueID)
+		}
+		return nil
+	}
+	_, err := s.db.Exec(selfWriteInvalidateStale, issueID, observed)
+	return err
+}
+
 func (s *seenStore) consumeSelfTransition(issueID, from, to string, now time.Time, window time.Duration) (bool, error) {
 	if s.db == nil {
 		s.mu.Lock()
@@ -868,9 +889,13 @@ func (s *seenStore) consumeSelfTransition(issueID, from, to string, now time.Tim
 	var haveFrom, haveTo string
 	var raw any
 	// No row is not an error: nothing was recorded for this issue, so there is
-	// no echo to consume.
+	// no echo to consume. Only sql.ErrNoRows is treated that way; any other error is
+	// surfaced and the caller warns and emits rather than swallowing it.
 	if err := s.db.QueryRow(`SELECT status_before, status, written_at FROM huly_self_status_written WHERE issue_id = ?`, issueID).Scan(&haveFrom, &haveTo, &raw); err != nil {
-		return false, nil
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
 	}
 	at, ok := parseStoredTime(raw)
 	if !ok {
@@ -887,13 +912,13 @@ func (s *seenStore) consumeSelfTransition(issueID, from, to string, now time.Tim
 		// delete by the columns actually read — recordSelfStatus upserts
 		// ON CONFLICT(issue_id), so a row rewritten between the read and the
 		// delete carries different values and is left alone.
-		if _, err := s.db.Exec(`DELETE FROM huly_self_status_written WHERE issue_id = ? AND status_before = ? AND status = ? AND written_at = ?`,
+		if _, err := s.db.Exec(selfWriteDeleteScoped,
 			issueID, haveFrom, haveTo, at.UTC().Format(time.RFC3339Nano)); err != nil {
 			return false, err
 		}
 		return false, nil
 	}
-	res, err := s.db.Exec(`DELETE FROM huly_self_status_written WHERE issue_id = ? AND status_before = ? AND status = ? AND written_at = ?`,
+	res, err := s.db.Exec(selfWriteDeleteScoped,
 		issueID, from, to, at.UTC().Format(time.RFC3339Nano))
 	if err != nil {
 		return false, err
