@@ -37,6 +37,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -1048,8 +1049,8 @@ func thoughtBudgetOption() navi.Option {
 	if v == "" {
 		return nil
 	}
-	var n int
-	if _, err := fmt.Sscanf(v, "%d", &n); err != nil {
+	n, err := strconv.Atoi(v)
+	if err != nil {
 		return nil
 	}
 	return navi.WithThoughtBudget(n)

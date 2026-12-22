@@ -174,20 +174,22 @@ func (n *Navi) deriveThoughtBudget() {
 //
 // 0 means no usable window ("unknown") — the caller falls back.
 func (n *Navi) contextWindowFor(providerName, modelName string) int {
+	cfg := llm.Config{Provider: providerName, Model: modelName}
+	// WithProvider replaces the declared set entirely (documented on the
+	// option: "It bypasses the declared set and credential resolution
+	// entirely"): the injected provider is the only source, so neither a
+	// descriptor's declared override nor the fallback chain is consulted.
+	if n.override != nil {
+		return n.override.MaxContextWindow(cfg)
+	}
 	if w := n.declaredContextWindow(providerName, modelName); w > 0 {
 		return w
 	}
-	cfg := llm.Config{Provider: providerName, Model: modelName}
 	// The fallback chain applies to the default path only (ADR 0009); its
 	// MaxContextWindow delegates to the primary, which is what budgeting
 	// wants — the primary is the model most runs take.
 	if n.fallback != nil && (providerName == "" || providerName == n.selection.Provider) {
 		return n.fallback.MaxContextWindow(cfg)
-	}
-	// WithProvider replaces the declared set entirely (tests and embedding):
-	// with no descriptor to consult, the injected provider is the source.
-	if n.override != nil {
-		return n.override.MaxContextWindow(cfg)
 	}
 	if n.providers == nil || providerName == "" {
 		return 0

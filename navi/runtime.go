@@ -526,7 +526,11 @@ type modelSelection struct {
 
 // thoughtContextBudget is the context budget for one thought: the explicit
 // WithThoughtBudget when set (0 = disabled stays disabled), else the window
-// derived for the selected model at a usable fraction, else DefaultThoughtBudget.
+// derived for the selected model at a usable fraction, else the
+// DefaultThoughtBudget fallback. The fallback is DefaultThoughtBudget — not
+// n.thoughtBudget, which holds the DEFAULT model's derived budget: a thought
+// that overrides to a model whose window is unknown must not silently inherit
+// the default model's 520K.
 func (n *Navi) thoughtContextBudget(sel modelSelection) int {
 	if n.thoughtBudgetSet {
 		return n.thoughtBudget
@@ -534,7 +538,7 @@ func (n *Navi) thoughtContextBudget(sel modelSelection) int {
 	if sel.window >= MinUsableContextWindow {
 		return int(float64(sel.window) * ThoughtBudgetFraction)
 	}
-	return n.thoughtBudget
+	return DefaultThoughtBudget
 }
 
 // modelOptions returns the declared request options for a provider/model

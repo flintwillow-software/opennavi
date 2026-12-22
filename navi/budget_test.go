@@ -101,17 +101,19 @@ func TestThoughtBudgetExplicitWindowOverrideBeatsModelDefault(t *testing.T) {
 // it beats the model's window, the declared override, and the fallback. And an
 // explicit 0 means "disabled", distinct from unset = derive.
 func TestThoughtBudgetExplicitBudgetBeatsEverything(t *testing.T) {
-	n := budgetNavi(t, "deepseek/deepseek-v4.1-flash", model.WithContextWindow("deepseek/deepseek-v4.1-flash", 128000))
-	// WithThoughtBudget is applied through the option list after the model.
-	n2 := New("budget-explicit", WithPlanCloseCheck(false),
+	// A navi with BOTH a model whose window is known (1M) and a declared
+	// window override on it (128K): an explicit budget must still win.
+	clearProviderEnv(t)
+	withFakeOpenRouterCredential(t)
+	n := New("budget-explicit", WithPlanCloseCheck(false),
 		WithObjectAuthorizer(portal.AllowAll(), principal.MustParse("service:test")),
 		WithThoughtBudget(50000))
-	if err := n2.Models.Add(model.OpenRouter("deepseek/deepseek-v4.1-flash",
+	if err := n.Models.Add(model.OpenRouter("deepseek/deepseek-v4.1-flash",
 		model.Default(), model.WithContextWindow("deepseek/deepseek-v4.1-flash", 128000))); err != nil {
 		t.Fatal(err)
 	}
-	if got := resolvedBudget(t, n2); got != 50000 {
-		t.Fatalf("explicit WithThoughtBudget(50000) = %d, want 50000", got)
+	if got := resolvedBudget(t, n); got != 50000 {
+		t.Fatalf("explicit WithThoughtBudget(50000) = %d, want 50000 (over the 1M window and the 128K override)", got)
 	}
 
 	disabled := New("budget-disabled", WithPlanCloseCheck(false),
@@ -123,7 +125,47 @@ func TestThoughtBudgetExplicitBudgetBeatsEverything(t *testing.T) {
 	if got := resolvedBudget(t, disabled); got != 0 {
 		t.Fatalf("explicit WithThoughtBudget(0) = %d, want 0 (disabled, not derived)", got)
 	}
-	_ = n
+}
+
+// TestThoughtBudgetPerThoughtUnknownWindowFallsBackToDefault: a thought that
+// overrides to a model whose window is unknown must get DefaultThoughtBudget
+// (16,000), not the default model's derived budget (a 1M default must not
+// lend its 520K to a thought on an unresolvable model).
+func TestThoughtBudgetPerThoughtUnknownWindowFallsBackToDefault(t *testing.T) {
+	clearProviderEnv(t)
+	withFakeOpenRouterCredential(t)
+	n := New("budget-perthought-unknown", WithPlanCloseCheck(false),
+		WithObjectAuthorizer(portal.AllowAll(), principal.MustParse("service:test")))
+	if err := n.Models.Add(model.OpenRouter("deepseek/deepseek-v4.1-flash", model.Default())); err != nil {
+		t.Fatal(err)
+	}
+	// A second provider whose model has no known window and no declared
+	// override: the Ollama adapter's table has no entry for it (4096).
+	if err := n.Models.Add(model.Ollama("some/unknown-model")); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.assemble(); err != nil {
+		t.Fatalf("assemble: %v", err)
+	}
+
+	// The default thought derives the default model's window (1M → 520K).
+	def, err := n.resolveFor(&thought.Thought{ID: "t1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := n.thoughtContextBudget(def); got != int(float64(1040000)*ThoughtBudgetFraction) {
+		t.Fatalf("default thought budget = %d, want half the 1M window", got)
+	}
+
+	// A thought on the unknown-window model falls back to the 16,000 default,
+	// not the default model's 520K.
+	unknown, err := n.resolveFor(&thought.Thought{ID: "t2", Provider: "ollama", Model: "some/unknown-model"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := n.thoughtContextBudget(unknown); got != DefaultThoughtBudget {
+		t.Fatalf("unknown-window per-thought budget = %d, want the %d fallback", got, DefaultThoughtBudget)
+	}
 }
 
 // TestThoughtBudgetUnresolvableWindowFallsBack: a provider whose window
