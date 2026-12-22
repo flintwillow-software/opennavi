@@ -365,10 +365,31 @@ func (c *Connector) pollSubscription(ctx context.Context, deps connector.Deps, c
 		return nil, err
 	}
 	mine := make(map[string]bool, len(issues))
+	// A cold start over an empty status baseline SEEDS the baseline instead of
+	// replaying it (NAVI-711): with no baseline every assigned issue looks like
+	// a first sighting, so a fresh database enqueued one assignment thought per
+	// assigned issue. Emptiness is decided ONCE, here, before the loop —
+	// evaluated per issue, the first issue would seed the table and issues 2..N
+	// would still emit.
+	seed := seen.statusBaselineEmpty()
 	for _, is := range issues {
 		id := stringField(is, "_id")
 		mine[id] = true
 		status := stringField(is, "status")
+		if seed {
+			// Seed mode: record the baseline and emit NOTHING — no description
+			// read, no event — so a later reopen reads as a transition rather
+			// than a first sighting.
+			seen.setStatus(id, status, c.clock())
+			continue
+		}
+		if noOpStatus(status) {
+			// Done/Canceled is not work: emit neither the assignment nor the
+			// status change, but STILL record the status so a later reopen is a
+			// transition rather than a first sighting.
+			seen.setStatus(id, status, c.clock())
+			continue
+		}
 		prev, known := seen.statusOf(id)
 		if !known {
 			seen.setStatus(id, status, c.clock())
@@ -1091,4 +1112,34 @@ func (c *Client) listCommentsSince(ctx context.Context, since time.Time) ([]map[
 	start := since.UnixMilli()
 	return c.findAllKeyset(ctx, classChatMessage, "createdOn", false, &start, nil,
 		map[string]any{"limit": commentPageSize})
+}
+
+// statusBaselineEmpty reports whether the issue-status baseline has no rows
+// yet: a cold start, where every assigned issue would otherwise look like a
+// first sighting and be replayed as an assignment (NAVI-711). The rule is the
+// same for both stores, so an in-memory store seeds on its first poll too.
+func (s *seenStore) statusBaselineEmpty() bool {
+	if s.db == nil {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return len(s.statuses) == 0
+	}
+	var one int
+	err := s.db.QueryRow(`SELECT 1 FROM huly_issue_status LIMIT 1`).Scan(&one)
+	return errors.Is(err, sql.ErrNoRows)
+}
+
+// noOpStatus reports whether a Huly status id describes an issue that is not
+// work: Done and Canceled. Huly status fields arrive as ids like
+// "tracker:status:Done", so only the last ":"-separated segment is compared.
+func noOpStatus(status string) bool {
+	last := status
+	if i := strings.LastIndex(status, ":"); i >= 0 {
+		last = status[i+1:]
+	}
+	switch last {
+	case "Done", "Canceled":
+		return true
+	}
+	return false
 }
