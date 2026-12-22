@@ -179,29 +179,40 @@ func TestRebalanceLockedIsIdempotent(t *testing.T) {
 }
 
 // TestDerivedRankDoesNotWidenPreemptionOrSlotEligibility: the rebalance is an
-// ORDER change only. A derived-rank winner at equal priority must not preempt
-// an equal-priority runner (ADR 0035 decision 10) and must not become
-// eligible for a reserved slot it did not qualify for (reservedSlotBand is a
-// capacity policy, not an urgency statement).
+// ORDER change only. A derived-rank winner at equal priority must never
+// preempt an equal-priority runner (ADR 0035 decision 10), and a reserved
+// slot is never granted to a thought that did not qualify for it
+// (reservedSlotBand is a capacity policy, not an urgency statement).
+//
+// The parts are ordered so that no enqueue ever takes the preempt path: every
+// pending thought is p4 and the runner is p4, so findSlotFor finds nothing
+// free and preemptCandidate finds no strictly-higher victim — which is what
+// makes the "claims nothing" assertions below meaningful rather than a
+// restatement of whatever the code happens to do.
 func TestDerivedRankDoesNotWidenPreemptionOrSlotEligibility(t *testing.T) {
-	q, err := NewQueue(Config{MaxConcurrent: 1, PrioritySlots: 0, SlotExhaustion: PolicyQueue}, NewMemoryStore())
+	// slot-1 is Reserved, slot-2 is normal. A p4 is not `high`, so
+	// findSlotFor never offers it the reserved slot-1 — that is the
+	// load-bearing fact. head takes slot-2, and each part below pins one edge
+	// of it.
+	q, err := NewQueue(Config{MaxConcurrent: 2, PrioritySlots: 1, SlotExhaustion: PolicyQueue}, NewMemoryStore())
 	if err != nil {
 		t.Fatal(err)
 	}
 	base := time.Now().UTC()
 
-	head := newThought("head", 1)
+	head := newThought("head", 4)
 	head.CreatedAt = base
 	if err := q.Enqueue(head); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := q.Dequeue(); !ok {
-		t.Fatal("head not claimable")
+	if got, ok := q.Dequeue(); !ok || got.ID != "head" {
+		t.Fatalf("head not claimed: %v %v; a p4 skips the reserved slot-1 and takes slot-2", got, ok)
 	}
 
-	// The chain's next stage: best derived rank in the queue, equal urgency
-	// to the runner. It must not preempt.
-	next := chainNext("next", "head", 1, base.Add(time.Second))
+	// (a) The chain's next stage: best derived rank in the queue and equal
+	// urgency to the runner. It must not preempt, and it must not be claimable
+	// while the only slot it could use is occupied.
+	next := chainNext("next", "head", 4, base.Add(time.Second))
 	if err := q.Enqueue(next); err != nil {
 		t.Fatal(err)
 	}
@@ -213,16 +224,61 @@ func TestDerivedRankDoesNotWidenPreemptionOrSlotEligibility(t *testing.T) {
 		t.Fatalf("a derived-rank winner at equal priority preempted the runner: %+v", victim)
 	}
 	if _, ok := q.Dequeue(); ok {
-		t.Fatal("claimed while the only slot was occupied — the rank must not widen slot eligibility")
+		t.Fatal("claimed while the only free slot was occupied — the rank must not widen slot eligibility")
 	}
 
-	// When the slot genuinely frees, the ranked winner takes it.
+	// (b) The chain bonus is the strongest rank signal there is, and it must
+	// not widen eligibility either: deep carries bonus 0 and still cannot be
+	// claimed, and neither p4 arrival preempts the equal-priority runner.
+	deep := chainNext("deep", "head", 4, base.Add(2*time.Second))
+	if err := q.Enqueue(deep); err != nil {
+		t.Fatal(err)
+	}
+	peer4 := newThought("peer4", 4)
+	peer4.CreatedAt = base.Add(3 * time.Second)
+	if err := q.Enqueue(peer4); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := q.Dequeue(); ok {
+		t.Fatal("claimed while the only free slot was occupied — a chain bonus must not widen slot eligibility")
+	}
+	victim, err = q.GetThought("head")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if victim.PreemptedBy != "" || victim.PreemptRequested || victim.SteerRequested {
+		t.Fatalf("an equal-priority arrival preempted the runner: %+v", victim)
+	}
+
+	// (d) Now the slot genuinely frees. head is PAUSED but still live —
+	// rebalanceLocked counts q.paused — so next and deep both carry bonus 0
+	// and peer4 carries 1; next is the older of the two bonus-0 thoughts, so
+	// arrival decides between them.
 	if err := q.PauseWithCheckpoint("head", nil); err != nil {
 		t.Fatal(err)
 	}
 	got, ok := q.Dequeue()
 	if !ok || got.ID != "next" {
-		t.Fatalf("after the slot freed, dequeue = %v, %v; want next", got, ok)
+		t.Fatalf("after the slot freed, dequeue = %v, %v; want next (bonus 0, older than deep)", got, ok)
+	}
+
+	// (c) LAST, with next holding slot-2 so slot-1 is free. A p3 IS `high`, so
+	// findSlotFor offers both p3 arrivals the free reserved slot-1 and no
+	// preempt path runs: reserved eligibility is granted by urgency alone and
+	// then filled in rank order — head is paused-but-live, so sib3 is bonus 0
+	// and peer3 bonus 1.
+	sib3 := chainNext("sib3", "head", 3, base.Add(4*time.Second))
+	if err := q.Enqueue(sib3); err != nil {
+		t.Fatal(err)
+	}
+	peer3 := newThought("peer3", 3)
+	peer3.CreatedAt = base.Add(5 * time.Second)
+	if err := q.Enqueue(peer3); err != nil {
+		t.Fatal(err)
+	}
+	got, ok = q.Dequeue()
+	if !ok || got.ID != "sib3" {
+		t.Fatalf("the reserved slot was not filled in rank order: got %v, %v; want sib3 (p3, bonus 0) ahead of peer3 (p3, bonus 1)", got, ok)
 	}
 }
 
@@ -274,6 +330,10 @@ func TestRebalanceUnderConcurrentEnqueues(t *testing.T) {
 		pendingIDs = append(pendingIDs, tk.ID)
 		prios[tk.ID] = tk.Priority
 	}
+	live := make(map[string]Rank, len(q.ranks))
+	for k, v := range q.ranks {
+		live[k] = v
+	}
 	got := len(q.ranks)
 	q.rebalanceLocked()
 	want := make(map[string]Rank, len(q.ranks))
@@ -294,12 +354,47 @@ func TestRebalanceUnderConcurrentEnqueues(t *testing.T) {
 	if len(want) != len(pendingIDs) {
 		t.Fatalf("quiet recompute produced %d ranks for %d pending", len(want), len(pendingIDs))
 	}
-	// The chain siblings still rank ahead of the fresh peers at equal
-	// urgency, whatever interleaving the enqueues took.
+
+	// (i) Non-vacuity: the ranks the concurrent enqueues settled on must be the
+	// ranks a quiet recompute from the same pending set produces. Without this
+	// the per-id checks below could pass on a map that was never recomputed.
+	if !reflect.DeepEqual(live, want) {
+		t.Fatalf("live ranks diverge from a quiet recompute:\nlive  %+v\nwant %+v", live, want)
+	}
+
+	// (ii) Per-id content: the rebalance derives the chain bonus and never
+	// touches the stored urgency — even i is a chain sibling of the running
+	// head, so it carries bonus 0; an odd i is a fresh peer and carries 1.
+	for id, r := range live {
+		var i int
+		if _, err := fmt.Sscanf(id, "c%d", &i); err != nil {
+			t.Fatalf("unexpected id %q: %v", id, err)
+		}
+		if r.urgency != 3 {
+			t.Errorf("%s: urgency = %d, want 3 — a concurrent rebalance clobbered the stored priority", id, r.urgency)
+		}
+		wantBonus := 1
+		if i%2 == 0 {
+			wantBonus = 0 // even i is a chain sibling: lineage head, which is live
+		}
+		if r.chainBonus != wantBonus {
+			t.Errorf("%s: chainBonus = %d, want %d", id, r.chainBonus, wantBonus)
+		}
+	}
+
+	// (iii) ORDER, not just membership: the chain siblings must sort ahead of
+	// every fresh peer, whatever interleaving the enqueues took.
+	if len(pendingIDs) != n {
+		t.Fatalf("pending has %d ids, want %d: %v", len(pendingIDs), n, pendingIDs)
+	}
+	seenOdd := false
 	for _, id := range pendingIDs {
-		r := want[id]
-		if r.chainBonus == 0 && r.urgency != 3 {
-			t.Errorf("%s: chain bonus leaked into urgency (%d)", id, r.urgency)
+		var i int
+		fmt.Sscanf(id, "c%d", &i)
+		if i%2 == 1 {
+			seenOdd = true
+		} else if seenOdd {
+			t.Errorf("even %s ranks behind an odd id: %v", id, pendingIDs)
 		}
 	}
 }
