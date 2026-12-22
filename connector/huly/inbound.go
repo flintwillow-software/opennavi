@@ -289,7 +289,7 @@ func (c *Connector) pollOnce(ctx context.Context, deps connector.Deps, seen *see
 	}
 	for _, sub := range c.cfg.Subscriptions {
 		since := seen.watermark(sub.Name, now.Add(-interval))
-		events, perr := c.pollSubscription(ctx, cl, seen, sub, personID, since)
+		events, perr := c.pollSubscription(ctx, deps, cl, seen, sub, personID, since)
 		if perr != nil {
 			if deps.Log != nil {
 				deps.Log.Warn("huly: poll failed", "subscription", sub.Name, "err", perr.Error())
@@ -334,7 +334,11 @@ func (c *Connector) pollOnce(ctx context.Context, deps connector.Deps, seen *see
 // polled once per subscription because they feed three kinds: a first sighting
 // is an assignment, a changed status is a status change, and the set is what
 // "my issue" means for a comment.
-func (c *Connector) pollSubscription(ctx context.Context, cl *Client, seen *seenStore, sub Subscription, personID string, since time.Time) ([]inboundEvent, error) {
+// An issue's description is fetched only when the subscription declares the
+// kind the event it feeds will carry, and a read that fails degrades the event
+// to a body-less one and is logged: a description is never worth a failed poll,
+// and never worth holding the watermark back.
+func (c *Connector) pollSubscription(ctx context.Context, deps connector.Deps, cl *Client, seen *seenStore, sub Subscription, personID string, since time.Time) ([]inboundEvent, error) {
 	var out []inboundEvent
 
 	issues, err := cl.listAssignedIssues(ctx, personID, sub.Project)
@@ -349,12 +353,24 @@ func (c *Connector) pollSubscription(ctx context.Context, cl *Client, seen *seen
 		prev, known := seen.statusOf(id)
 		if !known {
 			seen.setStatus(id, status, c.clock())
-			out = append(out, issueEvent(EventIssueAssigned, is))
+			// The fetch is gated on the subscription declaring the kind the
+			// event will carry: a comment-only subscription must not pay a
+			// collaborator RPC for a description pollOnce's kind filter would
+			// drop anyway.
+			body := ""
+			if sub.declares(EventIssueAssigned) {
+				body = c.readIssueDescription(ctx, deps, cl, sub, id, is)
+			}
+			out = append(out, issueEvent(EventIssueAssigned, is, body))
 			continue
 		}
 		if prev != status {
 			seen.setStatus(id, status, c.clock())
-			out = append(out, issueEvent(EventIssueStatusChanged, is))
+			body := ""
+			if sub.declares(EventIssueStatusChanged) {
+				body = c.readIssueDescription(ctx, deps, cl, sub, id, is)
+			}
+			out = append(out, issueEvent(EventIssueStatusChanged, is, body))
 		}
 	}
 
@@ -397,8 +413,32 @@ func (c *Connector) pollSubscription(ctx context.Context, cl *Client, seen *seen
 	return out, nil
 }
 
-// issueEvent projects an issue document to a normalized event.
-func issueEvent(kind EventKind, is map[string]any) inboundEvent {
+// readIssueDescription fetches the text of an issue's description for the event
+// being built. The description is not text on the issue document: it is a
+// reference to a collaborator document, so it has to be fetched here, at the
+// event. A read that fails degrades to none: the event is still emitted, because
+// a notification is never dropped for a missing description, and a description
+// must never fail a poll or hold the watermark back.
+//
+// The failure is logged because it is otherwise permanent and silent: Body is
+// baked into the thought at enqueue time and the event is marked seen, so an
+// auth failure, an instance with no COLLABORATOR_URL, or a collaborator outage
+// would degrade every issue thought to a body-less context with nothing to show
+// for it.
+func (c *Connector) readIssueDescription(ctx context.Context, deps connector.Deps, cl *Client, sub Subscription, identifier string, is map[string]any) string {
+	body, err := cl.readDescription(ctx, is)
+	if err != nil && deps.Log != nil {
+		deps.Log.Warn("huly: issue description unavailable; the event is emitted without it",
+			"subscription", sub.Name, "issue", identifier, "err", err.Error())
+	}
+	return body
+}
+
+// issueEvent projects an issue document to a normalized event. body is the
+// issue's description text, fetched by the caller because a description does
+// not live on the issue document — it is a reference to a collaborator
+// document.
+func issueEvent(kind EventKind, is map[string]any, body string) inboundEvent {
 	ev := inboundEvent{
 		Kind:       kind,
 		ID:         stringField(is, "_id"),
@@ -407,6 +447,7 @@ func issueEvent(kind EventKind, is map[string]any) inboundEvent {
 		Title:      stringField(is, "title"),
 		Status:     stringField(is, "status"),
 		Priority:   issuePriorityName(is),
+		Body:       body,
 	}
 	if kind == EventIssueStatusChanged {
 		// Two different status changes on one issue are two events.
