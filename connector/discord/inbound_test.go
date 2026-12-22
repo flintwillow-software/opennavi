@@ -363,7 +363,10 @@ func gatewayTestConnector(t *testing.T, gw *fakeGateway, subs ...Subscription) (
 // enough.
 func waitFor(t *testing.T, what string, ok func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
+	// Generous: a previous cut used 3s and the persisted-seen-set test timed
+	// out on a loaded CI runner (TestDiscordGatewaySuppressesAReplayedMessage-
+	// AcrossAStateStore, ~once per few runs) while passing locally 8/8.
+	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		if ok() {
 			return
