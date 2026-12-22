@@ -124,6 +124,33 @@ type Connector struct {
 	// Only SUCCESSES are stored: a transient REST failure is retried by the
 	// next message instead of being pinned for the connector's lifetime.
 	chanCache map[string]ChannelInfo
+
+	// healthMu guards healthReason, the connector's self-reported degraded
+	// state for the navi's start-time health view (ADR 0054 decision 7).
+	healthMu     sync.Mutex
+	healthReason string
+}
+
+// setHealthReason records the connector's current degraded reason ("" = healthy).
+// Called at Start and by the gateway loop; read by HealthReason for the navi's
+// start-time health view (ADR 0054 decision 7).
+func (c *Connector) setHealthReason(reason string) {
+	c.healthMu.Lock()
+	c.healthReason = reason
+	c.healthMu.Unlock()
+}
+
+// HealthReason reports the connector's degraded state to the navi's connector
+// health view (ADR 0054 decision 7, the SDK's optional healthSelfReporter
+// capability): a non-empty string means the connector started but its runtime
+// capability is not fully available, and the health view shows it as a failed
+// door naming this reason. Empty means healthy. A refused credential is the
+// motivating case — the loop is inert and the navi still runs (ADR 0020
+// decision 7).
+func (c *Connector) HealthReason() string {
+	c.healthMu.Lock()
+	defer c.healthMu.Unlock()
+	return c.healthReason
 }
 
 // resolveChannelCached answers what a channel id is, memoising the answer by

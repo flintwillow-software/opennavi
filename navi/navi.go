@@ -975,7 +975,16 @@ func (n *Navi) serve(ctx context.Context) error {
 			health = append(health, ConnectorHealth{Name: name, State: ConnectorFailed, Addr: addr, Reason: err.Error()})
 			continue
 		}
-		health = append(health, ConnectorHealth{Name: name, State: ConnectorOK, Addr: addr})
+		if reason := selfReportedReason(c); reason != "" {
+			// Start succeeded but the component reports itself degraded (ADR 0054
+			// decision 7; ADR 0020 decision 7): the connector is running, and its
+			// health view names why the capability is not fully available. It is
+			// still started and still stops on shutdown.
+			n.log.Warn("connector reports degraded; continuing", "connector", name, "reason", reason)
+			health = append(health, ConnectorHealth{Name: name, State: ConnectorFailed, Addr: addr, Reason: reason})
+		} else {
+			health = append(health, ConnectorHealth{Name: name, State: ConnectorOK, Addr: addr})
+		}
 		c := c
 		started = append(started, func() {
 			if err := c.Stop(); err != nil {
