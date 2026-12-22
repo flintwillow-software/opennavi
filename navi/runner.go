@@ -516,7 +516,16 @@ func (n *Navi) runOne(ctx context.Context, t *thought.Thought) {
 		// conversation either auto-continues to pending when input
 		// arrived mid-turn or rests in awaiting_input with no slot held.
 		if cerr := n.Thoughts.EndTurn(t.ID, t.Result); cerr != nil {
-			n.log.Error("record thought turn end", "thought", t.ID, "err", cerr)
+			// A thought that parked itself mid-run (the shelve idiom)
+			// is no longer running when its turn ends, so EndTurn
+			// legitimately misses it. That is a normal path, not a
+			// persistence failure — log it at Debug; anything else
+			// stays an Error.
+			if errors.Is(cerr, thought.ErrThoughtNotFound) {
+				n.log.Debug("record thought turn end: thought already left running", "thought", t.ID, "err", cerr)
+			} else {
+				n.log.Error("record thought turn end", "thought", t.ID, "err", cerr)
+			}
 		}
 		return
 	}
