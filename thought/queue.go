@@ -42,8 +42,9 @@ type Slot struct {
 // a statement about urgency ordering — ADR 0035 removed the fixed
 // preemption threshold in favour of strictly-higher-wins, and the two must
 // not be re-linked. Reserved slots are a scarce-capacity reservation; the
-// scheduler orders work by (priority, created_at) and preempts by the
-// strictly-lower rule regardless of this band.
+// scheduler orders work by derived rank (urgency asc, then chain bonus asc,
+// then arrival asc, then id asc; ADR 0055) and preempts by the strictly-lower
+// rule regardless of this band.
 const reservedSlotBand = 3
 
 // Config configures a Queue.
@@ -326,13 +327,14 @@ func lineageRoot(t *Thought) string {
 // that can be lost.
 //
 // The chain bonus is the whole rebalance: a pending thought whose lineage root
-// has a member running or paused — a chain that is half-done — is ranked ahead
-// of a fresh peer at the same urgency. Everything else is ADR 0035's ordering
+// has any live member — the running or paused root itself counts (`live` is
+// keyed by root), as does a sibling — is ranked ahead of a fresh peer at the
+// same urgency. Everything else is ADR 0035's ordering
 // (urgency, then arrival).
 func (q *Queue) rebalanceLocked() {
 	// live counts members in a live state per lineage root. A pending thought
-	// is never counted, so a non-zero count for its root means a SIBLING is
-	// running or paused.
+	// is never counted, so a non-zero count for its root means a live member of
+	// that lineage — the root itself or a sibling — is running or paused.
 	live := make(map[string]int, len(q.running)+len(q.paused))
 	for _, t := range q.running {
 		// A cancelled thought is kept in q.running (terminal, for inspection) but
@@ -1285,8 +1287,9 @@ func (q *Queue) EndTurn(id string, result string) error {
 // It validates that the thought is in awaiting_input (a lifecycle error naming
 // the state otherwise), appends msg to Context on the existing newline
 // boundary, transitions the thought to pending at its own priority — ordered by
-// the existing (priority, created_at) comparator, so the conversation keeps its
-// arrival position within its band — dirty-marks it, and emits the wake
+// the derived-rank comparator (urgency asc, then chain bonus asc, then arrival
+// asc, then id asc; ADR 0055), so the conversation keeps its arrival position
+// within its band — dirty-marks it, and emits the wake
 // (EventResumed) plus the delivery ack (EventMessageRouted) so observers wake
 // a worker and portals see the delivery. There is no priority parameter in v1.
 func (q *Queue) Respond(id, msg string) error {

@@ -77,7 +77,7 @@ lineage's liveness, so removing it cannot leave a sibling's rank stale. Option
 (a) of the PR #554 review, no code change; all three terminal paths are pinned by
 `TestTerminalPathReranksTheSurvivingSiblings`, whose `Cancel` case pauses the root
 first because `Cancel` refuses a running thought.
-comparator reads the rank map directly and `rebalanceLocked()` runs first in
+The comparator reads the rank map directly and `rebalanceLocked()` runs first in
 the same function, so an entry absent from the map is unreachable.
 
 **The adoption pass re-ranks once, at the end.** Adopting an externally
