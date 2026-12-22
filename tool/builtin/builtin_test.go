@@ -207,6 +207,30 @@ func TestShellExecTimeout(t *testing.T) {
 	}
 }
 
+// TestShellExecTimeoutKillsTheWholeProcessGroup pins NAVI-728: exec.CommandContext
+// kills only the direct child (the shell); a child it spawned keeps the output
+// pipe open, so CombinedOutput blocks until that child exits on its own — the
+// timeout does not actually free the worker slot. `sleep 30 & wait` keeps the
+// shell as the direct child with the sleep holding the pipe; the handler's
+// timeout now kills the whole process group, so a 1s timeout returns promptly.
+func TestShellExecTimeoutKillsTheWholeProcessGroup(t *testing.T) {
+	if testing.Short() {
+		t.Skip("timing test")
+	}
+	_, handler := makeShellExec(t.TempDir())
+	start := time.Now()
+	out, err := handler(map[string]any{"command": "sleep 30 & wait", "timeout_seconds": float64(1)})
+	if err == nil {
+		t.Fatal("expected timeout error")
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("handler took %s after a 1s timeout — a child process survived the kill and held the output pipe", elapsed)
+	}
+	if !strings.Contains(out, "timed out") {
+		t.Fatalf("output = %q, want timeout note", out)
+	}
+}
+
 func TestShellExecTimeoutCapped(t *testing.T) {
 	dir := t.TempDir()
 	_, handler := makeShellExec(dir)
