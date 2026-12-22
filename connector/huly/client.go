@@ -31,6 +31,18 @@ type Client struct {
 	cfg  Config
 	http *http.Client
 
+	// selfStatus remembers the statuses this client wrote, so the inbound poll
+	// can tell the echo of the navi's own write from a change someone else
+	// made (NAVI-692). It is nil when the client has no inbound half, and the
+	// helpers tolerate that.
+	selfStatus *seenStore
+
+	// selfWindow is how long a recorded self-write stays eligible for
+	// suppression: at least a poll interval, so the echo that lands on the next
+	// poll is caught, and wide enough that a poll running late still is
+	// (NAVI-692).
+	selfWindow time.Duration
+
 	mu   sync.Mutex
 	sess *session
 }
@@ -70,6 +82,28 @@ func newClient(cfg Config) *Client {
 		hc = &http.Client{Timeout: defaultTimeout}
 	}
 	return &Client{cfg: cfg, http: hc}
+}
+
+// recordSelfStatus notes that this client just wrote status on the issue, so
+// the inbound poll can recognise that change coming back as its own echo and
+// not enqueue a thought for it (NAVI-692). It is a no-op on a client with no
+// inbound half.
+func (c *Client) recordSelfStatus(issueID, status string, at time.Time) {
+	if c.selfStatus == nil {
+		return
+	}
+	c.selfStatus.recordSelfStatus(issueID, status, at, c.selfWindow)
+}
+
+// takeSelfStatus consumes a pending self-write when the poll sees exactly
+// that status on exactly that issue, and reports whether it matched. The
+// record is consumed once: a later real change to the same status is not
+// suppressed by a stale record (NAVI-692).
+func (c *Client) takeSelfStatus(issueID, status string, now time.Time) bool {
+	if c.selfStatus == nil {
+		return false
+	}
+	return c.selfStatus.takeSelfStatus(issueID, status, now, c.selfWindow)
 }
 
 func defaultEnv(name string) string        { return os.Getenv(name) }

@@ -1,0 +1,98 @@
+---
+status: proposed
+date: '2026-12-22'
+supersedes: []
+amends:
+  - ./0023-connector-inbound-subscriptions-and-transport.md
+tags:
+  - adr
+  - connector
+  - huly
+  - inbound
+  - idempotency
+---
+
+# 0055 — Self-writes are not inbound events
+
+## Context
+
+[ADR 0023](./0023-connector-inbound-subscriptions-and-transport.md) fixed the shape of
+inbound subscriptions: a connector polls or receives provider events, and each event
+becomes a thought. Its decision 5, *Idempotency is explicit and persisted*, requires
+that a redelivered event must not spawn a second thought, and the connector dedupes on
+the provider's event identity with a persisted seen-set.
+
+The Huly connector's inbound subscription watches issue status. The navi also *writes*
+Huly status through its own egress tools: `issueUpdate` in `connector/huly/issue_tools.go`
+moves an issue to `In Progress`, `Ready for Review`, and so on. The next poll then observes
+that change and reports it as a fresh `issue_status_changed` event, so the navi is handed a
+notification about its own action and enqueues a thought for it.
+
+Decision 5 cannot catch this. The event is not a provider redelivery of an event we have
+already seen: the change is real, and the provider's event identity for it is new. What the
+navi is seeing is its own write coming back around, not the provider re-sending someone
+else's.
+
+## Decision
+
+The navi's own status write is not a provider event at all, and it is recorded as such
+rather than deduped after the fact.
+
+1. When an egress tool moves an issue's status, the connector records a self-write job
+   (`recordSelfStatus`) for that exact issue and status.
+2. The next poll consumes that job once (`takeSelfStatus`) instead of appending an
+   `issue_status_changed` event: exact issue and status match, within a window of
+   `max(2*pollInterval, 5m)`.
+3. Consumption is once. A later real change to the same status is still delivered, because
+   the record is deleted on consumption rather than merely age-expired.
+4. The record is persisted in the `huly_self_status_written` table, created in
+   `newSeenStore` beside `huly_seen_events` and `huly_poll_watermark`, so a restart does not
+   replay the echo.
+5. The connector holds the store (`Connector.seen`, `Connector.pollInterval`) so the egress
+   tools and the poll goroutine share one instance; `connector.Live[C]` is given
+   `selfStatus` and `selfWindow` inside the existing `Get()` guard in `startInbound`.
+
+This **amends ADR 0023 decision 5**. Decision 5's rule stands for provider redelivery; it
+is extended here with the case decision 5 does not cover, the navi's own action observed by
+itself, which no event-identity dedupe can see.
+
+## Consequences
+
+- The navi's own status write no longer produces a thought. The `Ready for Review` write
+  that a delivery stage makes stops arriving back on the queue as work.
+- The connector gains one small table and a bounded time window. A status change nobody
+  suppressed still becomes an event, so a third party moving the issue is unaffected.
+- Because consumption is once, a status flip and flip-back inside the window is delivered
+  only once. That is the intended reading: the navi acted, and it does not need to hear
+  about its own action twice.
+- The window is derived from the poll interval (`max(2*pollInterval, 5m)`), so a slow poll
+  does not leave the echo outside the window it is meant to cover.
+
+## Alternatives considered
+
+1. **Suppress any status change for N minutes after our own write.** Rejected: it also
+   suppresses a genuine change made by someone else in that window, which is exactly the
+   event the subscription exists to deliver.
+2. **Hold the poll baseline without advancing it past our write.** Rejected: the echo then
+   reappears on every subsequent poll, so the suppression never terminates.
+3. **A prompt-level instruction not to act on the navi's own status writes.** Rejected: the
+   same class of problem as asking the model to choose its own audience — the suppression
+   belongs in the connector, where the write is known, not in the model's judgement.
+4. **Keep the self-write set in RAM only.** Rejected: a restart replays the echo, which is
+   precisely the reason ADR 0023 decision 5 persists its seen-set.
+
+## Open questions
+
+1. The window assumes one writer. If two navis or two connector instances write the same
+   issue, the window is shared state between them; whether that should be a per-instance
+   or per-issue window is not settled.
+2. The window is currently derived from the poll interval. Should it be configurable, and
+   if so, per connector or per subscription?
+
+## Related
+
+- [ADR 0023 — Connector inbound subscriptions and transport](./0023-connector-inbound-subscriptions-and-transport.md)
+  (decision 5, amended here).
+- NAVI-692 — the defect this records.
+- NAVI-382 — duplicate-check suppression, the same class of problem named by ADR 0023
+  decision 5.

@@ -1111,3 +1111,179 @@ func TestInboundCommentOnlySubscriptionFetchesNoDescription(t *testing.T) {
 		t.Errorf("collaborator calls = %v, want none for a comment-only subscription", calls)
 	}
 }
+
+// addDoneStatus gives the fake the status a test is about to write: the fake's
+// project has only Backlog and In Progress, and issueUpdate resolves a status
+// name against that list.
+func addDoneStatus(f *fakeHuly) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.statuses = append(f.statuses, map[string]any{
+		"_id": "tracker:status:Done", "name": "Done", "category": "task:statusCategory:Completed",
+	})
+}
+
+// setFakeIssueStatus moves the fake's issue to a status the way the server would
+// apply a transaction. serveTx only records transactions, it does not apply
+// them, so a test that follows an egress write must mutate the document itself.
+func setFakeIssueStatus(f *fakeHuly, status string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.issues[0]["status"] = status
+}
+
+// statusChangeThoughts counts the queued thoughts that were a status change.
+func statusChangeThoughts(ts *fakeTS) int {
+	n := 0
+	for _, got := range ts.GetThoughts() {
+		if got.Metadata["event"] == string(EventIssueStatusChanged) {
+			n++
+		}
+	}
+	return n
+}
+
+// TestInboundSuppressesOwnStatusWriteEcho is NAVI-692's acceptance case: a
+// status the navi wrote through its own egress tool must not come back as a
+// thought. The write is recorded, the next poll reports exactly that status, and
+// no status-change thought is enqueued for it.
+func TestInboundSuppressesOwnStatusWriteEcho(t *testing.T) {
+	f := newFakeHuly(t)
+	ts := &fakeTS{}
+	c := inboundClient(t, f, Config{Subscriptions: []Subscription{{
+		Name: "s", Project: "NAVI",
+		Events: []EventKind{EventIssueAssigned, EventIssueStatusChanged},
+	}}})
+	seen, err := newSeenStore(nil)
+	if err != nil {
+		t.Fatalf("newSeenStore: %v", err)
+	}
+	// The tools and the poll must share the store, which is what Start does.
+	c.seen = seen
+	c.pollInterval = time.Hour
+	cl, err := c.live.Get()
+	if err != nil {
+		t.Fatalf("live client: %v", err)
+	}
+	cl.selfStatus = seen
+	cl.selfWindow = selfStatusWindow(time.Hour)
+
+	pollOnceNow(t, c, ts, seen, time.Hour) // assignment baseline
+	if ts.count() != 1 {
+		t.Fatalf("baseline enqueued %d thoughts, want 1", ts.count())
+	}
+
+	addDoneStatus(f)
+	if _, err := cl.issueUpdate(context.Background(), map[string]any{
+		"issue": "NAVI-408", "status": "Done",
+	}); err != nil {
+		t.Fatalf("issueUpdate: %v", err)
+	}
+	setFakeIssueStatus(f, "tracker:status:Done")
+	pollOnceNow(t, c, ts, seen, time.Hour)
+
+	if got := ts.count(); got != 1 {
+		t.Fatalf("enqueued %d thoughts, want 1: the navi's own status write came back as a thought", got)
+	}
+	if got := statusChangeThoughts(ts); got != 0 {
+		t.Fatalf("enqueued %d status-change thoughts, want 0", got)
+	}
+}
+
+// TestInboundSuppressesOwnEchoOnlyOnce is NAVI-692's consume-once regression: the
+// record explains one poll. A later real change to the same issue, even one that
+// returns to the status the navi wrote, still enqueues its thought.
+func TestInboundSuppressesOwnEchoOnlyOnce(t *testing.T) {
+	f := newFakeHuly(t)
+	ts := &fakeTS{}
+	c := inboundClient(t, f, Config{Subscriptions: []Subscription{{
+		Name: "s", Project: "NAVI",
+		Events: []EventKind{EventIssueAssigned, EventIssueStatusChanged},
+	}}})
+	seen, _ := newSeenStore(nil)
+	c.seen = seen
+	c.pollInterval = time.Hour
+	cl, _ := c.live.Get()
+	cl.selfStatus = seen
+	cl.selfWindow = selfStatusWindow(time.Hour)
+
+	pollOnceNow(t, c, ts, seen, time.Hour) // assignment baseline
+
+	addDoneStatus(f)
+	if _, err := cl.issueUpdate(context.Background(), map[string]any{
+		"issue": "NAVI-408", "status": "Done",
+	}); err != nil {
+		t.Fatalf("issueUpdate: %v", err)
+	}
+	setFakeIssueStatus(f, "tracker:status:Done")
+	pollOnceNow(t, c, ts, seen, time.Hour) // the echo: suppressed
+	if got := ts.count(); got != 1 {
+		t.Fatalf("the own-write poll enqueued %d thoughts, want 1", got)
+	}
+
+	// A real change on the same issue afterwards is someone else's and must emit.
+	setFakeIssueStatus(f, "tracker:status:InProgress")
+	pollOnceNow(t, c, ts, seen, time.Hour)
+	if got := ts.count(); got != 2 {
+		t.Fatalf("enqueued %d thoughts, want 2: a real change after a suppressed echo was dropped", got)
+	}
+
+	// And back to the status the navi wrote: the record was consumed, so this is
+	// a new change, not a second echo.
+	setFakeIssueStatus(f, "tracker:status:Done")
+	pollOnceNow(t, c, ts, seen, time.Hour)
+	if got := ts.count(); got != 3 {
+		t.Fatalf("enqueued %d thoughts, want 3: the consumed self-write suppressed a later real change", got)
+	}
+	if got := statusChangeThoughts(ts); got != 2 {
+		t.Fatalf("enqueued %d status-change thoughts, want 2", got)
+	}
+}
+
+// TestInboundSelfStatusPersistsAcrossRestart pins the persisted half of the
+// suppression: the record lives in the seen store's database, so a poll running
+// under a fresh store still recognizes the write as the navi's own.
+func TestInboundSelfStatusPersistsAcrossRestart(t *testing.T) {
+	f := newFakeHuly(t)
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	db.SetMaxOpenConns(1)
+	defer db.Close()
+
+	ts := &fakeTS{}
+	c := inboundClient(t, f, Config{Subscriptions: []Subscription{{
+		Name: "s", Project: "NAVI",
+		Events: []EventKind{EventIssueAssigned, EventIssueStatusChanged},
+	}}})
+	seen1, err := newSeenStore(db)
+	if err != nil {
+		t.Fatalf("newSeenStore: %v", err)
+	}
+	cl, _ := c.live.Get()
+	cl.selfStatus = seen1
+	cl.selfWindow = selfStatusWindow(time.Hour)
+	pollOnceNow(t, c, ts, seen1, time.Hour) // assignment baseline
+
+	addDoneStatus(f)
+	if _, err := cl.issueUpdate(context.Background(), map[string]any{
+		"issue": "NAVI-408", "status": "Done",
+	}); err != nil {
+		t.Fatalf("issueUpdate: %v", err)
+	}
+
+	// A fresh store over the same database stands in for a restart, and the new
+	// client's suppression reads the record the old one wrote.
+	seen2, _ := newSeenStore(db)
+	cl2 := newClient(c.cfg)
+	cl2.selfStatus = seen2
+	cl2.selfWindow = selfStatusWindow(time.Hour)
+	c.live.Set(cl2)
+	setFakeIssueStatus(f, "tracker:status:Done")
+	pollOnceNow(t, c, ts, seen2, time.Hour)
+
+	if got := statusChangeThoughts(ts); got != 0 {
+		t.Fatalf("after a restart the recorded write came back as %d thoughts, want 0", got)
+	}
+}

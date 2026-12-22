@@ -85,6 +85,14 @@ type Connector struct {
 	// now overrides the poll clock (tests). Nil = time.Now.
 	now func() time.Time
 
+	// seen is the inbound seen store, held here so the egress tools can record
+	// what they wrote and the poll can drop the echo (NAVI-692). Nil before
+	// Start.
+	seen *seenStore
+	// pollInterval is the effective poll interval, used to size the self-write
+	// suppression window.
+	pollInterval time.Duration
+
 	// pollCancel / pollWG control the inbound poll loop.
 	pollCancel context.CancelFunc
 	pollWG     sync.WaitGroup
