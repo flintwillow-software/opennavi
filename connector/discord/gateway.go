@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/rand"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
@@ -123,6 +124,11 @@ type GatewayConfig struct {
 	// Dial opens the socket. Nil = the gorilla/websocket implementation. It is
 	// the seam that lets the loop be tested without a socket at all.
 	Dial gatewayDialer
+	// ResolveChannel answers what a channel id actually is. The gateway
+	// frames say nothing about it: MESSAGE_CREATE carries no thread_id and no
+	// parent_id, so thread identity has to be ASKED FOR. Nil = the REST-backed
+	// default (GET /channels/{id}), built by startGateway.
+	ResolveChannel func(ctx context.Context, channelID string) (ChannelInfo, error)
 	// BackoffMin/BackoffMax bound the reconnect backoff. Zero = the defaults.
 	BackoffMin time.Duration
 	BackoffMax time.Duration
@@ -277,6 +283,22 @@ type gatewayMessage struct {
 	MentionEveryone bool `json:"mention_everyone"`
 }
 
+// ChannelInfo is the part of Discord's channel object that decides whether a
+// message arrived in a thread. It is the answer to ResolveChannel.
+type ChannelInfo struct {
+	// Type is the channel type. Discord sends 10, 11 and 12 for
+	// GUILD_NEWS_THREAD, GUILD_PUBLIC_THREAD and GUILD_PRIVATE_THREAD.
+	Type int `json:"type"`
+	// ParentID is the channel a thread hangs off; empty outside a thread.
+	ParentID string `json:"parent_id"`
+}
+
+// isThread reports whether the channel is a Discord thread, the only shape
+// whose conversation is carried under a parent channel.
+func (ci ChannelInfo) isThread() bool {
+	return ci.Type == 10 || ci.Type == 11 || ci.Type == 12
+}
+
 // startGateway validates the declarations and starts the single loop
 // goroutine. It fails Start for the two composition errors that are the
 // navi's to fix (an invalid declaration, and declared subscriptions with no
@@ -301,6 +323,9 @@ func (c *Connector) startGateway(ctx context.Context, deps connector.Deps, seen 
 		}
 		return nil
 	}
+	// The default channel resolver is the REST client just proven to have a
+	// usable credential.
+	c.gatewayClient = cl
 	gwCtx, cancel := context.WithCancel(ctx)
 	c.gwCancel = cancel
 	c.gwWG.Add(1)
@@ -496,7 +521,7 @@ func (c *Connector) gatewaySession(ctx context.Context, deps connector.Deps, see
 				// good; the session is HEALTHY even if it later drops.
 				healthy = true
 			case "MESSAGE_CREATE":
-				c.dispatch(deps, seen, botID, p.D)
+				c.dispatch(ctx, deps, seen, botID, p.D)
 			}
 		case opHeartbeat:
 			// The server asked for an immediate beat.
@@ -534,7 +559,7 @@ func (c *Connector) gatewayHeartbeat(ctx context.Context, write func(any) error,
 // dispatch routes one MESSAGE_CREATE through the declared subscriptions. A
 // message no declaration covers is dropped: the runtime may narrow the
 // declared set, never add to it (ADR 0054 d5).
-func (c *Connector) dispatch(deps connector.Deps, seen *seenStore, botID string, raw json.RawMessage) {
+func (c *Connector) dispatch(ctx context.Context, deps connector.Deps, seen *seenStore, botID string, raw json.RawMessage) {
 	var m gatewayMessage
 	if err := json.Unmarshal(raw, &m); err != nil {
 		if deps.Log != nil {
@@ -561,24 +586,67 @@ func (c *Connector) dispatch(deps connector.Deps, seen *seenStore, botID string,
 			mentioned = true
 		}
 	}
+	// The frame does not say whether this is a thread: MESSAGE_CREATE has no
+	// thread_id and no parent_id field, so m.ChannelID is the message's
+	// channel and nothing more. Ask the channel itself. This FAILS SOFT — an
+	// unresolvable channel is treated as a non-thread channel rather than
+	// dropped, because a message the gateway delivered is real work and
+	// losing it to a REST hiccup would be worse than a lost parent hint.
+	parent := ""
+	if info, err := c.resolveChannelCached(ctx, m.ChannelID); err != nil {
+		if deps.Log != nil {
+			deps.Log.Warn("discord gateway: could not resolve a channel; treating the message as a non-thread message", "channel", m.ChannelID, "err", err)
+		}
+	} else if info.isThread() {
+		parent = info.ParentID
+	}
 	ev := inboundEvent{
-		ID:        m.ID,
-		Guild:     m.GuildID,
-		Channel:   m.ChannelID,
-		Author:    m.Author.Username,
-		AuthorID:  m.Author.ID,
-		Content:   m.Content,
-		Mentioned: mentioned,
+		ID:            m.ID,
+		Guild:         m.GuildID,
+		Channel:       m.ChannelID,
+		ParentChannel: parent,
+		ThreadID:      m.ChannelID,
+		Author:        m.Author.Username,
+		AuthorID:      m.Author.ID,
+		Content:       m.Content,
+		Mentioned:     mentioned,
 	}
 	now := c.clock()
 	for _, sub := range c.cfg.Subscriptions {
-		if !sub.declares(EventMessageCreate) || !sub.covers(ev.Guild, ev.Channel) {
+		if !sub.declares(EventMessageCreate) {
+			continue
+		}
+		// ADR 0054 d5 with threads: a declaration naming the PARENT channel
+		// reaches the threads under it, so a thread the bot did not start can
+		// still be covered without declaring each new thread id. A thread id
+		// declared directly is matched by covers() on the event's own
+		// channel. A parent channel that is NOT declared is still a drop.
+		covered := sub.covers(ev.Guild, ev.Channel)
+		if !covered && ev.ParentChannel != "" {
+			covered = sub.covers(ev.Guild, ev.ParentChannel)
+		}
+		if !covered {
 			continue
 		}
 		if sub.MentionOnly && !ev.Mentioned {
 			continue
 		}
 		if seen != nil && seen.has(sub.Name, ev.ID) {
+			continue
+		}
+		// /end is the conversation's own terminator, recognised as MESSAGE
+		// CONTENT rather than as an application command: the webhook's decoded
+		// envelope carries no `data`, so a slash command would need a second
+		// decode (ADR 0054 decision 6). It is tested AFTER coverage and AFTER
+		// MentionOnly, so a MentionOnly subscription requires the ending message
+		// to address the bot like any other message — the subscription's
+		// declared reach is the whole authorisation. The event is marked seen so
+		// a redelivery is not re-handled.
+		if strings.TrimSpace(ev.Content) == "/end" {
+			c.handleEnd(deps, sub.Name, ev, now)
+			if seen != nil {
+				seen.mark(sub.Name, ev.ID, now)
+			}
 			continue
 		}
 		err := c.enqueueEvent(deps, sub, EventMessageCreate, ev, now)
@@ -643,4 +711,73 @@ func (c *Connector) gatewayBackoff() (time.Duration, time.Duration) {
 		max = min
 	}
 	return min, max
+}
+
+// terminalThoughtStatus reports whether a thought lifecycle status means the
+// thought is over. pending, running, paused and awaiting_input are all LIVE:
+// treating any of them as terminal is exactly the bug blocker 5 names.
+func terminalThoughtStatus(s thought.ThoughtStatus) bool {
+	switch s {
+	case thought.ThoughtComplete, thought.ThoughtFailed, thought.ThoughtCancelled:
+		return true
+	}
+	return false
+}
+
+// handleEnd terminates the conversation a thread was carrying. The thought is
+// closed through CloseAwaiting — the queue's own door, the same one a human's
+// /end reaches — and the thread row is marked closed only once the close has
+// succeeded: marking it first would forget the conversation if the close
+// failed, and the next message would open a second one beside a live thought.
+//
+// A thread with no open conversation, or a second /end in the same thread, is
+// refused and logged. dispatch is void, so there is nowhere to return it to.
+// Only a TERMINAL thought counts as already over. A row naming a live thought
+// that is merely not awaiting input — pending, running, paused — is NOT closed:
+// CloseAwaiting then fails with ErrInvalidTransition, the row stays OPEN, and
+// the conversation is still reachable by the next message.
+func (c *Connector) handleEnd(deps connector.Deps, sub string, ev inboundEvent, now time.Time) {
+	row, ok := c.threads.threadThought(sub, ev.Guild, ev.ParentChannel, ev.ThreadID)
+	if !ok || row.Status != threadOpen || row.ThoughtID == "" {
+		if deps.Log != nil {
+			deps.Log.Warn("discord: /end in a thread with no open conversation", "guild", ev.Guild, "channel", ev.Channel, "thread", ev.ThreadID)
+		}
+		return
+	}
+	if t, err := deps.ThoughtSystem.GetThought(row.ThoughtID); err == nil && t != nil && terminalThoughtStatus(t.Status) {
+		// The conversation already ended elsewhere and the row is stale: close
+		// it so the next message in this thread opens a fresh conversation.
+		if deps.Log != nil {
+			deps.Log.Warn("discord: /end on a conversation that already ended", "thought_id", row.ThoughtID)
+		}
+		c.threads.closeThreadThought(sub, ev.Guild, ev.ParentChannel, ev.ThreadID, now)
+		return
+	}
+	closer, ok := deps.ThoughtSystem.(awaitingCloser)
+	if !ok {
+		if deps.Log != nil {
+			deps.Log.Warn("discord: thought system cannot close an awaiting thought; /end ignored", "thought_id", row.ThoughtID)
+		}
+		return
+	}
+	if err := closer.CloseAwaiting(row.ThoughtID, "discord"); err != nil {
+		// ErrInvalidTransition means the thought left awaiting_input since the
+		// row was read (it completed, failed or was cancelled by the runtime
+		// rather than this /end): the conversation is over, so the row is
+		// closed and the next message opens a fresh one — otherwise the thread
+		// wedges on a row pointing at a thought that can never be closed again.
+		// Any other error leaves the row open so the /end can be retried.
+		if errors.Is(err, thought.ErrInvalidTransition) {
+			if deps.Log != nil {
+				deps.Log.Warn("discord: /end on a conversation that already left awaiting_input", "thought_id", row.ThoughtID, "err", err)
+			}
+			c.threads.closeThreadThought(sub, ev.Guild, ev.ParentChannel, ev.ThreadID, now)
+			return
+		}
+		if deps.Log != nil {
+			deps.Log.Warn("discord: /end could not close the conversation", "thought_id", row.ThoughtID, "err", err)
+		}
+		return
+	}
+	c.threads.closeThreadThought(sub, ev.Guild, ev.ParentChannel, ev.ThreadID, now)
 }

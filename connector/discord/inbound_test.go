@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -27,6 +28,55 @@ type fakeTS struct {
 	queued   []*thought.Thought
 	attempts map[string]int // enqueue attempts per thought id
 	failFor  map[string]int // outstanding forced failures per thought id
+
+	// thoughts is the settable view GetThought serves, so a test can hand the
+	// connector a REAL thought in a chosen lifecycle state (an awaiting_input
+	// conversation, a running one) instead of always getting not-found.
+	thoughts map[string]*thought.Thought
+	// The recorders below capture the conversation path: Respond is what a
+	// later message of a thread becomes when its thought is awaiting input,
+	// RouteMessage is what it becomes in any other live state, and
+	// CloseAwaiting is what /end reaches. cancelCalls counts Cancel, so a test
+	// can assert that ending a conversation is NOT a cancellation.
+	responded     []recordedMessage
+	routed        []recordedMessage
+	closeAwaiting []recordedClose
+	cancelCalls   int
+}
+
+// recordedMessage is one Respond or RouteMessage delivery.
+type recordedMessage struct{ id, msg string }
+
+// recordedClose is one CloseAwaiting call.
+type recordedClose struct{ id, source string }
+
+// setThought installs (or replaces) the thought GetThought will serve.
+func (f *fakeTS) setThought(t *thought.Thought) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.thoughts == nil {
+		f.thoughts = make(map[string]*thought.Thought)
+	}
+	f.thoughts[t.ID] = t
+}
+
+// responds and routes report how many deliveries of each kind were recorded.
+func (f *fakeTS) responds() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.responded)
+}
+
+func (f *fakeTS) routes() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.routed)
+}
+
+func (f *fakeTS) closes() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.closeAwaiting)
 }
 
 // errFakeEnqueue is the error a forced enqueue failure returns. It is not a
@@ -65,15 +115,42 @@ func (f *fakeTS) enqueueAttempts(id string) int {
 	defer f.mu.Unlock()
 	return f.attempts[id]
 }
-func (f *fakeTS) RouteMessage(id, text string) error     { return nil }
-func (f *fakeTS) Pause(id string) error                  { return nil }
-func (f *fakeTS) Resume(id string) error                 { return nil }
-func (f *fakeTS) Cancel(id string) error                 { return nil }
+func (f *fakeTS) RouteMessage(id, text string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.routed = append(f.routed, recordedMessage{id: id, msg: text})
+	return nil
+}
+func (f *fakeTS) Respond(id, text string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.responded = append(f.responded, recordedMessage{id: id, msg: text})
+	return nil
+}
+func (f *fakeTS) CloseAwaiting(id, source string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.closeAwaiting = append(f.closeAwaiting, recordedClose{id: id, source: source})
+	return nil
+}
+func (f *fakeTS) Pause(id string) error  { return nil }
+func (f *fakeTS) Resume(id string) error { return nil }
+func (f *fakeTS) Cancel(id string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cancelCalls++
+	return nil
+}
 func (f *fakeTS) BumpPriority(id string, prio int) error { return nil }
 func (f *fakeTS) Retry(id string) error                  { return nil }
 func (f *fakeTS) Complete(id, result string) error       { return nil }
 func (f *fakeTS) Fail(id, detail string) error           { return nil }
 func (f *fakeTS) GetThought(id string) (*thought.Thought, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if t, ok := f.thoughts[id]; ok {
+		return t, nil
+	}
 	return nil, thought.ErrThoughtNotFound
 }
 func (f *fakeTS) GetThoughts() []*thought.Thought {
@@ -192,6 +269,13 @@ func (f *fakeGateway) dialer() gatewayDialer {
 	}
 }
 
+// roomThreadID is the thought id the conversation wiring derives for a message
+// in guild g1 with no parent channel and no thread id — the shape of
+// frameMesg1/frameOther, and of the events the pre-thread tests build by hand.
+// It is computed rather than hardcoded so the test pins the RELATIONSHIP (a
+// redelivery collides; a message id is not an ingredient) instead of a digest.
+func roomThreadID() string { return threadThoughtID("room", "g1", "", "c1") }
+
 // ── fixtures ────────────────────────────────────────────────────────────
 
 // discordCredConfig is a Config whose credential resolves to a token, so the
@@ -204,11 +288,15 @@ func discordCredConfig() Config {
 }
 
 const (
-	frameHello  = `{"op":10,"d":{"heartbeat_interval":250}}`
-	frameReady  = `{"op":0,"t":"READY","d":{"user":{"id":"bot-1"}}}`
-	frameMesg1  = `{"op":0,"t":"MESSAGE_CREATE","d":{"id":"msg-1","channel_id":"c1","guild_id":"g1","content":"hi","author":{"id":"u1","username":"alice","bot":false}}}`
-	frameBotMsg = `{"op":0,"t":"MESSAGE_CREATE","d":{"id":"msg-bot","channel_id":"c1","guild_id":"g1","content":"beep","author":{"id":"b2","username":"helper","bot":true}}}`
-	frameOther  = `{"op":0,"t":"MESSAGE_CREATE","d":{"id":"msg-other","channel_id":"c9","guild_id":"g9","content":"elsewhere","author":{"id":"u2","username":"bob","bot":false}}}`
+	frameHello      = `{"op":10,"d":{"heartbeat_interval":250}}`
+	frameReady      = `{"op":0,"t":"READY","d":{"user":{"id":"bot-1"}}}`
+	frameMesg1      = `{"op":0,"t":"MESSAGE_CREATE","d":{"id":"msg-1","channel_id":"c1","guild_id":"g1","content":"hi","author":{"id":"u1","username":"alice","bot":false}}}`
+	frameBotMsg     = `{"op":0,"t":"MESSAGE_CREATE","d":{"id":"msg-bot","channel_id":"c1","guild_id":"g1","content":"beep","author":{"id":"b2","username":"helper","bot":true}}}`
+	frameOther      = `{"op":0,"t":"MESSAGE_CREATE","d":{"id":"msg-other","channel_id":"c9","guild_id":"g9","content":"elsewhere","author":{"id":"u2","username":"bob","bot":false}}}`
+	frameThreadMsg1 = `{"op":0,"t":"MESSAGE_CREATE","d":{"id":"msg-t1","channel_id":"t1","guild_id":"g1","content":"hi","author":{"id":"u1","username":"alice","bot":false}}}`
+	frameThreadMsg2 = `{"op":0,"t":"MESSAGE_CREATE","d":{"id":"msg-t2","channel_id":"t1","guild_id":"g1","content":"second message","author":{"id":"u1","username":"alice","bot":false}}}`
+	frameThreadEnd  = `{"op":0,"t":"MESSAGE_CREATE","d":{"id":"msg-t3","channel_id":"t1","guild_id":"g1","content":"/end","author":{"id":"u1","username":"alice","bot":false}}}`
+	frameThreadEnd2 = `{"op":0,"t":"MESSAGE_CREATE","d":{"id":"msg-t4","channel_id":"t1","guild_id":"g1","content":"/end","author":{"id":"u1","username":"alice","bot":false}}}`
 )
 
 // frameHelloLong is HELLO with a six-minute heartbeat interval, used ONLY by
@@ -223,13 +311,44 @@ func roomSubscription() Subscription {
 	return Subscription{Name: "room", Guilds: []string{"g1"}, Events: []EventKind{EventMessageCreate}}
 }
 
+// fakeResolver is a GatewayConfig.ResolveChannel with a scripted answer: t1 is
+// a public thread under c1, everything else is an ordinary channel. It records
+// every id it was asked about, so a test can pin the resolve-once cache.
+type fakeResolver struct {
+	mu    sync.Mutex
+	calls []string
+}
+
+func (f *fakeResolver) resolve(_ context.Context, id string) (ChannelInfo, error) {
+	f.mu.Lock()
+	f.calls = append(f.calls, id)
+	f.mu.Unlock()
+	if id == "t1" {
+		return ChannelInfo{Type: 11, ParentID: "c1"}, nil
+	}
+	return ChannelInfo{Type: 0}, nil
+}
+
+// resolved counts the resolutions of one channel id.
+func (f *fakeResolver) resolved(id string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, c := range f.calls {
+		if c == id {
+			n++
+		}
+	}
+	return n
+}
+
 // gatewayTestConnector starts a connector over a scripted gateway with the
 // given subscriptions, and returns the recording thought system.
 func gatewayTestConnector(t *testing.T, gw *fakeGateway, subs ...Subscription) (*Connector, *fakeTS) {
 	t.Helper()
 	cfg := discordCredConfig()
 	cfg.Subscriptions = subs
-	cfg.Gateway = GatewayConfig{Dial: gw.dialer(), BackoffMin: time.Millisecond, BackoffMax: 5 * time.Millisecond}
+	cfg.Gateway = GatewayConfig{Dial: gw.dialer(), BackoffMin: time.Millisecond, BackoffMax: 5 * time.Millisecond, ResolveChannel: (&fakeResolver{}).resolve}
 	ts := &fakeTS{}
 	c := New(cfg)
 	deps := connector.Deps{Log: discardLogger(), ThoughtSystem: ts}
@@ -263,8 +382,8 @@ func TestDiscordGatewayEnqueuesADeclaredMessage(t *testing.T) {
 	waitFor(t, "one enqueued thought", func() bool { return ts.count() == 1 })
 
 	got := ts.first()
-	if got.ID != "discord-room-msg-1" {
-		t.Errorf("thought id = %q, want %q", got.ID, "discord-room-msg-1")
+	if got.ID != roomThreadID() {
+		t.Errorf("thought id = %q, want %q", got.ID, roomThreadID())
 	}
 	if got.Status != thought.ThoughtPending {
 		t.Errorf("status = %q, want pending", got.Status)
@@ -333,7 +452,7 @@ func TestDiscordGatewaySuppressesAReplayedMessageAcrossAStateStore(t *testing.T)
 		return db
 	}
 	gwConfig := func(gw *fakeGateway) GatewayConfig {
-		return GatewayConfig{Dial: gw.dialer(), BackoffMin: time.Millisecond, BackoffMax: 5 * time.Millisecond}
+		return GatewayConfig{Dial: gw.dialer(), BackoffMin: time.Millisecond, BackoffMax: 5 * time.Millisecond, ResolveChannel: (&fakeResolver{}).resolve}
 	}
 
 	// ── first run: handle msg-1, so the mark is persisted ───────────────
@@ -395,6 +514,72 @@ func TestDiscordGatewaySuppressesAReplayedMessageAcrossAStateStore(t *testing.T)
 	time.Sleep(50 * time.Millisecond)
 	if n := ts2.count(); n != 0 {
 		t.Fatalf("the restarted connector enqueued %d thoughts, want 0 (a persisted mark must survive a restart)", n)
+	}
+}
+
+func TestDiscordThreadRestartRemembersTheConversation(t *testing.T) {
+	// The thread->thought mapping is persisted, not just the seen-set: a FRESH
+	// connector over the SAME database path must route into the SAME thought
+	// instead of opening a second conversation.
+	path := filepath.Join(t.TempDir(), "state.db")
+
+	open := func(what string) *sql.DB {
+		t.Helper()
+		db, err := sql.Open("sqlite", path)
+		if err != nil {
+			t.Fatalf("sql.Open (%s): %v", what, err)
+		}
+		return db
+	}
+	cfgFor := func(gw *fakeGateway) Config {
+		cfg := discordCredConfig()
+		cfg.Subscriptions = []Subscription{roomSubscription()}
+		cfg.Gateway = GatewayConfig{Dial: gw.dialer(), BackoffMin: time.Millisecond, BackoffMax: 5 * time.Millisecond, ResolveChannel: (&fakeResolver{}).resolve}
+		return cfg
+	}
+
+	threadID := threadThoughtID("room", "g1", "c1", "t1")
+
+	// --- first run: the conversation is opened and the row persisted ---
+	db1 := open("first run")
+	c1 := New(cfgFor(newFakeGateway(frameHello, frameReady)), WithStateStore(db1))
+	if err := c1.Start(context.Background(), connector.Deps{Log: discardLogger(), ThoughtSystem: &fakeTS{}}); err != nil {
+		t.Fatalf("Start (first run): %v", err)
+	}
+	// The thread store is assigned inside Start, so the row can only be seeded
+	// once Start has returned; before that c.threads is nil and putThreadThought
+	// silently no-ops at its nil-store guard.
+	c1.threads.putThreadThought("room", "g1", "c1", "t1", threadID, time.Now())
+	if err := c1.Stop(); err != nil {
+		t.Fatalf("Stop (first run): %v", err)
+	}
+	if err := db1.Close(); err != nil {
+		t.Fatalf("Close (first run): %v", err)
+	}
+
+	// --- second run: a FRESH connector over the same path ---
+	db2 := open("second run")
+	defer func() { _ = db2.Close() }()
+	c2 := New(cfgFor(newFakeGateway(frameHello, frameReady)), WithStateStore(db2))
+	if err := c2.Start(context.Background(), connector.Deps{Log: discardLogger(), ThoughtSystem: &fakeTS{}}); err != nil {
+		t.Fatalf("Start (second run): %v", err)
+	}
+	defer func() { _ = c2.Stop() }()
+
+	row, ok := c2.threads.threadThought("room", "g1", "c1", "t1")
+	if !ok {
+		t.Fatal("the restarted connector lost the thread->thought mapping; the conversation was forgotten across the restart")
+	}
+	if row.ThoughtID != threadID {
+		t.Errorf("thought id = %q, want %q", row.ThoughtID, threadID)
+	}
+	if row.Status != threadOpen {
+		t.Errorf("status = %q, want %q (a restart must not close a live conversation)", row.Status, threadOpen)
+	}
+	// The mapping is scoped by subscription (blocker 7 / 4141a15): the same
+	// (guild,channel,thread) under another declaration is a DIFFERENT row.
+	if other, ok := c2.threads.threadThought("other", "g1", "c1", "t1"); ok {
+		t.Errorf("the thread->thought mapping is not scoped by subscription: another declaration's thread answered with %+v", other)
 	}
 }
 func TestDiscordGatewayIgnoresAnUndeclaredMessage(t *testing.T) {
@@ -610,7 +795,7 @@ func TestDiscordEnqueueEventUsesTheDeclaredPromptAndPrincipal(t *testing.T) {
 	ts := &fakeTS{}
 	deps := connector.Deps{Log: discardLogger(), ThoughtSystem: ts}
 	sub := Subscription{Name: "room", Guilds: []string{"g1"}, Events: []EventKind{EventMessageCreate}, Prompt: "handle it"}
-	ev := inboundEvent{ID: "msg-7", Guild: "g1", Channel: "c1", Author: "alice", Content: "hi"}
+	ev := inboundEvent{ID: "msg-7", Guild: "g1", Channel: "c1", ThreadID: "c1", Author: "alice", Content: "hi"}
 	if err := c.enqueueEvent(deps, sub, EventMessageCreate, ev, time.Now()); err != nil {
 		t.Fatalf("enqueueEvent: %v", err)
 	}
@@ -618,8 +803,8 @@ func TestDiscordEnqueueEventUsesTheDeclaredPromptAndPrincipal(t *testing.T) {
 	if got.Prompt != "handle it" {
 		t.Errorf("prompt = %q, want the declared prompt", got.Prompt)
 	}
-	if got.ID != "discord-room-msg-7" {
-		t.Errorf("id = %q, want discord-room-msg-7", got.ID)
+	if got.ID != roomThreadID() {
+		t.Errorf("id = %q, want %q", got.ID, roomThreadID())
 	}
 }
 
@@ -692,7 +877,7 @@ func startGatewayConnector(t *testing.T, dial gatewayDialer, ts *fakeTS, subs ..
 	t.Helper()
 	cfg := discordCredConfig()
 	cfg.Subscriptions = subs
-	cfg.Gateway = GatewayConfig{Dial: dial, BackoffMin: time.Millisecond, BackoffMax: 5 * time.Millisecond}
+	cfg.Gateway = GatewayConfig{Dial: dial, BackoffMin: time.Millisecond, BackoffMax: 5 * time.Millisecond, ResolveChannel: (&fakeResolver{}).resolve}
 	c := New(cfg)
 	if err := c.Start(context.Background(), connector.Deps{Log: discardLogger(), ThoughtSystem: ts}); err != nil {
 		t.Fatalf("Start: %v", err)
@@ -870,7 +1055,7 @@ func TestDiscordGatewayRedialsAfterTheServerDropsTheSession(t *testing.T) {
 				return len(sent) >= 1 && sent[0]["op"] == float64(opIdentify)
 			})
 			waitFor(t, "the frame delivered after the redial to enqueue", func() bool { return ts.count() == 1 })
-			if got := ts.first().ID; got != "discord-room-msg-1" {
+			if got := ts.first().ID; got != roomThreadID() {
 				t.Errorf("thought id = %q, want discord-room-msg-1", got)
 			}
 			if !first.closedOnce() {
@@ -888,16 +1073,416 @@ func TestDiscordGatewayRedialsAfterTheServerDropsTheSession(t *testing.T) {
 func TestDiscordGatewayRetriesAnEventWhoseEnqueueFailed(t *testing.T) {
 	gw := newFakeGateway(frameHello, frameReady, frameMesg1, frameMesg1)
 	ts := &fakeTS{}
-	ts.failNextEnqueue("discord-room-msg-1", 1)
+	ts.failNextEnqueue(roomThreadID(), 1)
 	startGatewayConnector(t, gw.dialer(), ts, roomSubscription())
 
 	waitFor(t, "a second enqueue attempt for the refused event", func() bool {
-		return ts.enqueueAttempts("discord-room-msg-1") == 2
+		return ts.enqueueAttempts(roomThreadID()) == 2
 	})
 	if got := ts.count(); got != 1 {
 		t.Errorf("queued %d thoughts, want exactly 1", got)
 	}
-	if got := ts.first().ID; got != "discord-room-msg-1" {
+	if got := ts.first().ID; got != roomThreadID() {
 		t.Errorf("thought id = %q, want discord-room-msg-1", got)
+	}
+}
+func TestDiscordThreadEnqueuesExactlyOneThoughtForItsFirstMessage(t *testing.T) {
+	threadID := threadThoughtID("room", "g1", "c1", "t1")
+
+	gw := newFakeGateway(frameHello, frameReady, frameThreadMsg1)
+	ts := &fakeTS{}
+	startGatewayConnector(t, gw.dialer(), ts, roomSubscription())
+
+	waitFor(t, "one enqueued thought for the thread", func() bool {
+		return ts.count() == 1
+	})
+	got := ts.first()
+	if got.ID != threadID {
+		t.Errorf("thought id = %q, want %q", got.ID, threadID)
+	}
+	if got.Metadata["channel"] != "t1" {
+		t.Errorf("metadata channel = %q, want t1", got.Metadata["channel"])
+	}
+	if got.Metadata["guild"] != "g1" {
+		t.Errorf("metadata guild = %q, want g1", got.Metadata["guild"])
+	}
+	if got.Metadata[thought.MetadataRole] != thought.RoleConversation {
+		t.Errorf("metadata role = %q, want %q", got.Metadata[thought.MetadataRole], thought.RoleConversation)
+	}
+}
+
+// TestDiscordThreadSecondMessageRespondsToTheAwaitingThought asserts the
+// conversation door proper: a message arriving in a thread whose thought is
+// waiting for input is RESPONDED to — pushed into the running conversation —
+// rather than opening a second thought or being routed as fresh work.
+func TestDiscordThreadSecondMessageRespondsToTheAwaitingThought(t *testing.T) {
+	threadID := threadThoughtID("room", "g1", "c1", "t1")
+
+	gw := newFakeGateway(frameHello, frameReady, frameThreadMsg1, frameThreadMsg2)
+	ts := &fakeTS{}
+	ts.setThought(&thought.Thought{ID: threadID, Status: thought.ThoughtAwaitingInput})
+	startGatewayConnector(t, gw.dialer(), ts, roomSubscription())
+
+	waitFor(t, "a response to the awaiting thought", func() bool {
+		return ts.responds() == 1
+	})
+	if got := ts.count(); got != 1 {
+		t.Errorf("enqueued %d thoughts, want exactly 1", got)
+	}
+	if got := ts.routes(); got != 0 {
+		t.Errorf("routed %d messages, want 0", got)
+	}
+}
+
+// TestDiscordThreadMessageWhileRunningIsRoutedNotEnqueued asserts the other
+// half of the same door: a thread whose thought is still RUNNING has nowhere to
+// put a message, so it is routed (and the queue's own input door decides what
+// to do with it) instead of being enqueued as a second conversation.
+func TestDiscordThreadMessageWhileRunningIsRoutedNotEnqueued(t *testing.T) {
+	threadID := threadThoughtID("room", "g1", "c1", "t1")
+
+	gw := newFakeGateway(frameHello, frameReady, frameThreadMsg1, frameThreadMsg2)
+	ts := &fakeTS{}
+	ts.setThought(&thought.Thought{ID: threadID, Status: thought.ThoughtRunning})
+	startGatewayConnector(t, gw.dialer(), ts, roomSubscription())
+
+	waitFor(t, "the message routed into the running thought", func() bool {
+		return ts.routes() == 1
+	})
+	if got := ts.count(); got != 1 {
+		t.Errorf("enqueued %d thoughts, want exactly 1", got)
+	}
+	if got := ts.responds(); got != 0 {
+		t.Errorf("responded %d times, want 0", got)
+	}
+}
+
+// TestDiscordThreadIdentityComesFromTheResolvedChannel pins blockers 1 and 2
+// together: MESSAGE_CREATE carries neither thread_id nor parent_id, so the
+// thread identity has to be ASKED FOR, and the declaration that reaches it is
+// the resolved PARENT channel (c1), not the thread id itself. The subscription
+// here declares only channel c1, so a message in t1 is reached through nothing
+// but the resolved parent — if the parent were still read from the frame (where
+// it never was) this test would see zero thoughts. It also pins the cache: two
+// messages in the same thread resolve the channel exactly once.
+func TestDiscordThreadIdentityComesFromTheResolvedChannel(t *testing.T) {
+	res := &fakeResolver{}
+	gw := newFakeGateway(frameHello, frameReady, frameThreadMsg1, frameThreadMsg2)
+	cfg := discordCredConfig()
+	// Only the PARENT channel is declared: t1 is reached via resolution alone.
+	cfg.Subscriptions = []Subscription{{Name: "room", Guilds: []string{"g1"}, Channels: []string{"c1"}, Events: []EventKind{EventMessageCreate}}}
+	cfg.Gateway = GatewayConfig{Dial: gw.dialer(), BackoffMin: time.Millisecond, BackoffMax: 5 * time.Millisecond, ResolveChannel: res.resolve}
+	ts := &fakeTS{}
+	// The thread thought is LIVE: handleEnd and continueThread now look the
+	// thought up, so a fake that answers not-found would make the SECOND
+	// message look like a stale row and open a fresh conversation instead of
+	// being delivered into the one already carrying the thread.
+	ts.setThought(&thought.Thought{ID: threadThoughtID("room", "g1", "c1", "t1"), Status: thought.ThoughtRunning})
+	c := New(cfg)
+	if err := c.Start(context.Background(), connector.Deps{Log: discardLogger(), ThoughtSystem: ts}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Stop() })
+
+	waitFor(t, "the thread message to be routed through its resolved parent", func() bool { return ts.count() == 1 })
+
+	// The thought is keyed on the thread id the resolved parent implies.
+	if got, want := ts.first().ID, threadThoughtID("room", "g1", "c1", "t1"); got != want {
+		t.Errorf("thought id = %q, want %q (the parent must come from resolution, not the frame)", got, want)
+	}
+	// Two messages in t1, one resolution: the answer is memoised.
+	if got := res.resolved("t1"); got != 1 {
+		t.Errorf("resolved t1 %d times, want exactly 1 (the channel answer must be cached)", got)
+	}
+}
+
+// startRealQueueThreadConnector builds a connector over a REAL thought queue
+// rather than the recording fake, because the /end entry point closes the
+// thought through the queue's own CloseAwaiting door and there is nothing to
+// assert against unless the real door runs. It returns the queue and the thread
+// thought's id, with the thread row pre-registered: handleEnd reads the thread
+// store, so a seeded queue alone would leave the row unknown and /end would
+// warn and return without ever reaching the closer.
+func startRealQueueThreadConnector(t *testing.T, gw *fakeGateway, log *slog.Logger, frames ...string) (*thought.Queue, string) {
+	t.Helper()
+	q, err := thought.NewQueue(thought.Config{MaxConcurrent: 4, SlotExhaustion: thought.PolicyQueue}, thought.NewMemoryStore())
+	if err != nil {
+		t.Fatalf("NewQueue: %v", err)
+	}
+	threadID := threadThoughtID("room", "g1", "c1", "t1")
+	// Reach awaiting_input the way the queue itself does — a pending
+	// conversation, claimed, then its turn ended — so the seed is a real
+	// lifecycle state and not a status poked into a struct.
+	if err := q.Enqueue(&thought.Thought{
+		ID:       threadID,
+		Metadata: map[string]string{thought.MetadataRole: thought.RoleConversation},
+	}); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	if _, ok := q.Dequeue(); !ok {
+		t.Fatalf("Dequeue: the seeded conversation was not claimable")
+	}
+	if err := q.EndTurn(threadID, ""); err != nil {
+		t.Fatalf("EndTurn: %v", err)
+	}
+	if got, err := q.GetThought(threadID); err != nil || got.Status != thought.ThoughtAwaitingInput {
+		t.Fatalf("seeded conversation status = %v (err %v), want awaiting_input", got, err)
+	}
+
+	cfg := discordCredConfig()
+	cfg.Subscriptions = []Subscription{roomSubscription()}
+	cfg.Gateway = GatewayConfig{Dial: gw.dialer(), BackoffMin: time.Millisecond, BackoffMax: 5 * time.Millisecond, ResolveChannel: (&fakeResolver{}).resolve}
+	c := New(cfg)
+	// The thread store is assigned inside Start, so the row can only be
+	// seeded once Start has returned — before that c.threads is nil and
+	// putThreadThought silently no-ops at its nil-store guard.
+	if err := c.Start(context.Background(), connector.Deps{Log: log, ThoughtSystem: q}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	c.threads.putThreadThought("room", "g1", "c1", "t1", threadID, time.Now())
+	t.Cleanup(func() { _ = c.Stop() })
+	return q, threadID
+}
+
+// TestDiscordEndCommandClosesTheAwaitingThought asserts /end closes the
+// conversation the thread was carrying, through the queue's own CloseAwaiting
+// door, and records the closing source.
+func TestDiscordEndCommandClosesTheAwaitingThought(t *testing.T) {
+	gw := newFakeGateway(frameHello, frameReady, frameThreadEnd)
+	q, threadID := startRealQueueThreadConnector(t, gw, discardLogger())
+
+	waitFor(t, "the awaiting thought closed", func() bool {
+		got, err := q.GetThought(threadID)
+		return err == nil && got.Status == thought.ThoughtComplete
+	})
+	got, err := q.GetThought(threadID)
+	if err != nil {
+		t.Fatalf("GetThought: %v", err)
+	}
+	if got.Status != thought.ThoughtComplete {
+		t.Errorf("status = %s, want complete", got.Status)
+	}
+	if got.Metadata[thought.MetadataClosedBy] != "discord" {
+		t.Errorf("closed_by = %q, want discord", got.Metadata[thought.MetadataClosedBy])
+	}
+}
+
+// showBuf renders a captured log for a failure message.
+func showBuf(s string) string {
+	if s == "" {
+		return "(nothing logged)"
+	}
+	return s
+}
+
+// TestDiscordSecondEndIsRefused asserts a second /end in the same thread is
+// swallowed rather than acted on twice: the thread row is no longer open, so
+// the entry point warns and returns. The seen-set is keyed on the event id, so
+// a byte-identical repeat would be dropped before ever reaching this path —
+// hence the second fixture carries its own message id.
+func TestDiscordSecondEndIsRefused(t *testing.T) {
+	// The gateway loop logs while this test reads, so the sink is mutex-guarded.
+	buf := &syncBuffer{} // the second /end's refusal must be READ, not assumed
+	gw := newFakeGateway(frameHello, frameReady, frameThreadEnd, frameThreadEnd2)
+	q, threadID := startRealQueueThreadConnector(t, gw, capturingSyncLogger(buf))
+
+	waitFor(t, "the awaiting thought closed once", func() bool {
+		got, err := q.GetThought(threadID)
+		return err == nil && got.Status == thought.ThoughtComplete
+	})
+	// Give the second /end a bounded window to do any damage it is going to.
+	waitFor(t, "the second /end to be handled", func() bool {
+		got, err := q.GetThought(threadID)
+		return err == nil && got.Metadata[thought.MetadataClosedBy] == "discord"
+	})
+	got, err := q.GetThought(threadID)
+	if err != nil {
+		t.Fatalf("GetThought: %v", err)
+	}
+	if got.Status != thought.ThoughtComplete {
+		t.Errorf("status = %s, want complete", got.Status)
+	}
+	if got.Metadata[thought.MetadataClosedBy] != "discord" {
+		t.Errorf("closed_by = %q, want discord", got.Metadata[thought.MetadataClosedBy])
+	}
+
+	// The refusal must be OBSERVABLE: the second /end found the row closed and
+	// warned instead of reaching the closer a second time. Without this the test
+	// is vacuous — one /end alone satisfies every assertion above.
+	if n := strings.Count(buf.String(), "no open conversation"); n != 1 {
+		t.Errorf("the second /end logged the no-open-conversation warning %d times, want exactly 1 (log: %q)", n, showBuf(buf.String()))
+	}
+	if strings.Contains(buf.String(), "could not close the conversation") {
+		t.Error("the second /end reached the closer and failed there; it must be refused before the close")
+	}
+}
+
+// TestDiscordThreadRestartDoesNotSpawnASecondThought asserts the deterministic
+// thread id is the backstop a restart leans on: a fresh connector has forgotten
+// the thread row entirely (the in-memory seen-set forgets with it), so the
+// redelivered first message takes the fresh-conversation path — and derives the
+// same id, which the queue's own duplicate door refuses. The thread still
+// carries exactly one conversation.
+func TestDiscordThreadRestartDoesNotSpawnASecondThought(t *testing.T) {
+	threadID := threadThoughtID("room", "g1", "c1", "t1")
+	q, err := thought.NewQueue(thought.Config{MaxConcurrent: 4, SlotExhaustion: thought.PolicyQueue}, thought.NewMemoryStore())
+	if err != nil {
+		t.Fatalf("NewQueue: %v", err)
+	}
+	// The thought the FIRST connector opened for this thread, before the
+	// restart: pending, waiting to be claimed, keyed on the deterministic id.
+	if err := q.Enqueue(&thought.Thought{
+		ID:       threadID,
+		Prompt:   "conversation",
+		Status:   thought.ThoughtPending,
+		Metadata: map[string]string{thought.MetadataRole: thought.RoleConversation},
+	}); err != nil {
+		t.Fatalf("Enqueue (first run): %v", err)
+	}
+
+	gw := newFakeGateway(frameHello, frameReady, frameThreadMsg1)
+	cfg := discordCredConfig()
+	cfg.Subscriptions = []Subscription{roomSubscription()}
+	cfg.Gateway = GatewayConfig{Dial: gw.dialer(), BackoffMin: time.Millisecond, BackoffMax: 5 * time.Millisecond, ResolveChannel: (&fakeResolver{}).resolve}
+	c := New(cfg)
+	if err := c.Start(context.Background(), connector.Deps{Log: discardLogger(), ThoughtSystem: q}); err != nil {
+		t.Fatalf("Start (restart): %v", err)
+	}
+	t.Cleanup(func() { _ = c.Stop() })
+
+	waitFor(t, "the session to be established", func() bool { return len(gw.sentFrames()) >= 2 })
+	// Give the redelivery a bounded window to spawn anything it is going to.
+	time.Sleep(100 * time.Millisecond)
+	if got := len(q.GetThoughts()); got != 1 {
+		t.Fatalf("the restarted connector holds %d thoughts, want 1 (the deterministic id must refuse the second)", got)
+	}
+	one, err := q.GetThought(threadID)
+	if err != nil {
+		t.Fatalf("GetThought: %v", err)
+	}
+	if one.ID != threadID {
+		t.Errorf("thought id = %q, want %q", one.ID, threadID)
+	}
+}
+
+// TestDiscordQuietThreadStaysAwaitingIndefinitely asserts nothing but /end
+// closes a conversation: a thread whose thought is awaiting input, with no
+// further message and no end command, is still awaiting input after a window
+// and its connector is still running. There is no idle timeout to race.
+func TestDiscordQuietThreadStaysAwaitingIndefinitely(t *testing.T) {
+	gw := newFakeGateway(frameHello, frameReady)
+	q, threadID := startRealQueueThreadConnector(t, gw, discardLogger())
+
+	time.Sleep(150 * time.Millisecond)
+	got, err := q.GetThought(threadID)
+	if err != nil {
+		t.Fatalf("GetThought: %v", err)
+	}
+	if got.Status != thought.ThoughtAwaitingInput {
+		t.Errorf("status = %s, want awaiting_input (a quiet thread must not be closed by anything but /end)", got.Status)
+	}
+	if src := got.Metadata[thought.MetadataClosedBy]; src != "" {
+		t.Errorf("closed_by = %q, want empty", src)
+	}
+	if gw.closedOnce() {
+		t.Error("the connector's session was closed; a quiet thread must leave it running")
+	}
+}
+
+// TestDiscordGatewayRefusedCredentialIsInertNotFatal asserts a credential the
+// environment will not resolve warns and starts NOTHING, rather than failing
+// Start or half-starting a loop. The declaration is otherwise valid, so the
+// credential is the only reason there is no gateway.
+func TestDiscordGatewayRefusedCredentialIsInertNotFatal(t *testing.T) {
+	gw := newFakeGateway(frameHello, frameReady, frameThreadMsg1)
+	cfg := Config{
+		Credential: "DISCORD_BOT_TOKEN",
+		Env:        func(string) string { return "" },
+	}
+	cfg.Subscriptions = []Subscription{roomSubscription()}
+	cfg.Gateway = GatewayConfig{Dial: gw.dialer(), BackoffMin: time.Millisecond, BackoffMax: 5 * time.Millisecond, ResolveChannel: (&fakeResolver{}).resolve}
+	ts := &fakeTS{}
+	buf := &syncBuffer{}
+	c := New(cfg)
+	if err := c.Start(context.Background(), connector.Deps{Log: capturingSyncLogger(buf), ThoughtSystem: ts}); err != nil {
+		t.Fatalf("Start: %v (an unresolved credential is inert, not fatal)", err)
+	}
+	t.Cleanup(func() { _ = c.Stop() })
+
+	time.Sleep(50 * time.Millisecond)
+	if n := ts.count(); n != 0 {
+		t.Errorf("enqueued %d thoughts with no credential, want 0", n)
+	}
+	if buf.String() == "" {
+		t.Error("nothing was logged; an inert start must say why")
+	}
+	if gw.closedOnce() {
+		t.Error("the gateway was dialled despite the missing credential; the loop should never have started")
+	}
+}
+
+// TestDiscordGatewayHealthFailureIsInertNotFatal asserts a gateway that cannot
+// be reached does not take the connector down with it: Start still returns nil,
+// the loop stays inert, nothing is enqueued and nothing panics.
+func TestDiscordGatewayHealthFailureIsInertNotFatal(t *testing.T) {
+	cfg := discordCredConfig()
+	cfg.Subscriptions = []Subscription{roomSubscription()}
+	cfg.Gateway = GatewayConfig{
+		Dial: func(context.Context, string) (gatewayConn, error) {
+			return nil, errors.New("dial refused")
+		},
+		BackoffMin: time.Millisecond,
+		BackoffMax: 5 * time.Millisecond,
+	}
+	ts := &fakeTS{}
+	c := New(cfg)
+	if err := c.Start(context.Background(), connector.Deps{Log: discardLogger(), ThoughtSystem: ts}); err != nil {
+		t.Fatalf("Start: %v (an unreachable gateway is inert, not fatal)", err)
+	}
+	t.Cleanup(func() { _ = c.Stop() })
+
+	time.Sleep(50 * time.Millisecond)
+	if n := ts.count(); n != 0 {
+		t.Errorf("enqueued %d thoughts with no gateway, want 0", n)
+	}
+	if err := c.Stop(); err != nil {
+		t.Errorf("Stop: %v", err)
+	}
+}
+
+// TestDiscordEndOnAConversationThatLeftAwaitingClosesTheRow pins the wedge the
+// /end review item found: a thread row that still says "open" while its thought
+// is no longer awaiting_input (the runtime completed/failed/cancelled it) made
+// CloseAwaiting return ErrInvalidTransition and the row stay open forever —
+// every later message in that thread landed on the dead thought. Such a /end
+// must close the row and the next message opens a fresh conversation.
+func TestDiscordEndOnAConversationThatLeftAwaitingClosesTheRow(t *testing.T) {
+	// Frame 1 opens the conversation; before the /end frame the runtime
+	// completes the awaiting thought out of band (as a conversation that was
+	// closed elsewhere), so the /end finds a non-awaiting thought.
+	gw := newFakeGateway(frameHello, frameReady, frameThreadMsg1, frameThreadEnd, frameThreadMsg2)
+	buf := &syncBuffer{}
+	q, threadID := startRealQueueThreadConnector(t, gw, capturingSyncLogger(buf))
+
+	waitFor(t, "the thread conversation was opened", func() bool {
+		got, err := q.GetThought(threadID)
+		return err == nil && got != nil
+	})
+	// Drive the conversation out of awaiting_input behind the connector's back:
+	// CloseAwaiting with a different source, exactly as another closer would.
+	if err := q.CloseAwaiting(threadID, "elsewhere"); err != nil {
+		t.Fatalf("CloseAwaiting: %v", err)
+	}
+
+	// The /end arrives after the thought is no longer awaiting. The row must be
+	// closed rather than left pointing at a thought that can never close again:
+	// the next message then opens a fresh conversation thought (a new id) rather
+	// than being routed to the completed one.
+	waitFor(t, "the row was closed and a fresh conversation opened", func() bool {
+		all := q.GetThoughts()
+		return len(all) > 1
+	})
+	if n := strings.Count(buf.String(), "could not close the conversation"); n != 0 {
+		t.Errorf("/end logged a close failure %d times, want 0: an already-left conversation must close the row, not fail", n)
 	}
 }

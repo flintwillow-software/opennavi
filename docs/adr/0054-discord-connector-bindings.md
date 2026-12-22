@@ -23,16 +23,17 @@ egress tools over `connector.SendTool`, the Ed25519 interactions webhook with it
 five-minute replay window, and the connector-owned gateway loop with
 subscriptions, the seen-set and the `MESSAGE_CREATE` enqueue path. Decisions 4
 and 6 (the conversation wiring — the thread-to-thought mapping, `Queue.Respond`
-and `/exit`) and decision 7's `ConnectorHealth` clause are deferred to NAVI-726,
-which keeps NAVI-560 open. The resume half of decision 7 is open question 1 and
-is not implemented; the interaction-kind mapping of a webhook delivery is
-deferred with the conversation wiring.
+and `/end`) ship in NAVI-726, which also lands decision 4's mapping row keyed on
+`(subscription, guild, channel, thread)`. Only decision 7's `ConnectorHealth`
+clause is still open, and that clause alone keeps NAVI-560 open. The resume half
+of decision 7 is open question 1 and is not implemented; the interaction-kind
+mapping of a webhook delivery stays deferred.
 
 The status stays `accepted`: the decision (Discord is an ordinary connector, no
 new seam, ADR 0030 decision 3 withdrawn, the replay window settling ADR 0029 open
-question 1) is settled and is what the shipping code obeys. Only the
-implementation schedule of decisions 4 and 6 and of decision 7's health clause
-slipped, which is what this note records.
+question 1) is settled and is what the shipping code obeys. This note records the
+implementation schedule only — decisions 1 to 6 have shipped, decision 7's health
+clause has not, and the open questions stand — and does not reopen the decision.
 
 ## Context
 
@@ -121,15 +122,18 @@ or `navi/`.
    connector opens) **enqueues one thought** with `Foreground: true` and
    `Metadata[MetadataRole] = RoleConversation` (ADR 0050 decision 9). The
    connector keeps **one row** in the datastore mapping
-   `(guild, channel, thread) → thought id`; subsequent messages in that thread
-   route through `Queue.Respond(id, msg)` (ADR 0050 decision 6) — the
-   `awaiting_input → pending` wake at the thought's own priority, ordered by the
-   existing `(priority, created_at)` comparator, with `EventMessageRouted`
-   claimed for observers. The connector does **not** hold the conversation
-   state itself; the thought is the state, and the datastore row is the
-   lookup. `RouteMessage`'s existing paths cover the states `Respond` rejects
-   (a message that arrives while the conversation is still `running` is the
-   `context-append` / steering path, ADR 0050 decision 5).
+   `(subscription, guild, channel, thread) → thought id`; the subscription is
+   part of the key because the reach that makes a thread a conversation is
+   declared per subscription (decision 5), so the same guild, channel and thread
+   reached under a different declaration is a different conversation.
+   Subsequent messages in that thread route through `Queue.Respond(id, msg)`
+   (ADR 0050 decision 6) — the `awaiting_input → pending` wake at the thought's
+   own priority, ordered by the existing `(priority, created_at)` comparator,
+   with `EventMessageRouted` claimed for observers. The connector does **not**
+   hold the conversation state itself; the thought is the state, and the
+   datastore row is the lookup. `RouteMessage`'s existing paths cover the states
+   `Respond` rejects (a message that arrives while the conversation is still
+   `running` is the `context-append` / steering path, ADR 0050 decision 5).
 
 5. **The provider identity mapping is a subscription-level property, not a
    prompt instruction.** Which guilds, channels, and mention rules the bot
@@ -145,13 +149,19 @@ or `navi/`.
    equivalent gesture, not a timeout.** ADR 0050 decision 10 says only a
    human-facing portal ends a conversation and there is deliberately no
    agent-callable end tool. A Discord thread that is **explicitly** ended
-   (`/end` slash command, or the thread being archived) invokes
-   `Queue.CloseAwaiting(id, "discord")` — the same `complete` transition, the
-   same `closed_by` record, the same pipeline — **not** `Cancel`. Silence is
-   not a close: a conversation sits in `awaiting_input` indefinitely, as ADR
-   0050 decided; there is **no idle sweep** and **no timeout**. The Discord
-   connector is the *binding* of that gesture, so the portal-equivalent clause
-   holds without a new mechanism.
+   invokes `Queue.CloseAwaiting(id, "discord")` — the same `complete`
+   transition, the same `closed_by` record, the same pipeline — **not**
+   `Cancel`. `/end` is recognised as **message content**, not as an application
+   command: it is honoured only from a message the subscription's declaration
+   already covers, so a channel the connector does not listen to cannot end
+   anything, and where `MentionOnly` is set the ending message must mention the
+   bot like any other. There is deliberately **no per-conversation owner
+   allowlist** — the declared reach *is* the authorisation, and a second gate
+   would be a mechanism ADR 0023 decision 1 does not have. The thread being
+   archived is the other ending. Silence is not a close: a conversation sits in
+   `awaiting_input` indefinitely, as ADR 0050 decided; there is **no idle
+   sweep** and **no timeout**. The Discord connector is the *binding* of that
+   gesture, so the portal-equivalent clause holds without a new mechanism.
 
 7. **The gateway loop is a connector internal and changes no contract.**
    `Start` dials, identifies, heartbeats, and feeds the existing

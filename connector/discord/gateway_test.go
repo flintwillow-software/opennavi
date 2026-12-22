@@ -33,6 +33,7 @@ func TestDiscordGatewayMentionOnlyIgnoresEveryone(t *testing.T) {
 		Events:      []EventKind{EventMessageCreate},
 		MentionOnly: true,
 	}}
+	cfg.Gateway = GatewayConfig{ResolveChannel: (&fakeResolver{}).resolve}
 	c := New(cfg)
 	ts := &fakeTS{}
 	deps := connector.Deps{Log: discardLogger(), ThoughtSystem: ts}
@@ -43,7 +44,7 @@ func TestDiscordGatewayMentionOnlyIgnoresEveryone(t *testing.T) {
 
 	// (a) @everyone with no mention of the bot: not addressed to it.
 	everyone := json.RawMessage(`{"id":"msg-everyone","channel_id":"c1","guild_id":"g1","content":"@everyone standup","author":{"id":"u1","username":"alice","bot":false},"mentions":[],"mention_everyone":true}`)
-	c.dispatch(deps, seen, "bot-1", everyone)
+	c.dispatch(context.Background(), deps, seen, "bot-1", everyone)
 	if n := ts.count(); n != 0 {
 		t.Fatalf("enqueued %d thoughts for an @everyone message, want 0 — @everyone does not mention the bot", n)
 	}
@@ -51,7 +52,7 @@ func TestDiscordGatewayMentionOnlyIgnoresEveryone(t *testing.T) {
 	// (b) a real mention of the bot: this is inbound work. A distinct message
 	// id, because the seen-set dedupes by (subscription, event id).
 	mention := json.RawMessage(`{"id":"msg-mention","channel_id":"c1","guild_id":"g1","content":"<@bot-1> hello","author":{"id":"u1","username":"alice","bot":false},"mentions":[{"id":"bot-1"}],"mention_everyone":false}`)
-	c.dispatch(deps, seen, "bot-1", mention)
+	c.dispatch(context.Background(), deps, seen, "bot-1", mention)
 	if n := ts.count(); n != 1 {
 		t.Fatalf("enqueued %d thoughts for a mention of the bot, want 1", n)
 	}

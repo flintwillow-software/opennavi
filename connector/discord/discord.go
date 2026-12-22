@@ -1,8 +1,9 @@
 // Package discord is the Discord connector: outbound egress tools over the
-// Discord REST API (v10), the Ed25519 interactions webhook, and the gateway
-// loop. It does NOT include the conversation wiring (ADR 0054 decisions 4 and
-// 6) or ConnectorHealth (decision 7) — those are NAVI-726, which keeps
-// NAVI-560 open.
+// Discord REST API (v10), the Ed25519 interactions webhook, the gateway loop,
+// and the conversation wiring of ADR 0054 decisions 4 and 6 — a Discord thread
+// maps to one conversation thought, later messages are delivered to it, and
+// /end closes it through the queue's own CloseAwaiting. ConnectorHealth
+// (decision 7) is the one clause still open, and it alone keeps NAVI-560 open.
 //
 // It is an ordinary connector, not a new binding: its tools are egress tools
 // registered through connector.SendTool on the shared connector.Live handle
@@ -103,6 +104,9 @@ type Connector struct {
 	stateDB *sql.DB
 	// seen dedupes redelivered dispatches. Set at Start.
 	seen *seenStore
+	// threads maps a Discord thread to the thought carrying its conversation.
+	// Set at Start. Nil before then; the store's methods are nil-safe.
+	threads *threadStore
 	// stopWebhooks unregisters the routes Start registered. Nil when no
 	// binding was declared.
 	stopWebhooks func()
@@ -110,6 +114,49 @@ type Connector struct {
 	gwCancel context.CancelFunc
 	// gwWG tracks the single gateway goroutine, so Stop waits for it.
 	gwWG sync.WaitGroup
+	// gatewayClient is the REST client the default channel resolver uses. Set
+	// at Start, once the credential is known good; nil before then.
+	gatewayClient *client
+	// chanMu guards chanCache.
+	chanMu sync.Mutex
+	// chanCache memoises channel resolution by channel id, so a conversation
+	// resolves its channel once per connector rather than once per message.
+	// Only SUCCESSES are stored: a transient REST failure is retried by the
+	// next message instead of being pinned for the connector's lifetime.
+	chanCache map[string]ChannelInfo
+}
+
+// resolveChannelCached answers what a channel id is, memoising the answer by
+// channel id. It prefers the configured ResolveChannel seam and falls back to
+// the REST client Start built.
+func (c *Connector) resolveChannelCached(ctx context.Context, id string) (ChannelInfo, error) {
+	c.chanMu.Lock()
+	if info, ok := c.chanCache[id]; ok {
+		c.chanMu.Unlock()
+		return info, nil
+	}
+	c.chanMu.Unlock()
+	resolve := c.cfg.Gateway.ResolveChannel
+	if resolve == nil {
+		if c.gatewayClient == nil {
+			// No seam and no REST client (Start did not run, or the
+			// credential was missing): report the channel as a plain
+			// non-thread channel rather than failing the message.
+			return ChannelInfo{}, nil
+		}
+		resolve = c.gatewayClient.resolveChannel
+	}
+	info, err := resolve(ctx, id)
+	if err != nil {
+		return ChannelInfo{}, err
+	}
+	c.chanMu.Lock()
+	if c.chanCache == nil {
+		c.chanCache = make(map[string]ChannelInfo)
+	}
+	c.chanCache[id] = info
+	c.chanMu.Unlock()
+	return info, nil
 }
 
 // New builds the connector from its configuration. It does no I/O and
@@ -161,6 +208,18 @@ func (c *Connector) Start(ctx context.Context, deps connector.Deps) error {
 		return err
 	}
 	c.seen = seen
+	// A typed-nil *sql.DB inside the interface would not compare == nil, so the
+	// absence of a state store is spelled out rather than passed through.
+	var tdb threadDB
+	if c.stateDB != nil {
+		tdb = c.stateDB
+	}
+	threads, err := newThreadStore(tdb)
+	if err != nil {
+		c.live.Clear()
+		return err
+	}
+	c.threads = threads
 	if c.stateDB == nil && deps.Log != nil {
 		deps.Log.Warn("discord connector has no state store; its seen-set is in-memory only and a restart will forget what it has handled — wire WithStateStore")
 	}
