@@ -75,6 +75,15 @@ type Config struct {
 	// synchronous regardless.
 	FlushInterval  time.Duration
 	SlotExhaustion SlotExhaustionPolicy
+	// MaxChainStages bounds how many thoughts one lineage may contain
+	// (NAVI-730). Zero means no cap (the SDK default; the composition or a
+	// deployment opts in). A context-budget pivot parks a thought and queues
+	// a dependent continuation, which is a stage of the same lineage, so a
+	// long piece of work can grow its chain without bound — one live chain
+	// reached 106 stages in a day. The count is over every thought in the
+	// lineage (pending, running, paused, terminal), so a completed stage
+	// still counts: the cap is on how much work one lineage may represent.
+	MaxChainStages int
 }
 
 // Queue is a priority queue with bounded capacity.
@@ -334,6 +343,34 @@ func lineageRoot(t *Thought) string {
 		return t.Lineage[0]
 	}
 	return t.ID
+}
+
+// checkChainCapLocked refuses a thought whose lineage is already at the
+// configured stage cap (NAVI-730). The cap is on the count of thoughts in one
+// lineage — every state, so a completed stage still counts: the cap bounds how
+// much work one lineage may represent, not how deep a single dependency edge
+// may go. Caller holds q.mu; the event is appended to evts for emit after
+// unlock (an ordinary enqueue error is returned alongside it, so a refused
+// enqueue is visible both to the caller and to an event observer).
+func (q *Queue) checkChainCapLocked(t *Thought, evts *[]Event) error {
+	if q.cfg.MaxChainStages <= 0 {
+		return nil
+	}
+	root := lineageRoot(t)
+	stages := 0
+	for _, list := range [][]*Thought{q.pending, q.running, q.paused, q.awaiting, q.terminal} {
+		for _, m := range list {
+			if m.ID != t.ID && lineageRoot(m) == root {
+				stages++
+			}
+		}
+	}
+	if stages < q.cfg.MaxChainStages {
+		return nil
+	}
+	collect(evts, EventChainCapped, t.ID, fmt.Sprintf("root=%s stages=%d cap=%d", root, stages, q.cfg.MaxChainStages))
+	return fmt.Errorf("thought: enqueue %s: %w (lineage %s has %d stages, cap %d)",
+		t.ID, ErrChainCapped, root, stages, q.cfg.MaxChainStages)
 }
 
 // rebalanceLocked recomputes q.ranks from the locked snapshot (NAVI-708,
@@ -693,6 +730,13 @@ func (q *Queue) Enqueue(t *Thought) error {
 	}
 	if err := q.validateDeps(t); err != nil {
 		q.mu.Unlock()
+		return err
+	}
+	if err := q.checkChainCapLocked(t, &evts); err != nil {
+		// Emit the refusal event after unlock so an observer sees the cap
+		// bite even though the enqueue returned an error (NAVI-730).
+		q.mu.Unlock()
+		q.emit(evts)
 		return err
 	}
 
