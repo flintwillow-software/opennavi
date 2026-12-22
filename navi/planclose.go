@@ -32,6 +32,21 @@ import (
 //   - a verification is a check, not a stage: it does not count toward
 //     the plan's shape, and a check is never closed with a check, so a
 //     verification never spawns another;
+//   - neither is a memory cleanup. A plan's cleanup is queued by
+//     cleanup.go depending on that plan's sinks, so it lands *inside*
+//     the drained plan's dependency-connected component and would read
+//     as a sink; a completed cleanup would then be "closed" by a check
+//     of the very lineage it descended from — the recursion ADR 0039
+//     decision 5 rules out. Cleanups are therefore left out of the
+//     subject and out of the stage reading, exactly as cleanup.go
+//     leaves them out of its own;
+//   - nor is a check follow-up: the one bounded follow-up a check that
+//     found a gap is allowed to queue (see planClosePrompt) depends on
+//     that check, so an explicit depends_on edge would put it inside the
+//     plan's component as a stage and it would be closed with a check of
+//     its own — the recursion ADR 0016 decision 3 rules out. A thought
+//     depending on a synthesized check is terminal: it is left out of the
+//     subject and out of the stage reading too;
 //   - the synthesized check depends on the plan's sinks, so it releases
 //     only once the whole plan drained (parallel branches included);
 //   - its id derives from those sinks, so a second completion event, a
@@ -130,7 +145,7 @@ func (p *planClose) sweep() {
 		// completion event (ADR 0051 decision 9). closeOne's existing
 		// dedupe (the plan id and the sink match) keeps this idempotent.
 		for _, t := range p.navi.Thoughts.GetThoughts() {
-			if t.Status == thought.ThoughtComplete && !t.IsVerification() {
+			if t.Status == thought.ThoughtComplete && !t.IsVerification() && !t.IsMemoryCleanup() {
 				ids = append(ids, t.ID)
 			}
 		}
@@ -151,29 +166,46 @@ func (p *planClose) sweep() {
 // belongs to, unless the plan is not a plan, not succeeded, or already
 // checked.
 func (p *planClose) closeOne(id string, snapshot []*thought.Thought) {
+	// One index of the snapshot serves both the subject lookup and the
+	// dependency-edge test below, so the check-follow-up class is derived
+	// from the durable depends_on edge rather than from metadata a model
+	// could set.
+	byID := make(map[string]*thought.Thought, len(snapshot))
 	var subject *thought.Thought
 	for _, t := range snapshot {
+		byID[t.ID] = t
 		if t.ID == id {
 			subject = t
-			break
 		}
 	}
 	if subject == nil || subject.Status != thought.ThoughtComplete {
 		return
 	}
 
-	if subject.IsVerification() {
-		return // a check is not a plan: never close a verification (ADR 0016)
+	if subject.IsMemoryCleanup() || subject.IsVerification() || isCheckFollowUp(subject, byID) {
+		// A check is not a plan, and neither is a memory cleanup: a
+		// cleanup descends from the plan it tidied up, so closing it
+		// would form a check over its own lineage (ADR 0016; ADR 0039
+		// decision 5 — never chain a cleanup off a cleanup). A check
+		// follow-up depends on the check that spawned it, so closing it
+		// would spawn a check over a check (ADR 0016 decision 3).
+		return
 	}
 
 	// The plan's shape is read from its stages. A verification is the
 	// closing check, not a stage: leaving checks out of the success and
 	// sink readings is what lets a plan be re-closed when it grows, even
-	// while the superseded check is still pending.
+	// while the superseded check is still pending. A memory cleanup is
+	// left out for the same reason: it depends on the plan's sinks, so
+	// it would read as the sink the plan ends at and the check would be
+	// formed over the cleanup's lineage rather than the plan's (ADR 0039
+	// decision 5). A check follow-up is left out for the same reason at
+	// one remove: it depends on the check, so it would read as a stage of
+	// the checked plan and be closed over (ADR 0016 decision 3).
 	plan := thought.Plan(subject, snapshot)
 	stages := make([]*thought.Thought, 0, len(plan))
 	for _, m := range plan {
-		if !m.IsVerification() {
+		if !m.IsVerification() && !m.IsMemoryCleanup() && !isCheckFollowUp(m, byID) {
 			stages = append(stages, m)
 		}
 	}
@@ -242,8 +274,80 @@ func (p *planClose) closeOne(id string, snapshot []*thought.Thought) {
 // isSynthesizedCheck reports whether t is a closing check this runtime
 // queued, as opposed to one the model queued itself: only the runtime's
 // own checks are the runtime's to supersede.
+//
+// The discriminator is the id the runtime minted (`verify-`, verifyIDPrefix),
+// not the `role` metadata: role is model-writable through thoughts_update's
+// metadata merge (only origin and implicit_dep are refused), so a model that
+// clears it on a synthesized check would make the class empty again and
+// reopen the check-spawns-check recursion (NAVI-690 review, blocker 1).
+// The id is written once at enqueue and never rewritten; a model-queued
+// verification with its own id still matches IsVerification() in the
+// plan-close readings and is excluded there on its own footing.
 func isSynthesizedCheck(t *thought.Thought) bool {
-	return t != nil && t.IsVerification() && strings.HasPrefix(t.ID, verifyIDPrefix)
+	return t != nil && strings.HasPrefix(t.ID, verifyIDPrefix)
+}
+
+// isCheckFollowUp reports whether t is the bounded follow-up a check
+// queued after finding a real gap (see planClosePrompt): the follow-up
+// names the check in its depends_on, and that edge is durable, so the
+// class is derived from it rather than from metadata.
+//
+// The class is INHERITED, not one edge deep: a thought is a check
+// follow-up if one of its dependencies is a synthesized check OR is
+// itself a check follow-up. A follow-up's own child descends from the
+// check through its parent, so at one remove a depth-1 reading would miss
+// it — the incident's shape is g (-> f1 -> check), and g depends on f1,
+// not on the check. Left in the plan reading, g would be counted as a
+// stage and closed over, minting a fresh verify-<planID>, which ADR 0016
+// decision 3 forbids: a check is never closed with a check. Inheriting
+// the class is what keeps it terminal at every remove, so it is not a
+// plan subject and not a plan stage.
+//
+// byID is the snapshot index closeOne built; an edge naming a thought
+// outside the snapshot is not a check follow-up. The graph is a DAG, but
+// a snapshot may be partial and an edge may name an unknown id, so the
+// walk is memoised and cycle-safe: a cycle is not this class.
+func isCheckFollowUp(t *thought.Thought, byID map[string]*thought.Thought) bool {
+	if t == nil {
+		return false
+	}
+	memo := make(map[string]bool, len(byID))
+	visiting := make(map[string]bool, len(byID))
+	var walk func(*thought.Thought) bool
+	walk = func(cur *thought.Thought) bool {
+		if cur == nil {
+			return false
+		}
+		if v, ok := memo[cur.ID]; ok {
+			return v
+		}
+		if visiting[cur.ID] {
+			return false // a cycle is not a check follow-up
+		}
+		visiting[cur.ID] = true
+		got := false
+		for _, dep := range cur.DependsOn {
+			d := byID[dep]
+			if d == nil {
+				continue // an edge outside the snapshot is not a check follow-up
+			}
+			// A synthesized check, or a check still on its way (pending or
+			// running): its follow-up already names it in depends_on while the
+			// check is in flight, and the class must hold then too. A
+			// model-queued verification (IsVerification, no verify- prefix) is
+			// the same guard against the recursion, but only a terminal one —
+			// an abandoned or superseded check must not make its dependents
+			// terminal.
+			if isSynthesizedCheck(d) || (d.IsVerification() && d.Status != thought.ThoughtCancelled && d.Status != thought.ThoughtFailed) || walk(d) {
+				got = true
+				break
+			}
+		}
+		delete(visiting, cur.ID)
+		memo[cur.ID] = got
+		return got
+	}
+	return walk(t)
 }
 
 // sameIDSet reports whether two id lists name the same thoughts, order
@@ -310,7 +414,13 @@ func planClosePrompt(plan []*thought.Thought) string {
 		"request, read that PR's checks too and report them — `gh pr checks <n>` for GitHub, or the " +
 		"forge's check API — a PR that is MERGEABLE but not green is not verified. Report what you " +
 		"verified, what you could not verify, and any discrepancy you found. Do not start new " +
-		"implementation work — this thought exists to check the plan's result, not to extend it.")
+		"implementation work — this thought exists to check the plan's result, not to extend it. " +
+		"If the check finds a real gap, the one sanctioned next step is a single bounded " +
+		"follow-up thought — one `thoughts_create` with `depends_on` naming this check — " +
+		"that fixes or reports exactly that gap and then stops. That follow-up is terminal: " +
+		"it is not a plan stage and nothing closes over it, so it must not itself queue " +
+		"further work. One check, at most one follow-up: do not improvise a plan or a " +
+		"multi-thought handoff.")
 	return b.String()
 }
 

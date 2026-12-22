@@ -189,3 +189,165 @@ func TestCleanupDoesNotRecurse(t *testing.T) {
 		t.Fatalf("cleanup recursed: %d cleanup thoughts still queued", cleanups)
 	}
 }
+
+// TestPlanClosedSkipsCheckFollowUpCleanup: the check-follow-up class is
+// terminal (ADR 0016 decision 3; ADR 0056). A plan whose only remaining
+// members are a check's follow-up — or the follow-up's own child — drains
+// without a plan-closed cleanup, while an ordinary drained plan still gets
+// one (a blanket "never schedule" fails the negative half below).
+func TestPlanClosedSkipsCheckFollowUpCleanup(t *testing.T) {
+	backend := inmem.New()
+	r := newRecordingRunner()
+	n := New("cleanup-check-followup-navi",
+		WithRunner(r),
+		WithWorkers(2),
+		WithShortTermMemory(),
+	)
+	if err := n.Datastores.Add(memoryCandidate(backend)); err != nil {
+		t.Fatal(err)
+	}
+
+	cancel, done := startServing(t, n)
+	defer stopServing(t, cancel, done)
+
+	// The incident shape: the closing check verify-1 found a gap, queued the
+	// follow-up f1, and f1 queued its own child g. g depends on f1, not on the
+	// check, so the class must be inherited to be recognised here.
+	now := time.Now().UTC()
+	for _, tt := range []*thought.Thought{
+		{
+			ID: "verify-1", Prompt: "check the plan", Priority: 4, Status: thought.ThoughtPending,
+			Metadata:  map[string]string{thought.MetadataRole: thought.RoleVerification},
+			CreatedAt: now, UpdatedAt: now,
+		},
+		{
+			ID: "f1", Prompt: "follow up on the gap found by the check",
+			DependsOn: []string{"verify-1"}, Status: thought.ThoughtPending,
+			CreatedAt: now, UpdatedAt: now,
+		},
+		{
+			ID: "g", Prompt: "the follow-up's own child",
+			DependsOn: []string{"f1"}, Status: thought.ThoughtPending,
+			CreatedAt: now, UpdatedAt: now,
+		},
+	} {
+		if err := n.Thoughts.Enqueue(tt); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	r.release()
+	waitStatus(t, n, "g", "complete")
+
+	// Give the sweeper its window: it must queue no cleanup for this chain.
+	time.Sleep(250 * time.Millisecond)
+	for _, x := range n.Thoughts.GetThoughts() {
+		if x.Metadata[thought.MetadataCleanupTrigger] == thought.CleanupPlanClosed {
+			t.Fatalf("check follow-up chain closed with cleanup %s (check follow-ups are not a plan)", x.ID)
+		}
+	}
+
+	// The negative: an ordinary drained two-stage plan still gets its
+	// plan-closed cleanup, so the exclusion is not a blanket "never schedule".
+	backend2 := inmem.New()
+	mock := llm.NewMockProvider(
+		streamEvents("stage one done"),
+		streamEvents("stage two done"),
+		streamEvents("check done"),
+		streamEvents("cleanup done"),
+	)
+	n2 := New("cleanup-check-followup-negative-navi",
+		WithProvider(mock),
+		WithWorkers(1),
+		WithShortTermMemory(),
+	)
+	if err := n2.Datastores.Add(memoryCandidate(backend2)); err != nil {
+		t.Fatal(err)
+	}
+	cancel2, done2 := startServing(t, n2)
+	defer stopServing(t, cancel2, done2)
+
+	now2 := time.Now().UTC()
+	for _, tt := range []*thought.Thought{
+		{ID: "t1", Prompt: "stage one", Status: thought.ThoughtPending, CreatedAt: now2, UpdatedAt: now2},
+		{ID: "t2", Prompt: "stage two", DependsOn: []string{"t1"}, Status: thought.ThoughtPending, CreatedAt: now2, UpdatedAt: now2},
+	} {
+		if err := n2.Thoughts.Enqueue(tt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitStatus(t, n2, "t2", "complete")
+
+	ct := waitForCleanup(t, n2, func(x *thought.Thought) bool {
+		return x.IsMemoryCleanup() && x.Metadata[thought.MetadataCleanupTrigger] == thought.CleanupPlanClosed
+	}, "plan-closed cleanup for an ordinary plan")
+	if !strings.Contains(ct.Prompt, "drained") {
+		t.Errorf("plan-closed brief must state the residue focus: %q", ct.Prompt)
+	}
+}
+
+// TestPlanClosedSkipsCheckFollowUpWithOrdinarySubject is the falsifiable half
+// of the exclusion. The completing subject here is an ORDINARY thought t1
+// whose plan happens to contain a synthesized check (verify-1) and the
+// check's follow-up (f1): the class guard at cleanup.go:196 cannot fire for
+// t1, so the only thing keeping the check follow-up out of the plan's stages
+// is the stage filter at cleanup.go:203. Delete that conjunct and this test
+// fails — a plan_closed cleanup is queued for the ordinary subject.
+//
+// This shape is deliberately different from
+// TestPlanClosedSkipsCheckFollowUpCleanup: there the subject is itself in the
+// check's class (g inherits it from f1), so :196 returns first and the
+// assertion holds whether or not :203 still excludes the follow-up. Only this
+// graph pins :203 on its own.
+func TestPlanClosedSkipsCheckFollowUpWithOrdinarySubject(t *testing.T) {
+	backend := inmem.New()
+	r := newRecordingRunner()
+	n := New("cleanup-check-followup-ordinary-navi",
+		WithRunner(r),
+		WithWorkers(2),
+		WithShortTermMemory(),
+	)
+	if err := n.Datastores.Add(memoryCandidate(backend)); err != nil {
+		t.Fatal(err)
+	}
+
+	cancel, done := startServing(t, n)
+	defer stopServing(t, cancel, done)
+
+	// t1 is the plan's head and an ordinary stage; verify-1 is the closing
+	// check; f1 is the follow-up the check queued, so it depends on both.
+	now := time.Now().UTC()
+	for _, tt := range []*thought.Thought{
+		{
+			ID: "verify-1", Prompt: "check the plan", Priority: 4, Status: thought.ThoughtPending,
+			Metadata:  map[string]string{thought.MetadataRole: thought.RoleVerification},
+			CreatedAt: now, UpdatedAt: now,
+		},
+		{
+			ID: "t1", Prompt: "stage one", Status: thought.ThoughtPending,
+			CreatedAt: now, UpdatedAt: now,
+		},
+		{
+			ID: "f1", Prompt: "follow-up on the gap found by the check",
+			DependsOn: []string{"t1", "verify-1"}, Status: thought.ThoughtPending,
+			CreatedAt: now, UpdatedAt: now,
+		},
+	} {
+		if err := n.Thoughts.Enqueue(tt); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	r.release()
+	waitStatus(t, n, "f1", "complete")
+
+	// Every member of the component has now completed, so the sweeper has run
+	// for the ordinary subject as well as the class ones. None of them may
+	// leave a plan_closed cleanup behind.
+	time.Sleep(250 * time.Millisecond)
+	for _, x := range n.Thoughts.GetThoughts() {
+		if x.Metadata[thought.MetadataCleanupTrigger] == thought.CleanupPlanClosed {
+			t.Fatalf("ordinary subject's plan closed with cleanup %s; a check follow-up is not a plan stage", x.ID)
+		}
+	}
+}

@@ -620,3 +620,320 @@ func ids(ts []*thought.Thought) []string {
 	}
 	return out
 }
+
+// TestCheckFollowUpIsTerminal pins NAVI-690 part (b)'s runtime bound: the one
+// bounded follow-up a check may queue (see planClosePrompt) names the check in
+// its depends_on, so an explicit edge puts it inside the checked plan's
+// dependency-connected component. It must not read as a plan: it is terminal,
+// so nothing closes over it and it mints no check of its own (ADR 0016
+// decision 3). Without the bound the follow-up would read as the plan's sink,
+// a fresh plan id would derive from it, and a second verify-<planID> would be
+// queued.
+func TestCheckFollowUpIsTerminal(t *testing.T) {
+	r := newRecordingRunner()
+	n := New("planclose-followup", WithRunner(r), WithWorkers(2))
+
+	cancel, done := startServing(t, n)
+	defer stopServing(t, cancel, done)
+
+	stage(t, n, "t1")
+	stage(t, n, "t2", "t1")
+	r.release()
+
+	waitStatus(t, n, "t2", "complete")
+	check := waitForThought(t, n, isSynthesizedCheck, "the plan's closing check")
+	waitStatus(t, n, check.ID, "complete") // the check ran: a follow-up is legal
+
+	// The follow-up exactly as planClosePrompt sanctions it: an explicit
+	// depends_on naming the check, and no metadata marker at all.
+	now := time.Now().UTC()
+	if err := n.Thoughts.Enqueue(&thought.Thought{
+		ID: "followup-1", Prompt: "close the gap the check found", Priority: 4,
+		Status: thought.ThoughtPending, DependsOn: []string{check.ID},
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	waitStatus(t, n, "followup-1", "complete")
+	time.Sleep(250 * time.Millisecond)
+	if got := verifications(n); len(got) != 1 {
+		t.Fatalf("a terminal check follow-up was closed as a plan: %v", ids(got))
+	}
+}
+
+// TestCheckFollowUpChildIsNotAPlanStage pins NAVI-690 part (a)'s transitive
+// bound: the exclusion of a check's follow-up must inherit along the lineage,
+// not stop at the follow-up itself. Two hops from the check, the child is
+// still not a plan stage — otherwise it becomes the plan's new sink, a fresh
+// plan id derives from it, and a second verify-<planID> is queued.
+func TestCheckFollowUpChildIsNotAPlanStage(t *testing.T) {
+	r := newRecordingRunner()
+	n := New("planclose-followup-hop", WithRunner(r), WithWorkers(2))
+
+	cancel, done := startServing(t, n)
+	defer stopServing(t, cancel, done)
+
+	stage(t, n, "t1")
+	stage(t, n, "t2", "t1")
+	r.release()
+
+	waitStatus(t, n, "t2", "complete")
+	check := waitForThought(t, n, isSynthesizedCheck, "the plan's closing check")
+	waitStatus(t, n, check.ID, "complete")
+
+	now := time.Now().UTC()
+	if err := n.Thoughts.Enqueue(&thought.Thought{
+		ID: "f1", Prompt: "close the gap the check found", Priority: 4,
+		Status: thought.ThoughtPending, DependsOn: []string{check.ID},
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitStatus(t, n, "f1", "complete")
+
+	// The follow-up's own child: the second hop from the check.
+	stage(t, n, "g", "f1")
+	waitStatus(t, n, "g", "complete")
+	time.Sleep(250 * time.Millisecond)
+
+	if got := verifications(n); len(got) != 1 {
+		t.Fatalf("a follow-up's own child was closed as a plan stage: %v", ids(got))
+	}
+}
+
+// TestCheckFollowUpIsExcludedFromStages pins NAVI-690 part (b)'s stage filter
+// on its own: a check's follow-up is not a plan stage, so a re-close of the
+// growing plan forms over the plan's real sinks and never names the
+// follow-up's lineage. The re-close (a new sink) is what defeats the
+// sameIDSet dedupe that would otherwise mask the filter at the first close.
+func TestCheckFollowUpIsExcludedFromStages(t *testing.T) {
+	r := newRecordingRunner()
+	n := New("planclose-followup-stagefilter", WithRunner(r), WithWorkers(2))
+
+	cancel, done := startServing(t, n)
+	defer stopServing(t, cancel, done)
+
+	stage(t, n, "t1")
+	stage(t, n, "t2", "t1")
+	r.release()
+
+	waitStatus(t, n, "t2", "complete")
+	first := waitForThought(t, n, isSynthesizedCheck, "the check for the drained plan")
+	waitStatus(t, n, first.ID, "complete")
+
+	now := time.Now().UTC()
+	if err := n.Thoughts.Enqueue(&thought.Thought{
+		ID: "f1", Prompt: "close the gap the check found", Priority: 4,
+		Status: thought.ThoughtPending, DependsOn: []string{first.ID},
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitStatus(t, n, "f1", "complete")
+
+	// The plan grows a new sink. The re-close sees the whole component
+	// {t1, t2, first, f1, t3} and must still name only t3.
+	stage(t, n, "t3", "t2")
+	waitStatus(t, n, "t3", "complete")
+
+	second := waitForThought(t, n, func(x *thought.Thought) bool {
+		return isSynthesizedCheck(x) && x.ID != first.ID
+	}, "the check for the re-closed plan")
+	if !sameIDSet(second.DependsOn, []string{"t3"}) {
+		t.Fatalf("re-close sinks = %v, want the plan's stage [t3], not the follow-up's lineage", second.DependsOn)
+	}
+	if strings.Contains(second.Prompt, "f1") {
+		t.Fatalf("the re-close was formed over the follow-up's lineage:\n%s", second.Prompt)
+	}
+	waitStatus(t, n, second.ID, "complete")
+
+	if len(verifications(n)) != 2 {
+		t.Fatalf("re-closed plan produced %d checks, want 2: %v", len(verifications(n)), ids(verifications(n)))
+	}
+}
+
+// TestPlanClosedMemoryCleanupIsNotAPlan pins NAVI-690 part (a). A plan's
+// memory cleanup depends on the plan's sinks (cleanup.go), so it lands inside
+// the drained plan's dependency-connected component and would read as the sink
+// the plan ends at. It must not: the check is formed over the plan, and a
+// completed cleanup is never closed by a check over its own lineage (ADR 0016;
+// ADR 0039 decision 5 — no cleanup off a cleanup).
+//
+// The cleanup is enqueued while the plan is still gated and only then is the
+// gate released: otherwise the check forms before the cleanup exists and the
+// test passes vacuously (NAVI-690 review item 3).
+func TestPlanClosedMemoryCleanupIsNotAPlan(t *testing.T) {
+	r := newRecordingRunner()
+	n := New("planclose-cleanup", WithRunner(r), WithWorkers(2))
+
+	cancel, done := startServing(t, n)
+	defer stopServing(t, cancel, done)
+
+	stage(t, n, "t1")
+	stage(t, n, "t2", "t1")
+
+	// The cleanup cleanup.go queues for a drained plan: self-scheduled,
+	// tagged as a memory cleanup, depending on the plan's sink. Queued
+	// before the gate opens, so it is already in the plan's component
+	// when the closing check is formed.
+	now := time.Now().UTC()
+	if err := n.Thoughts.Enqueue(&thought.Thought{
+		ID: "cleanup-plan-1", Prompt: "move the residue out", Priority: 4,
+		Status: thought.ThoughtPending, DependsOn: []string{"t2"},
+		Metadata: map[string]string{
+			thought.MetadataRole:   thought.RoleMemoryCleanup,
+			thought.MetadataOrigin: thought.OriginSelf,
+		},
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	r.release()
+
+	waitStatus(t, n, "t2", "complete")
+	check := waitForThought(t, n, isSynthesizedCheck, "the plan's closing check")
+
+	// The cleanup really is queued in the component the check was formed
+	// over — the state the old, vacuous version never reached.
+	if _, err := n.Thoughts.GetThought("cleanup-plan-1"); err != nil {
+		t.Fatalf("the memory cleanup was not queued when the check formed; the test would be vacuous: %v", err)
+	}
+
+	// The check reads the plan's stages, not the cleanup hanging off them.
+	if !sameIDSet(check.DependsOn, []string{"t2"}) {
+		t.Fatalf("check depends_on = %v, want the plan's sink [t2], not the cleanup", check.DependsOn)
+	}
+	if strings.Contains(check.Prompt, "cleanup-plan-1") {
+		t.Fatalf("the check was formed over the cleanup's lineage:\n%s", check.Prompt)
+	}
+
+	// And the cleanup completing is not a plan draining: no second check.
+	waitStatus(t, n, "cleanup-plan-1", "complete")
+	time.Sleep(250 * time.Millisecond)
+	if got := verifications(n); len(got) != 1 {
+		t.Fatalf("a completed memory cleanup produced a closing check of its own lineage: %v", ids(got))
+	}
+}
+
+// TestPlanClosePromptNamesTheSanctionedNextStep pins NAVI-690 part (b): the
+// prompt says what a check that finds a real gap may do next, so it does not
+// improvise a plan or a multi-thought handoff on its own.
+func TestPlanClosePromptNamesTheSanctionedNextStep(t *testing.T) {
+	now := time.Now().UTC()
+	prompt := planClosePrompt([]*thought.Thought{
+		{ID: "t1", Prompt: "do the thing", Status: thought.ThoughtComplete, CreatedAt: now, UpdatedAt: now},
+		{ID: "t2", Prompt: "finish the thing", Status: thought.ThoughtComplete, CreatedAt: now.Add(time.Second), UpdatedAt: now},
+	})
+	for _, want := range []string{
+		"Verify what the plan actually produced",
+		"not to extend it",
+		"single bounded follow-up thought",
+		"`thoughts_create`",
+		"`depends_on`",
+		"One check, at most one follow-up",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("plan-close prompt does not mention %q:\n%s", want, prompt)
+		}
+	}
+}
+
+// TestCheckFollowUpSurvivesRoleMetadataRewrite pins blocker 1 of the NAVI-690
+// review: the check-follow-up class must not be defeatable through
+// model-writable metadata. A model that clears `role` on a synthesized check
+// (thoughts_update merges metadata; only origin and implicit_dep are refused)
+// used to turn isSynthesizedCheck false, so its dependents stopped being
+// classified and the check-spawns-check recursion reopened. The class is
+// derived from the runtime-minted `verify-` id prefix, which is written once at
+// enqueue and never rewritten.
+//
+// One worker holds the plan so the check stays pending (not yet claimed) while
+// the test rewrites its metadata; the check is then released and completed
+// before the follow-up is queued, as the review's reproduction did.
+func TestCheckFollowUpSurvivesRoleMetadataRewrite(t *testing.T) {
+	r := newRecordingRunner()
+	n := New("planclose-followup-role-rewrite", WithRunner(r), WithWorkers(1))
+
+	cancel, done := startServing(t, n)
+	defer stopServing(t, cancel, done)
+
+	stage(t, n, "t1")
+	stage(t, n, "t2", "t1")
+	r.release()
+
+	waitStatus(t, n, "t2", "complete")
+	check := waitForThought(t, n, isSynthesizedCheck, "the plan's closing check")
+	waitStatus(t, n, check.ID, "complete")
+
+	// The model clears the role metadata on the completed check — the review's
+	// reproduction. A completed record is immutable, so the write goes through
+	// the queue's metadata merge; the class must survive it.
+	if err := n.Thoughts.MergeMetadata(check.ID, map[string]string{thought.MetadataRole: ""}); err != nil {
+		t.Fatalf("clearing the check's role metadata: %v", err)
+	}
+
+	// Queue the prompt-sanctioned follow-up with no metadata marker at all.
+	now := time.Now().UTC()
+	if err := n.Thoughts.Enqueue(&thought.Thought{
+		ID: "followup-1", Prompt: "close the gap the check found", Priority: 4,
+		Status: thought.ThoughtPending, DependsOn: []string{check.ID},
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitStatus(t, n, "followup-1", "complete")
+	time.Sleep(250 * time.Millisecond)
+
+	if got := verifications(n); len(got) != 1 {
+		t.Fatalf("a check whose role metadata was cleared was closed over: %v", ids(got))
+	}
+}
+
+// TestCheckFollowUpWhileCheckIsInFlight pins the other half of the same
+// blocker: the follow-up names its check in depends_on while that check is
+// still pending, and the class must hold then too — otherwise a plan that
+// grows while the check is in flight would close over the follow-up. The
+// in-flight check is a model-queued verification (no verify- prefix, so the
+// prefix alone would not classify it), which is the shape that needs the
+// in-flight arm of the walk.
+func TestCheckFollowUpWhileCheckIsInFlight(t *testing.T) {
+	r := newRecordingRunner()
+	n := New("planclose-followup-in-flight", WithRunner(r), WithWorkers(2))
+	cancel, done := startServing(t, n)
+	defer stopServing(t, cancel, done)
+
+	now := time.Now().UTC()
+	stage(t, n, "t1")
+
+	// A model-queued check: tagged verification, but no runtime `verify-` id.
+	if err := n.Thoughts.Enqueue(&thought.Thought{
+		ID: "model-check", Prompt: "check the plan", Priority: 4,
+		Status: thought.ThoughtPending, DependsOn: []string{"t1"},
+		Metadata:  map[string]string{thought.MetadataRole: thought.RoleVerification},
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Its follow-up, queued while the check is still pending: no metadata at
+	// all, just the dependency edge naming the check.
+	if err := n.Thoughts.Enqueue(&thought.Thought{
+		ID: "f1", Prompt: "close the gap the check found", Priority: 4,
+		Status: thought.ThoughtPending, DependsOn: []string{"model-check"},
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	r.release()
+
+	waitStatus(t, n, "t1", "complete")
+	waitStatus(t, n, "model-check", "complete")
+	waitStatus(t, n, "f1", "complete")
+	time.Sleep(250 * time.Millisecond)
+
+	if got := verifications(n); len(got) != 0 {
+		t.Fatalf("a check follow-up queued while its check was pending was closed over: %v", ids(got))
+	}
+}
