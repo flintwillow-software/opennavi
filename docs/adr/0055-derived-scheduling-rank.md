@@ -61,7 +61,7 @@ just another state change that triggers a fresh recompute.
 **4. The rank is recomputed at the top of `sortPending`, not at the 16 call
 sites (11 in `thought/queue.go`, 3 in `thought/reconcile.go`, and one each in
 `thought/routing.go` and `thought/update.go`).** Every ordering path — enqueue,
-bump, resume, respond, retry, cancel, end-of-turn auto-continue, crash recovery,
+bump, resume, respond, retry, cancel of a live (paused) thought, end-of-turn auto-continue, crash recovery,
 adoption — REACHES `sortPending`, so computing there means no call site has to
 know the rank exists and none can forget to refresh it. `Dequeue` was the
 exception: it ordered the pending slice without re-ranking, so a claim that
@@ -69,10 +69,14 @@ changed the live set could leave the survivors stale. That is now covered by an
 explicit `sortPending()` inside `Dequeue` (NAVI-708), pinned by
 `TestClaimReranksTheRemainingSiblings`. The terminal paths (`Complete`, `Fail`,
 `Cancel`) do not call it directly either. `Complete` and `Fail` end in
-`resumeVictimsOf`, and so does the *paused* branch of `Cancel` (`cancelLocked`);
-a pending `Cancel` never reaches it — the thought was never live, so it parked
-no victims — and returns from CANCELLED. Option (a) of the PR #554 review, no
-code change; pinned by `TestTerminalPathReranksTheSurvivingSiblings`. The
+`resumeVictimsOf`, whose last statement is an unconditional `sortPending()`, and
+so does the *paused* branch of `Cancel` (`cancelLocked`) — cancelling a live
+thought ends its chain exactly as a completion does. A *pending* `Cancel` skips
+it, correctly: a thought that was never live contributed nothing to its
+lineage's liveness, so removing it cannot leave a sibling's rank stale. Option
+(a) of the PR #554 review, no code change; all three terminal paths are pinned by
+`TestTerminalPathReranksTheSurvivingSiblings`, whose `Cancel` case pauses the root
+first because `Cancel` refuses a running thought.
 comparator reads the rank map directly and `rebalanceLocked()` runs first in
 the same function, so an entry absent from the map is unreachable.
 
@@ -95,12 +99,18 @@ cannot make an equal-priority thought preempt a runner (decision 10). Because
 the bonus lives in a rank that is structurally not a priority, it cannot
 reintroduce the fixed preemption threshold decision 2 removed.
 
-**6. ADR 0035 decisions 2, 5, 7, 9 and 10 are untouched.** Preemption is still
-strictly-higher-wins (2); the self-scheduled clamp (5) and the resume path (9)
-are unchanged; the reservation (7) and the equal-priority rule (10) are
-unchanged. What this ADR extends is decision 4's tiebreak, and only by
-inserting one key — the chain bonus — between urgency and arrival. The order is
-urgency, then chain bonus, then arrival, then id, and it is total because id is unique.
+**6. ADR 0035 decisions 2, 5, 9 and 10 are untouched, and so is the slot-type
+reservation.** Preemption is still strictly-higher-wins (2); the self-scheduled
+clamp (5) and the resume path (9) are unchanged; the equal-priority rule (10) is
+unchanged. The reservation itself is not an ADR 0035 decision: it is stated in
+ADR 0035's Context (a thought at priority ≤ `HighPriorityThreshold` may use
+reserved slots) and narrowed in ADR 0050 decision 7, where a preemptor is exempt
+from it — neither is widened here. ADR 0035 decision 7 makes a different claim,
+that preemption is *cooperative, and stated rather than implied*, and it is
+untouched too: re-ranking the pending list cannot change when a parked thought
+yields. What this ADR extends is decision 4's tiebreak, and only by inserting one
+key — the chain bonus — between urgency and arrival. The order is urgency, then
+chain bonus, then arrival, then id, and it is total because id is unique.
 
 **7. Idempotent under concurrent enqueues.** All mutation is under `q.mu`, and
 `rebalanceLocked()` is a deterministic pure function of the snapshot, so a
@@ -163,7 +173,7 @@ lost, and no interleaving that leaves a pending thought unranked.
 2. Is one step of bonus enough for a long chain, or does a chain with many
    stages behind a running head want to accumulate? A cumulative bonus would
    need a floor to stop starvation of fresh work, which is exactly ADR 0035
-   open question 1's neighbourhood.
+   open question 2's neighbourhood.
 3. The bonus is invisible in the portal today: a reader sees the order but not
    why. Exposing the rank (or just the chain bonus) on a queue view would make
    the ordering answerable, at the cost of a new observable field.

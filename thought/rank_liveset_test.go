@@ -184,9 +184,11 @@ func TestClaimKeepsSiblingOrderWithALiveRoot(t *testing.T) {
 // TERMINAL state, so its lineage has no live member any more and its pending
 // siblings are fresh peers, not a half-done chain.
 //
-// Complete and Fail do not call sortPending themselves — but both end in
+// No terminal path calls sortPending itself. Complete and Fail end in
 // resumeVictimsOf, whose LAST statement is an unconditional q.sortPending()
-// (option (a) of the PR #554 review, and no code change at all). That re-rank
+// (option (a) of the PR #554 review, and no code change at all), and the paused
+// branch of Cancel reaches it the same way — a cancelled root ends its chain
+// exactly as a completed one does. That re-rank
 // takes b and c from bonus 0 to bonus 1: root is TERMINAL, so its lineage has
 // no live member any more and the survivors become fresh peers. All three are
 // then bonus 1, so arrival decides — d (the older fresh peer) first, then b,
@@ -202,6 +204,14 @@ func TestTerminalPathReranksTheSurvivingSiblings(t *testing.T) {
 	}{
 		{"Complete", func(q *Queue) error { return q.Complete("root", "done") }},
 		{"Fail", func(q *Queue) error { return q.Fail("root", "boom") }},
+		{"Cancel", func(q *Queue) error {
+			// Cancel refuses a running thought, so pause the root first; the
+			// paused branch is the one that releases victims and re-ranks.
+			if err := q.PauseWithCheckpoint("root", nil); err != nil {
+				return err
+			}
+			return q.Cancel("root")
+		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
