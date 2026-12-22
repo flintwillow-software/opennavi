@@ -46,8 +46,9 @@ bonus asc, then arrival asc, then id asc — `id` last and unique, so the order
 is total and does not depend on the input permutation.
 
 **2. The chain bonus is the whole rebalance.** `chainBonus` is `0` when the
-thought's lineage root has a *sibling* in `running` or `paused` — that is, the
-thought is the next stage of a chain that is half-done — and `1` otherwise. A
+thought's lineage has a live member in `running` or `paused` — the lineage root
+itself or a sibling — that is, the thought is the next stage of a chain that is
+half-done — and `1` otherwise. A
 half-done chain's next stage therefore precedes a fresh peer at the same
 urgency, and nothing else about the order moves: urgency is still the first
 key, so a p0 fresh thought still beats a p5 chain stage.
@@ -88,7 +89,7 @@ added ONE `q.sortPending()` at the end of `reconcileOnce`'s adoption loop —
 after `q.settlePendingDependents(&evts)` and immediately before
 `q.mu.Unlock()` (`thought/reconcile.go:212`) — rather than an edit in each
 branch: one pass over the whole loop, mirroring `recover()` at
-`thought/queue.go:259`, not a paused-only rule. Pinned by
+`thought/queue.go:260`, not a paused-only rule. Pinned by
 `TestPausedAdoptionReranksThePendingSiblings`.
 
 **5. Capacity and preemption are untouched.** `reservedSlotBand`,
@@ -123,8 +124,9 @@ lost, and no interleaving that leaves a pending thought unranked.
 - A half-done chain keeps its place against a stream of equally-urgent fresh
   work, which is what the chain's invested first stage has earned. It does not
   outrank anything more urgent: the bonus sits *below* urgency.
-- The bonus is bounded. It applies only where a sibling is already running or
-  paused, and it reorders within one urgency only: a fresh peer at the same
+- The bonus is bounded. It applies only where a live member of the lineage —
+  the root itself or a sibling — is already running or paused, and it reorders
+  within one urgency only: a fresh peer at the same
   urgency is ordered behind every pending member of that half-done chain (they
   all carry the same, lowest, bonus), not merely behind the one stage already
   running — and a p0 still cuts in front of everything.
