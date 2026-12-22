@@ -105,8 +105,12 @@ func (c *Client) issueUpdate(ctx context.Context, args map[string]any) (string, 
 		return "", err
 	}
 
+	curStatus := stringField(issue, "status")
 	set := map[string]any{}
 	var changed []string
+	// wroteFrom/wroteTo is the status transition actually written, kept so the poll
+	// can be told this change was the navi's own (NAVI-692).
+	var wroteFrom, wroteTo string
 	if raw, ok := args["status"]; ok {
 		name := strings.TrimSpace(asString(raw))
 		if name == "" {
@@ -119,8 +123,37 @@ func (c *Client) issueUpdate(ctx context.Context, args map[string]any) (string, 
 		if status == "" {
 			return "", fmt.Errorf("huly: no issue status named %q", name)
 		}
-		set["status"] = status
-		changed = append(changed, "status")
+		if status != curStatus {
+			set["status"] = status
+			// Record the transition against the LAST OBSERVED BASELINE, not the
+			// fresh read: the poll matches (prev, status) where prev is that
+			// baseline, so a chain of self-writes inside one poll interval
+			// (A->B->C with no poll between) must all record from=A for the
+			// poll's (A,C) comparison to match. The baseline does not move until
+			// a poll observes it, so ONE row already covers the whole chain.
+			// Fall back to the fresh read when the poll has never seen the issue
+			// (no inbound half, or a first sighting), and when the pending record
+			// cannot explain the fresh read. Residual: the invalidating DELETE can
+			// itself fail (the code WARNS and continues), so a surviving record can
+			// still suppress a later human move to its recorded destination inside
+			// the window.
+			from := curStatus
+			if observed, ok := c.observedStatus(stringField(issue, "_id")); ok && observed != curStatus {
+				// Trust the poll's baseline only when the pending record spans
+				// exactly this step: it must start at the observed baseline AND
+				// end at the status just read. Checking the destination alone
+				// proves only that some write landed on curStatus, not that the
+				// baseline was set by our own write — after an UNOBSERVED human
+				// move the second write of a chain would otherwise re-adopt the
+				// stale baseline and swallow that human change (NAVI-692).
+				pendingFrom, pendingTo, ok2 := c.pendingSelfWrite(stringField(issue, "_id"))
+				if ok2 && pendingFrom == observed && pendingTo == curStatus {
+					from = observed
+				}
+			}
+			wroteFrom, wroteTo = from, status
+			changed = append(changed, "status")
+		}
 	}
 	if raw, ok := args["assignee"]; ok {
 		assignee, err := c.personRef(ctx, asString(raw))
@@ -161,6 +194,14 @@ func (c *Client) issueUpdate(ctx context.Context, args map[string]any) (string, 
 	}
 	if err := c.tx(ctx, transaction); err != nil {
 		return "", err
+	}
+	if wroteTo != "" {
+		// The write landed: remember the transition, so the inbound poll reads the
+		// change coming back as the navi's own echo rather than a new event
+		// (NAVI-692).
+		if err := c.recordSelfStatus(stringField(issue, "_id"), wroteFrom, wroteTo); err != nil && c.warn != nil {
+			c.warn("huly: could not record the self status write; an echo may be enqueued", "err", err)
+		}
 	}
 	out, err := json.Marshal(map[string]any{
 		"ok": true, "issue": stringField(issue, "identifier"), "updated": changed,

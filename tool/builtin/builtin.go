@@ -239,6 +239,13 @@ func makeShellExec(workDir string) (registry.ToolDefinition, func(map[string]any
 
 		cmd := exec.CommandContext(ctx, "/bin/sh", "-c", command)
 		cmd.Dir = dir
+		// A timeout must kill the whole process group: the shell's children
+		// keep the output pipe open otherwise and CombinedOutput blocks past
+		// the deadline (NAVI-728). WaitDelay is a backstop for a child that
+		// escaped the group (setsid): after the shell is gone, the pipes are
+		// force-closed so Wait returns instead of blocking on the reader.
+		configureProcessGroup(cmd)
+		cmd.WaitDelay = 5 * time.Second
 		out, err := cmd.CombinedOutput()
 
 		var sb strings.Builder

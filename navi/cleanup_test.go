@@ -191,7 +191,7 @@ func TestCleanupDoesNotRecurse(t *testing.T) {
 }
 
 // TestPlanClosedSkipsCheckFollowUpCleanup: the check-follow-up class is
-// terminal (ADR 0016 decision 3; ADR 0055). A plan whose only remaining
+// terminal (ADR 0016 decision 3; ADR 0056). A plan whose only remaining
 // members are a check's follow-up — or the follow-up's own child — drains
 // without a plan-closed cleanup, while an ordinary drained plan still gets
 // one (a blanket "never schedule" fails the negative half below).

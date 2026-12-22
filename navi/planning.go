@@ -42,7 +42,7 @@ func (n *Navi) planFirstStep(t *thought.Thought) {
 		return
 	}
 	// The check-follow-up class is excluded here too (ADR 0016 decision 3;
-	// ADR 0055): a follow-up that tripped Assess would split and mint its own
+	// ADR 0056): a follow-up that tripped Assess would split and mint its own
 	// verify-<planID>, which is a check spawning a check. A follow-up is
 	// recognised from its durable depends_on edge, so read the snapshot for
 	// that edge — planFirstStep has no snapshot parameter of its own, and the

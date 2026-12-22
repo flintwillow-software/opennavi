@@ -116,7 +116,22 @@ Handle API exposed as `n.Thoughts`:
 
 Semantics preserved from today's queue: priority scheduling, slot management,
 preemption, foreground reservation, crash recovery, park-with-checkpoint, and
-memory-first persistence with a dirty-set flusher. `Respond`,
+memory-first persistence with a dirty-set flusher.
+
+**Park reasons and a graceful restart (NAVI-727).** `ParkReason` is what a
+restart does with a paused row:
+
+| `park_reason` | Who stamps it | On the next start |
+|---|---|---|
+| `preempted` | a strictly-higher-priority arrival (with `PreemptedBy`) | stays paused — its preemptor's release edge is the resume path |
+| `deliberate` | a person or the navi chose it: `Resume`'s counterpart `Pause`/`PauseWithCheckpoint`, `ParkWithReason` (shelf), `thoughts_update status: pause`, the active-stop gesture | **stays paused** — the queue must not resurrect work someone stopped (ADR 0035 decision 8) |
+| `interrupted` | the runtime when the run's ctx is cancelled at shutdown (`runOne` parks with the checkpoint + handoff floor) | **resumed** — recovery (`recover()` and the reconcile adoption of a late-bound datastore) turns it back to `pending`; the process that stamped it is gone, so it was park-not-kill, not a decision |
+
+A cancelled worker stops claiming (`workLoop` checks `ctx.Err()` before
+`Dequeue`), so a shutdown parks only the claim already in flight — not the
+claimable queue behind it. `Resume` clears the park reason and release edge,
+so a thought resumed from an interrupted park and then paused deliberately is
+a deliberate pause. `Respond`,
 `CloseAwaiting`, `Stop`, `EndTurn`, and the graph mutations (`Update`,
 `UpdateDependencies`, `InsertBetween`) live on the concrete `*thought.Queue`
 the navi holds (`n.Thoughts`) — `ThoughtSystem` is deliberately not widened,
@@ -348,9 +363,18 @@ floor, and the victim is auto-resumed when its preemptor reaches a terminal
 state or parks in `awaiting_input`. What changed (ADR 0050 decision 7) is that
 a **strictly-higher-priority non-foreground thought may preempt a
 lower-priority foreground thought**: `preemptCandidate` no longer skips a
-foreground-slot victim for a non-foreground preemptor. At an equal victim
-priority a non-foreground preemptor prefers a normal-slot victim
-(`preferNormalSlotVictim`) — a preference, not a guard. An `awaiting_input`
+foreground-slot victim for a non-foreground preemptor.
+
+**The equal-priority tiebreak (NAVI-707).** Between two victims of equal
+(lowest) priority the choice is lexicographic: a strictly shallower
+`chainDepth` wins — both depths are computed once, inline in
+`preferVictimOnTie` — and slot type is only a strict secondary, consulted at
+equal depth through `preferNormalSlotVictim`. The qualifier matters, because
+`preferNormalSlotVictim` returns false for a FOREGROUND preemptor: the
+slot-type secondary only bites for a non-foreground arrival, including the
+foreground-slot-versus-normal-slot choice ADR 0050 decision 7 opened.
+
+An `awaiting_input`
 conversation is never a preemption victim: it holds no slot and is not in
 `q.running`.
 
@@ -943,7 +967,7 @@ the model noticed an inaccuracy at the end of a stage and moved on.
   walk, so a thought depending on a follow-up is in the class too — never from
   model-supplied metadata; it is hence neither a plan stage nor ever closed over,
   and `navi/planning.go`'s `planFirstStep` does not plan it either (ADR 0016
-  decision 3; see `../adr/0055-a-check-follow-up-is-terminal.md`).
+  decision 3; see `../adr/0056-a-check-follow-up-is-terminal.md`).
 - **Plan close has two triggers: completion and a graph change.** A rewire can
   make a plan succeed with no `EventCompleted` firing at all — removing a
   pending member from the component, or attaching an already-complete thought —

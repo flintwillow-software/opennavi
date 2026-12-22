@@ -31,6 +31,26 @@ type Client struct {
 	cfg  Config
 	http *http.Client
 
+	// selfStatus remembers the statuses this client wrote, so the inbound poll
+	// can tell the echo of the navi's own write from a change someone else
+	// made (NAVI-692). It is nil when the client has no inbound half, and the
+	// helpers tolerate that.
+	selfStatus *seenStore
+
+	// selfWindow is how long a recorded self-write stays eligible for
+	// suppression: at least a poll interval, so the echo that lands on the next
+	// poll is caught, and wide enough that a poll running late still is
+	// (NAVI-692).
+	selfWindow time.Duration
+	// now is the clock this client stamps its self-write records with. It is
+	// nil until the inbound half is wired (NAVI-692); stamp() falls back to the
+	// wall clock, so a client with no inbound half behaves as it did before.
+	now func() time.Time
+
+	// warn reports a problem a tool can survive — recording a self-write
+	// failed, so an echo may be enqueued (NAVI-692). Nil when unwired.
+	warn func(msg string, args ...any)
+
 	mu   sync.Mutex
 	sess *session
 }
@@ -70,6 +90,73 @@ func newClient(cfg Config) *Client {
 		hc = &http.Client{Timeout: defaultTimeout}
 	}
 	return &Client{cfg: cfg, http: hc}
+}
+
+// stamp is the instant a self-write record is made and a polled change is aged
+// against: the connector's clock when the inbound half wired one, the wall clock
+// otherwise (NAVI-692).
+func (c *Client) stamp() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+// recordSelfStatus notes that this client just wrote from->to on the issue, so
+// the inbound poll can recognise that change coming back as its own echo and not
+// enqueue a thought for it (NAVI-692). It is a no-op on a client with no inbound
+// half.
+func (c *Client) recordSelfStatus(issueID, from, to string) error {
+	if c.selfStatus == nil {
+		return nil
+	}
+	return c.selfStatus.recordSelfStatus(issueID, from, to, c.stamp())
+}
+
+// invalidateSelfStatus drops any recorded self-write for issueID whose recorded
+// destination is not the status just observed.
+func (c *Client) invalidateSelfStatus(issueID, observed string) error {
+	if c.selfStatus == nil {
+		return nil
+	}
+	return c.selfStatus.invalidateSelfStatus(issueID, observed)
+}
+
+// consumeSelfTransition consumes a pending self-write when the poll sees exactly
+// that from->to transition on exactly that issue, and reports whether it
+// matched. The record is consumed once, so a later real return to the same
+// status is not suppressed by a stale record (NAVI-692). A non-nil error means
+// the consumption could not be decided — the caller warns and EMITS the change,
+// because a change wrongly enqueued is a duplicate and a change wrongly dropped
+// is a lost event.
+func (c *Client) consumeSelfTransition(issueID, from, to string) (bool, error) {
+	if c.selfStatus == nil {
+		return false, nil
+	}
+	return c.selfStatus.consumeSelfTransition(issueID, from, to, c.stamp(), c.selfWindow)
+}
+
+// observedStatus returns the last status the inbound poll saw for the issue,
+// and whether one is known. It is the baseline the poll compares a change
+// against, so it is also the `from` endpoint a self-write record must carry for
+// the echo to match (NAVI-692). False on a client with no inbound half.
+func (c *Client) observedStatus(issueID string) (string, bool) {
+	if c.selfStatus == nil {
+		return "", false
+	}
+	return c.selfStatus.statusOf(issueID)
+}
+
+// pendingSelfWrite returns both endpoints of the self-write still pending on
+// the issue, and whether one is recorded and fresh. The egress update tools use
+// it to tell whether the baseline the poll holds is the navi's own last write
+// rather than someone else's move: they trust the baseline only when the record
+// spans observed->curStatus (NAVI-692). False on a client with no inbound half.
+func (c *Client) pendingSelfWrite(issueID string) (from, to string, ok bool) {
+	if c.selfStatus == nil {
+		return "", "", false
+	}
+	return c.selfStatus.pendingSelfWrite(issueID, c.stamp(), c.selfWindow)
 }
 
 func defaultEnv(name string) string        { return os.Getenv(name) }

@@ -717,7 +717,7 @@ func TestPlanningSmallPromptRunsAsItselfWithAssessmentRecorded(t *testing.T) {
 }
 
 // TestPlanningSkipsCheckFollowUpsButSplitsOrdinaryOnes pins the exclusion in
-// planFirstStep (ADR 0016 decision 3, ADR 0055) from both sides. The prompt in
+// planFirstStep (ADR 0016 decision 3, ADR 0056) from both sides. The prompt in
 // both cases is one the heuristic scores as a plan, so the only thing that can
 // keep the first case from splitting is the check-follow-up guard: a follow-up
 // that tripped Assess would mint its own verify-<planID>, a check spawning a

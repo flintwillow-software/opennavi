@@ -191,7 +191,7 @@ func (c *cleanup) schedulePlanClosed(id string, snapshot []*thought.Thought) {
 	}
 	// A cleanup is not a plan: never chain a cleanup off a cleanup, never
 	// close a verification with a cleanup, and never chain one off a check's
-	// follow-up — that class is terminal (ADR 0016 decision 3; ADR 0055), so
+	// follow-up — that class is terminal (ADR 0016 decision 3; ADR 0056), so
 	// it is not a plan subject.
 	if subject.IsMemoryCleanup() || subject.IsVerification() || isCheckFollowUp(subject, byID) {
 		return

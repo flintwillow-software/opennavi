@@ -12,7 +12,7 @@ tags:
   - verification
 ---
 
-# 0055 — A check's follow-up is terminal
+# 0056 — A check's follow-up is terminal
 
 ## Context
 
