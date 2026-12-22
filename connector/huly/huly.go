@@ -133,13 +133,20 @@ func (c *Connector) Start(ctx context.Context, deps connector.Deps) error {
 	if err := client.connect(ctx); err != nil && deps.Log != nil {
 		deps.Log.Warn("huly connector could not connect; its egress tools will retry", "err", err)
 	}
-	// Wire the inbound half (ADR 0023) onto this same client before publishing
-	// it: the client starts no second connection and resolves no second
-	// credential, and a wiring failure publishes nothing rather than leaving a
-	// live client with a nil self status.
-	seen, interval, err := c.wireInbound(client, deps)
-	if err != nil {
-		return err
+	// The inbound half is wired only when a subscription declares one (ADR
+	// 0023). An egress-only connector creates no state tables, emits no
+	// in-memory-dedupe warning, cannot fail Start on wiring, and leaves
+	// client.selfStatus nil so recordSelfStatus/observedStatus/
+	// consumeSelfTransition are the documented no-ops — no self-write rows
+	// accumulate for a poll that does not exist (NAVI-692).
+	var seen *seenStore
+	var interval time.Duration
+	if len(c.cfg.Subscriptions) > 0 {
+		var err error
+		seen, interval, err = c.wireInbound(client, deps)
+		if err != nil {
+			return err
+		}
 	}
 	c.live.Set(client)
 	return c.startInbound(ctx, deps, seen, interval)

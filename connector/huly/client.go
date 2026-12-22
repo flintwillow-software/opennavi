@@ -116,10 +116,13 @@ func (c *Client) recordSelfStatus(issueID, from, to string) error {
 // consumeSelfTransition consumes a pending self-write when the poll sees exactly
 // that from->to transition on exactly that issue, and reports whether it
 // matched. The record is consumed once, so a later real return to the same
-// status is not suppressed by a stale record (NAVI-692).
-func (c *Client) consumeSelfTransition(issueID, from, to string) bool {
+// status is not suppressed by a stale record (NAVI-692). A non-nil error means
+// the consumption could not be decided — the caller warns and EMITS the change,
+// because a change wrongly enqueued is a duplicate and a change wrongly dropped
+// is a lost event.
+func (c *Client) consumeSelfTransition(issueID, from, to string) (bool, error) {
 	if c.selfStatus == nil {
-		return false
+		return false, nil
 	}
 	return c.selfStatus.consumeSelfTransition(issueID, from, to, c.stamp(), c.selfWindow)
 }

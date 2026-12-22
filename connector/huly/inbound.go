@@ -241,7 +241,9 @@ func (c *Connector) startInbound(ctx context.Context, deps connector.Deps, seen 
 // wireInbound builds the inbound seen store and wires it, and the self-write
 // suppression window and clocks, onto the client the egress tools will use. It
 // runs BEFORE the client is published, so the published client is never mutated
-// and a wiring failure publishes nothing.
+// and a wiring failure publishes nothing. It is called only when the config
+// declares an inbound half (len(Subscriptions) > 0): an egress-only connector
+// wires nothing — no tables, no warning, no self-write records (NAVI-692).
 func (c *Connector) wireInbound(client *Client, deps connector.Deps) (*seenStore, time.Duration, error) {
 	seen, err := newSeenStore(c.stateDB)
 	if err != nil {
@@ -386,7 +388,15 @@ func (c *Connector) pollSubscription(ctx context.Context, deps connector.Deps, c
 			// echo of a status THIS navi wrote, and a baseline left stale would
 			// make the echo reappear on every later poll (NAVI-692).
 			seen.setStatus(id, status, c.clock())
-			if cl.consumeSelfTransition(id, prev, status) {
+			// A failed consumption is warned and the change is EMITTED: a
+			// consumption that could not be decided has not been shown to be
+			// the echo of this navi's own write, and a change wrongly dropped
+			// is a lost event (NAVI-692).
+			matched, err := cl.consumeSelfTransition(id, prev, status)
+			if err != nil && deps.Log != nil {
+				deps.Log.Warn("huly: self-write invalidation failed; emitting the change", "err", err)
+			}
+			if matched {
 				continue
 			}
 			// The fetch is gated on the subscription declaring the kind the
@@ -842,38 +852,57 @@ ON CONFLICT(issue_id) DO UPDATE SET status_before = excluded.status_before, stat
 // stale entry. In the db branch an observed change that does NOT match
 // INVALIDATES the row for the same reason. Any db error fails toward EMITTING:
 // a change wrongly enqueued is a duplicate thought, a change wrongly dropped is
-// a lost event (NAVI-692).
-func (s *seenStore) consumeSelfTransition(issueID, from, to string, now time.Time, window time.Duration) bool {
+// a lost event (NAVI-692). The error is reported so the caller can warn and
+// emit anyway; a non-nil error always means "not the echo, emit".
+func (s *seenStore) consumeSelfTransition(issueID, from, to string, now time.Time, window time.Duration) (bool, error) {
 	if s.db == nil {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		w, ok := s.selfWrites[issueID]
 		if !ok {
-			return false
+			return false, nil
 		}
 		delete(s.selfWrites, issueID)
-		return w.from == from && w.status == to && selfWriteFresh(w.at, now, window)
+		return w.from == from && w.status == to && selfWriteFresh(w.at, now, window), nil
 	}
 	var haveFrom, haveTo string
 	var raw any
+	// No row is not an error: nothing was recorded for this issue, so there is
+	// no echo to consume.
 	if err := s.db.QueryRow(`SELECT status_before, status, written_at FROM huly_self_status_written WHERE issue_id = ?`, issueID).Scan(&haveFrom, &haveTo, &raw); err != nil {
-		return false
+		return false, nil
 	}
 	at, ok := parseStoredTime(raw)
-	if !ok || haveFrom != from || haveTo != to || !selfWriteFresh(at, now, window) {
-		_, _ = s.db.Exec(`DELETE FROM huly_self_status_written WHERE issue_id = ?`, issueID)
-		return false
+	if !ok {
+		// The timestamp is unreadable, so the row cannot be addressed by value;
+		// it also cannot explain this change. Delete by issue alone and emit.
+		if _, err := s.db.Exec(`DELETE FROM huly_self_status_written WHERE issue_id = ?`, issueID); err != nil {
+			return false, err
+		}
+		return false, nil
+	}
+	if haveFrom != from || haveTo != to || !selfWriteFresh(at, now, window) {
+		// The row cannot explain this change, so it must not survive to
+		// suppress a later one (the mem branch deletes either way). Scope the
+		// delete by the columns actually read — recordSelfStatus upserts
+		// ON CONFLICT(issue_id), so a row rewritten between the read and the
+		// delete carries different values and is left alone.
+		if _, err := s.db.Exec(`DELETE FROM huly_self_status_written WHERE issue_id = ? AND status_before = ? AND status = ? AND written_at = ?`,
+			issueID, haveFrom, haveTo, at.UTC().Format(time.RFC3339Nano)); err != nil {
+			return false, err
+		}
+		return false, nil
 	}
 	res, err := s.db.Exec(`DELETE FROM huly_self_status_written WHERE issue_id = ? AND status_before = ? AND status = ? AND written_at = ?`,
 		issueID, from, to, at.UTC().Format(time.RFC3339Nano))
 	if err != nil {
-		return false
+		return false, err
 	}
 	n, err := res.RowsAffected()
 	if err != nil {
-		return false
+		return false, err
 	}
-	return n == 1
+	return n == 1, nil
 }
 
 // selfWriteFresh reports whether a write at writtenAt is recent enough to
