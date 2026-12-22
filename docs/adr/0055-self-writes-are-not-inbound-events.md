@@ -46,10 +46,18 @@ rather than deduped after the fact.
    `max(2*pollInterval, 5m)`).
 3. A record explains one transition and is spent on it: the first observed change that does
    not match the recorded transition invalidates the record, so a stale record never
-   swallows a change someone else made. A no-op status write records nothing.
+   swallows a change someone else made. The invalidating delete is column-scoped — it
+   matches the columns the record was read by — so a row concurrently rewritten by a later
+   self-write is left alone rather than clobbered; a delete error is surfaced and the caller
+   warns and emits the change anyway (a change wrongly emitted is a duplicate thought, a
+   change wrongly dropped is a lost event); a stored timestamp that cannot be parsed is
+   deleted by `issue_id` alone, and the change is emitted; and no row at all is not an
+   error. A no-op status write records nothing.
 4. The record is persisted in the `huly_self_status_written` table, created in
-   `newSeenStore` beside `huly_seen_events` and `huly_poll_watermark`, so a restart does not
-   replay the echo.
+   `newSeenStore` beside `huly_seen_events` and `huly_poll_watermark` — but only when a
+   state store is wired (`WithStateStore`, the same condition ADR 0023 decision 5's seen-set
+   has). With none, records live in memory only, a restart may replay the echo, and the
+   connector warns that inbound dedupe and the poll watermark are in-memory only.
 5. The connector builds the store and wires the client (`selfStatus`, `selfWindow`, `now`,
    `warn`) in `wireInbound`, before `c.live.Set(client)` in `Start`, so the egress tools and
    the poll goroutine share one instance and the published client is never mutated; a
@@ -68,9 +76,11 @@ itself, which no event-identity dedupe can see.
   ADR 0023 decision 5's permanent `status:<issue>:<status>` event identity still gates a
   return to a status the connector has already emitted.
 - A status flip and flip-back inside the window is delivered at most once for the matching
-  transition, and any non-matching observation in between invalidates the record. That is
-  the intended reading: the navi acted, and it does not need to hear about its own action
-  twice.
+  transition, and any non-matching observation in between invalidates the record. The
+  invalidation is a column-scoped delete: a row concurrently rewritten by a later self-write
+  is left alone rather than clobbered, and a delete error is surfaced with the change
+  emitted anyway. That is the intended reading: the navi acted, and it does not need to hear
+  about its own action twice.
 - The window is derived from the poll interval (`max(2*pollInterval, 5m)`), so a slow poll
   does not leave the echo outside the window it is meant to cover.
 
@@ -85,7 +95,9 @@ itself, which no event-identity dedupe can see.
    same class of problem as asking the model to choose its own audience — the suppression
    belongs in the connector, where the write is known, not in the model's judgement.
 4. **Keep the self-write set in RAM only.** Rejected: a restart replays the echo, which is
-   precisely the reason ADR 0023 decision 5 persists its seen-set.
+   precisely the reason ADR 0023 decision 5 persists its seen-set. (RAM-only is nevertheless
+   what an unwired connector still gets: the store persists only when `WithStateStore` wires
+   one.)
 
 ## Open questions
 
