@@ -398,6 +398,27 @@ func TestDiscordValidateSubscriptionRejectsBadDeclarations(t *testing.T) {
 	}
 }
 
+// TestDiscordValidateSubscriptionsRejectsADuplicateName pins the slice-level
+// rule: the name is the subscription's identity (the seen-set keys on it and the
+// thought id derives from it), so the same name declared twice is refused at
+// composition time rather than colliding at runtime. A nameless declaration is
+// left to validateSubscription's own message.
+func TestDiscordValidateSubscriptionsRejectsADuplicateName(t *testing.T) {
+	ok := []Subscription{
+		{Name: "room", Guilds: []string{"g1"}, Events: []EventKind{EventMessageCreate}},
+		{Name: "dm", Channels: []string{"c1"}, Events: []EventKind{EventMessageCreate}},
+	}
+	if err := validateSubscriptions(ok); err != nil {
+		t.Fatalf("validateSubscriptions(distinct names) = %v, want nil", err)
+	}
+	dupe := append(append([]Subscription{}, ok...),
+		Subscription{Name: " room ", Guilds: []string{"g1"}, Events: []EventKind{EventMessageCreate}})
+	err := validateSubscriptions(dupe)
+	if err == nil || !strings.Contains(err.Error(), "names must be unique") {
+		t.Fatalf("validateSubscriptions(duplicate name) = %v, want the uniqueness error", err)
+	}
+}
+
 func TestDiscordValidateSubscriptionIsEnforcedAtStart(t *testing.T) {
 	cfg := discordCredConfig()
 	// No scope at all: refused at composition rather than listening everywhere.

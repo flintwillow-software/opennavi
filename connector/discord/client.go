@@ -8,34 +8,73 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 )
 
+// TokenSource yields the bearer token for a request. It is an interface rather
+// than a plain string for the same reason Forgejo's is (ADR 0020 decision 8): a
+// credential that must be minted (an OAuth2 token exchange) is expressible
+// without changing the tools, and a test can inject one. A static source reads
+// the reference on every call, so a rotated token is picked up without a
+// restart.
+//
+// An implementation must never write the token it yields to a log, an error, or
+// the transcript.
+type TokenSource interface {
+	// Token returns a usable access token. The context bounds any minting the
+	// source has to do; a static source ignores it. The error must name what is
+	// missing (a reference) and never a secret value.
+	Token(ctx context.Context) (string, error)
+}
+
+// StaticToken is a TokenSource over a credential REFERENCE (ADR 0008): it reads
+// the value from Env at each call, so a rotated token is picked up without a
+// restart and the value is never stored (ADR 0014 decision 6). Ref names an
+// ENVIRONMENT VARIABLE and nothing else: this connector has no file-backed
+// credential.
+type StaticToken struct {
+	// Ref names where the token lives — an environment variable, never the
+	// value (ADR 0008).
+	Ref string
+	// Env resolves Ref. Nil = os.Getenv.
+	Env func(string) string
+}
+
+// Token implements TokenSource. The two failures are deliberately distinct: an
+// undeclared reference is a composition bug and names the field to set, an
+// unset variable is a deployment gap and names the variable. Both fail closed —
+// no request is attempted without a token.
+func (s StaticToken) Token(context.Context) (string, error) {
+	ref := strings.TrimSpace(s.Ref)
+	if ref == "" {
+		return "", fmt.Errorf("discord: no credential declared; set Config.Credential to the reference (ADR 0008)")
+	}
+	env := s.Env
+	if env == nil {
+		env = os.Getenv
+	}
+	token := strings.TrimSpace(env(ref))
+	if token == "" {
+		return "", fmt.Errorf("discord: credential %q is unset; the connector is disabled (fail closed)", ref)
+	}
+	return token, nil
+}
+
 // client is the request-time Discord REST client. It holds the credential
-// REFERENCE and the resolver, not a token: every call resolves the reference
-// so a rotated or newly-set token is used without a restart, and so a missing
-// credential is reported as itself rather than as a failed request.
+// SOURCE, not a token: every call resolves the reference so a rotated or
+// newly-set token is used without a restart, and so a missing credential is
+// reported as itself rather than as a failed request.
 type client struct {
 	base    string
 	channel string
-	ref     string
-	env     func(string) string
+	cred    TokenSource
 	http    *http.Client
 }
 
-// token resolves the credential reference. The two failures are deliberately
-// distinct: an undeclared reference is a composition bug and names the field
-// to set, an unset variable is a deployment gap and names the variable. Both
-// fail closed — no request is attempted without a token.
-func (c *client) token() (string, error) {
-	if c.ref == "" {
-		return "", fmt.Errorf("discord: no credential declared; set Config.Credential to the reference (ADR 0008)")
-	}
-	token := strings.TrimSpace(c.env(c.ref))
-	if token == "" {
-		return "", fmt.Errorf("discord: credential %q is unset; the connector is disabled (fail closed)", c.ref)
-	}
-	return token, nil
+// token resolves the credential through the configured source.
+func (c *client) token(ctx context.Context) (string, error) {
+	return c.cred.Token(ctx)
 }
 
 // send posts a message to a channel: POST /channels/{channel}/messages with
@@ -43,7 +82,7 @@ func (c *client) token() (string, error) {
 func (c *client) send(ctx context.Context, args map[string]any) (string, error) {
 	// The credential first, so a missing token is reported as itself rather
 	// than masked by an argument error.
-	token, err := c.token()
+	token, err := c.token(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -79,7 +118,7 @@ func (c *client) send(ctx context.Context, args map[string]any) (string, error) 
 // reply posts a message that references an earlier one in the same channel:
 // the same POST with message_reference.message_id set.
 func (c *client) reply(ctx context.Context, args map[string]any) (string, error) {
-	token, err := c.token()
+	token, err := c.token(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -117,7 +156,7 @@ func (c *client) reply(ctx context.Context, args map[string]any) (string, error)
 // path-escaped: an emoji is a non-ASCII path segment, and a custom emoji is
 // written name:id.
 func (c *client) react(ctx context.Context, args map[string]any) (string, error) {
-	token, err := c.token()
+	token, err := c.token(ctx)
 	if err != nil {
 		return "", err
 	}

@@ -1,12 +1,42 @@
 package discord
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
 
 	"github.com/flintwillow-software/opennavi/tool"
 )
+
+// ── the credential seam ────────────────────────────────────────────────
+
+// TestDiscordTokenSourceKeepsBothFailClosedMessages pins the two messages the
+// credential seam must keep, now that they live in StaticToken rather than in
+// the client: an undeclared reference names the field to set, an unset variable
+// names the variable, and neither ever yields a token.
+func TestDiscordTokenSourceKeepsBothFailClosedMessages(t *testing.T) {
+	ctx := context.Background()
+	if _, err := (StaticToken{Ref: "  "}).Token(ctx); err == nil ||
+		!strings.Contains(err.Error(), "set Config.Credential to the reference") {
+		t.Fatalf("undeclared reference = %v, want the composition-bug message", err)
+	}
+	src := StaticToken{Ref: "DISCORD_TEST_TOKEN", Env: func(string) string { return "   " }}
+	if _, err := src.Token(ctx); err == nil ||
+		!strings.Contains(err.Error(), `"DISCORD_TEST_TOKEN" is unset`) {
+		t.Fatalf("unset variable = %v, want the deployment-gap message naming the variable", err)
+	}
+	got, err := (StaticToken{Ref: " DISCORD_TEST_TOKEN ", Env: func(string) string { return " tok " }}).Token(ctx)
+	if err != nil || got != "tok" {
+		t.Fatalf("Token() = (%q, %v), want the trimmed value", got, err)
+	}
+	// The client resolves through the configured source, so an injected one is
+	// what every call uses (the seam a test or a minted credential needs).
+	c := newClient(Config{Token: StaticToken{Ref: "X", Env: func(string) string { return "injected" }}})
+	if tok, err := c.token(ctx); err != nil || tok != "injected" {
+		t.Fatalf("client.token() = (%q, %v), want the injected source's token", tok, err)
+	}
+}
 
 // ── channelArg ──────────────────────────────────────────────────────────
 

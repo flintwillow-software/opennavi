@@ -194,6 +194,27 @@ func (e inboundEvent) contextText() string {
 	return strings.TrimSpace(b.String())
 }
 
+// validateSubscriptions rejects the declared set as a whole: each declaration
+// must be servable (validateSubscription), and no two may carry the same NAME.
+// The name is the subscription's identity — the seen-set keys on it and the
+// thought id is derived from it — so two declarations sharing one name collide,
+// and the duplicate is refused at composition time rather than dropped at
+// runtime.
+func validateSubscriptions(subs []Subscription) error {
+	seen := make(map[string]bool, len(subs))
+	for _, s := range subs {
+		if err := validateSubscription(s); err != nil {
+			return err
+		}
+		name := strings.TrimSpace(s.Name)
+		if seen[name] {
+			return fmt.Errorf("subscription %q: declared more than once; names must be unique", s.Name)
+		}
+		seen[name] = true
+	}
+	return nil
+}
+
 // validateSubscription rejects a declaration this binding cannot serve, at
 // composition time rather than by silently dropping events at runtime.
 func validateSubscription(s Subscription) error {

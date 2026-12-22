@@ -79,6 +79,12 @@ const (
 // not a liveness deadline (a timeout is retried, not treated as a failure).
 const gatewayReadPoll = 5 * time.Second
 
+// gatewayWriteTimeout bounds how long a single write blocks. The heartbeat
+// writer and the read loop share the socket, and a peer that has stopped
+// reading would otherwise block the writer forever; the deadline turns that
+// into an error the session can act on (and bounds the teardown wait).
+const gatewayWriteTimeout = 10 * time.Second
+
 // DefaultGatewayBackoffMin/Max bound the reconnect backoff. The first redial
 // is quick (a transient blip should not cost a second of silence); the ceiling
 // keeps a Discord outage from turning into a hot dial loop.
@@ -153,6 +159,9 @@ func (g *gorillaConn) WriteMessage(ctx context.Context, data []byte) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if err := g.conn.SetWriteDeadline(time.Now().Add(gatewayWriteTimeout)); err != nil {
+		return err
+	}
 	return g.conn.WriteMessage(websocket.TextMessage, data)
 }
 
@@ -207,16 +216,14 @@ func (c *Connector) startGateway(ctx context.Context, deps connector.Deps, seen 
 	if len(c.cfg.Subscriptions) == 0 {
 		return nil
 	}
-	for _, sub := range c.cfg.Subscriptions {
-		if err := validateSubscription(sub); err != nil {
-			return err
-		}
+	if err := validateSubscriptions(c.cfg.Subscriptions); err != nil {
+		return err
 	}
 	if deps.ThoughtSystem == nil {
 		return errNoThoughtSystem
 	}
 	cl := newClient(c.cfg)
-	if _, err := cl.token(); err != nil {
+	if _, err := cl.token(ctx); err != nil {
 		if deps.Log != nil {
 			deps.Log.Warn("discord connector has no usable credential; its gateway loop is inert until one is set", "err", err)
 		}
@@ -253,9 +260,17 @@ func (c *Connector) gatewayLoop(ctx context.Context, deps connector.Deps, seen *
 		if ctx.Err() != nil {
 			return
 		}
-		err := c.gatewaySession(ctx, deps, seen)
+		healthy, err := c.gatewaySession(ctx, deps, seen)
 		if ctx.Err() != nil {
 			return
+		}
+		if healthy {
+			// The session reached READY, so the connection was good and the
+			// failure (if any) was not a bad credential or a dead endpoint:
+			// start the redial from the minimum again rather than from an
+			// accumulated backoff. A session that never reached READY does NOT
+			// reset — that is the case the backoff exists for.
+			backoff = min
 		}
 		if deps.Log != nil {
 			deps.Log.Warn("discord gateway session ended; reconnecting (dispatches sent while disconnected are lost — no RESUME in this cut)", "err", err, "backoff", backoff)
@@ -277,15 +292,18 @@ func (c *Connector) gatewayLoop(ctx context.Context, deps connector.Deps, seen *
 }
 
 // gatewaySession runs one connection to completion: HELLO, heartbeat,
-// IDENTIFY, then dispatch until the socket fails or the context is done.
-func (c *Connector) gatewaySession(ctx context.Context, deps connector.Deps, seen *seenStore) error {
+// IDENTIFY, then dispatch until the socket fails or the context is done. It
+// reports whether the session reached READY — the only point at which the
+// credential and the endpoint are both known good — so the caller can tell a
+// healthy reconnect apart from a persistent failure.
+func (c *Connector) gatewaySession(ctx context.Context, deps connector.Deps, seen *seenStore) (healthy bool, err error) {
 	dial := c.cfg.Gateway.Dial
 	if dial == nil {
 		dial = defaultGatewayDialer
 	}
 	conn, err := dial(ctx, c.gatewayURL())
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer func() { _ = conn.Close() }()
 
@@ -304,16 +322,16 @@ func (c *Connector) gatewaySession(ctx context.Context, deps connector.Deps, see
 
 	hello, err := readPayload(ctx, conn)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if hello.Op != opHello {
-		return fmt.Errorf("discord gateway: first frame op %d, want HELLO (%d)", hello.Op, opHello)
+		return false, fmt.Errorf("discord gateway: first frame op %d, want HELLO (%d)", hello.Op, opHello)
 	}
 	var helloData struct {
 		HeartbeatInterval int `json:"heartbeat_interval"`
 	}
 	if err := json.Unmarshal(hello.D, &helloData); err != nil {
-		return fmt.Errorf("discord gateway: HELLO payload: %w", err)
+		return false, fmt.Errorf("discord gateway: HELLO payload: %w", err)
 	}
 	interval := time.Duration(helloData.HeartbeatInterval) * time.Millisecond
 	if interval <= 0 {
@@ -321,12 +339,26 @@ func (c *Connector) gatewaySession(ctx context.Context, deps connector.Deps, see
 	}
 
 	hbCtx, hbCancel := context.WithCancel(ctx)
-	defer hbCancel()
-	go c.gatewayHeartbeat(hbCtx, write, interval)
+	var hbWG sync.WaitGroup
+	hbWG.Add(1)
+	go func() {
+		defer hbWG.Done()
+		c.gatewayHeartbeat(hbCtx, write, interval)
+	}()
+	// Cancel the heartbeat and WAIT for it to return before the socket closes:
+	// a beat still writing into a closed connection would race the teardown,
+	// and the caller's Wait must cover the beat as well as the read loop.
+	// Registered AFTER the conn.Close defer above, so it runs FIRST (defers run
+	// last-in-first-out) and the socket outlives its writer; the write deadline
+	// in gorillaConn bounds the wait.
+	defer func() {
+		hbCancel()
+		hbWG.Wait()
+	}()
 
-	token, err := newClient(c.cfg).token()
+	token, err := newClient(c.cfg).token(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	identify, err := json.Marshal(map[string]any{
 		// The RAW bot token: IDENTIFY's token field is not the REST
@@ -340,17 +372,17 @@ func (c *Connector) gatewaySession(ctx context.Context, deps connector.Deps, see
 		},
 	})
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := write(gatewayPayload{Op: opIdentify, D: identify}); err != nil {
-		return err
+		return false, err
 	}
 
 	botID := ""
 	for {
 		p, err := readPayload(ctx, conn)
 		if err != nil {
-			return err
+			return healthy, err
 		}
 		switch p.Op {
 		case opDispatch:
@@ -367,16 +399,19 @@ func (c *Connector) gatewaySession(ctx context.Context, deps connector.Deps, see
 				if err := json.Unmarshal(p.D, &ready); err == nil {
 					botID = ready.User.ID
 				}
+				// From here the credential and the endpoint are both known
+				// good; the session is HEALTHY even if it later drops.
+				healthy = true
 			case "MESSAGE_CREATE":
 				c.dispatch(deps, seen, botID, p.D)
 			}
 		case opHeartbeat:
 			// The server asked for an immediate beat.
 			if err := write(gatewayPayload{Op: opHeartbeat, D: json.RawMessage("null")}); err != nil {
-				return err
+				return healthy, err
 			}
 		case opReconnect, opInvalidSession:
-			return fmt.Errorf("discord gateway: server asked for a new session (op %d)", p.Op)
+			return healthy, fmt.Errorf("discord gateway: server asked for a new session (op %d)", p.Op)
 		case opHeartbeatACK:
 		default:
 		}

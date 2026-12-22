@@ -21,7 +21,6 @@ import (
 	"context"
 	"database/sql"
 	"net/http"
-	"os"
 	"strings"
 	"sync"
 	"time"
@@ -54,6 +53,9 @@ type Config struct {
 	// (ADR 0008): it names an environment variable. It is resolved at request
 	// time, so a rotated token is picked up without restarting the navi.
 	Credential string
+	// Token overrides Credential with a token source, for a credential that is
+	// not a static string. Nil means StaticToken{Credential, Env}.
+	Token TokenSource
 	// BaseURL overrides the REST root (tests, or a proxy). Empty =
 	// DefaultBaseURL.
 	BaseURL string
@@ -61,7 +63,7 @@ type Config struct {
 	// timeout — long enough for a slow reaction write, short enough that a
 	// hung connection cannot hold a thought's turn open.
 	HTTPClient *http.Client
-	// Env resolves Credential. Nil = os.Getenv.
+	// Env resolves Credential when Token is nil. Nil = os.Getenv.
 	Env func(string) string
 	// Channel is the default channel a send targets; a call may name its own.
 	Channel string
@@ -148,7 +150,7 @@ func New(cfg Config, opts ...Option) *Connector {
 // no webhook router to serve it (connector.ErrNoWebhookRouter).
 func (c *Connector) Start(ctx context.Context, deps connector.Deps) error {
 	cl := newClient(c.cfg)
-	if _, err := cl.token(); err != nil && deps.Log != nil {
+	if _, err := cl.token(ctx); err != nil && deps.Log != nil {
 		deps.Log.Warn("discord connector has no usable credential; its egress tools will refuse", "err", err)
 	}
 	c.live.Set(cl)
@@ -238,15 +240,14 @@ func newClient(cfg Config) *client {
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 20 * time.Second}
 	}
-	env := cfg.Env
-	if env == nil {
-		env = os.Getenv
+	cred := cfg.Token
+	if cred == nil {
+		cred = StaticToken{Ref: strings.TrimSpace(cfg.Credential), Env: cfg.Env}
 	}
 	return &client{
 		base:    base,
 		channel: strings.TrimSpace(cfg.Channel),
-		ref:     strings.TrimSpace(cfg.Credential),
-		env:     env,
+		cred:    cred,
 		http:    httpClient,
 	}
 }
