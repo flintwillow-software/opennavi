@@ -113,13 +113,6 @@ func (c *Client) recordSelfStatus(issueID, from, to string) error {
 	return c.selfStatus.recordSelfStatus(issueID, from, to, c.stamp())
 }
 
-// consumeSelfTransition consumes a pending self-write when the poll sees exactly
-// that from->to transition on exactly that issue, and reports whether it
-// matched. The record is consumed once, so a later real return to the same
-// status is not suppressed by a stale record (NAVI-692). A non-nil error means
-// the consumption could not be decided — the caller warns and EMITS the change,
-// because a change wrongly enqueued is a duplicate and a change wrongly dropped
-// is a lost event.
 // invalidateSelfStatus drops any recorded self-write for issueID whose recorded
 // destination is not the status just observed.
 func (c *Client) invalidateSelfStatus(issueID, observed string) error {
@@ -129,6 +122,13 @@ func (c *Client) invalidateSelfStatus(issueID, observed string) error {
 	return c.selfStatus.invalidateSelfStatus(issueID, observed)
 }
 
+// consumeSelfTransition consumes a pending self-write when the poll sees exactly
+// that from->to transition on exactly that issue, and reports whether it
+// matched. The record is consumed once, so a later real return to the same
+// status is not suppressed by a stale record (NAVI-692). A non-nil error means
+// the consumption could not be decided — the caller warns and EMITS the change,
+// because a change wrongly enqueued is a duplicate and a change wrongly dropped
+// is a lost event.
 func (c *Client) consumeSelfTransition(issueID, from, to string) (bool, error) {
 	if c.selfStatus == nil {
 		return false, nil
@@ -145,6 +145,18 @@ func (c *Client) observedStatus(issueID string) (string, bool) {
 		return "", false
 	}
 	return c.selfStatus.statusOf(issueID)
+}
+
+// pendingSelfWriteStatus returns the destination status of the self-write still
+// pending on the issue, and whether one is recorded. The egress update tools use
+// it to tell whether the baseline the poll holds is the navi's own last write
+// rather than someone else's move (NAVI-692). False on a client with no inbound
+// half.
+func (c *Client) pendingSelfWriteStatus(issueID string) (string, bool) {
+	if c.selfStatus == nil {
+		return "", false
+	}
+	return c.selfStatus.pendingSelfWriteStatus(issueID)
 }
 
 func defaultEnv(name string) string        { return os.Getenv(name) }

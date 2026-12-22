@@ -387,6 +387,11 @@ func (c *Connector) pollSubscription(ctx context.Context, deps connector.Deps, c
 			// The baseline moves either way: the suppression below drops the
 			// echo of a status THIS navi wrote, and a baseline left stale would
 			// make the echo reappear on every later poll (NAVI-692).
+			//
+			// The invalidating DELETE is best-effort, not a guarantee: one that
+			// fails is only warned, so a surviving record can still match a later
+			// HUMAN move to its recorded destination inside the window and
+			// suppress that thought.
 			seen.setStatus(id, status, c.clock())
 			// A failed consumption is warned and the change is EMITTED: a
 			// consumption that could not be decided has not been shown to be
@@ -409,8 +414,9 @@ func (c *Connector) pollSubscription(ctx context.Context, deps connector.Deps, c
 			}
 			out = append(out, issueEvent(EventIssueStatusChanged, is, body))
 		} else if err := cl.invalidateSelfStatus(id, status); err != nil && deps.Log != nil {
-			// Warn and continue: a surviving record costs at most one extra echo
-			// (the safe direction), never a lost external change.
+			// Warn and continue: an invalidating DELETE that fails leaves the record in
+			// place, and a surviving record can still match a later HUMAN move to its
+			// recorded destination inside the window, suppressing that thought.
 			deps.Log.Warn("huly: self-write invalidate failed", "err", err)
 		}
 	}
@@ -853,19 +859,15 @@ ON CONFLICT(issue_id) DO UPDATE SET status_before = excluded.status_before, stat
 	return err
 }
 
-// consumeSelfTransition reports whether a polled change on issueID is the echo
-// of the from->to transition this navi wrote itself, and CONSUMES the record.
-// The match is exact on both endpoints and fresh. The mem record is deleted
-// either way, so a later real return to the same status is not suppressed by a
-// stale entry. In the db branch an observed change that does NOT match
-// INVALIDATES the row for the same reason. Any db error fails toward EMITTING:
-// a change wrongly enqueued is a duplicate thought, a change wrongly dropped is
-// a lost event (NAVI-692). The error is reported so the caller can warn and
-// emit anyway; a non-nil error always means "not the echo, emit".
 // invalidateSelfStatus drops any recorded self-write for issueID whose recorded
 // destination is not the status just observed.
 func (s *seenStore) invalidateSelfStatus(issueID, observed string) error {
 	if s.db == nil {
+		// The mem map is shared with the poll's read paths, so the read and the
+		// delete are taken under the same mutex recordSelfStatus and
+		// consumeSelfTransition use (NAVI-692).
+		s.mu.Lock()
+		defer s.mu.Unlock()
 		if w, ok := s.selfWrites[issueID]; ok && w.status != observed {
 			delete(s.selfWrites, issueID)
 		}
@@ -875,6 +877,39 @@ func (s *seenStore) invalidateSelfStatus(issueID, observed string) error {
 	return err
 }
 
+// pendingSelfWriteStatus returns the destination status of the self-write still
+// pending for issueID, and whether one is recorded. It is the other half of the
+// baseline decision in the egress update tools: a pending record whose
+// destination is the status just read means the last move on this issue was the
+// navi's own, so the poll's baseline (not the fresh read) is the `from` endpoint
+// the echo will be matched against (NAVI-692). Any error reports no record, so
+// the helper never fails toward suppression: falling back to the fresh read
+// can only cost a duplicate echo. The residual is the invalidating DELETE,
+// which only WARNS on failure: a surviving record can still match a later human
+// move to its recorded destination inside the window and suppress that thought.
+func (s *seenStore) pendingSelfWriteStatus(issueID string) (string, bool) {
+	if s.db == nil {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		w, ok := s.selfWrites[issueID]
+		return w.status, ok
+	}
+	var st string
+	if err := s.db.QueryRow(`SELECT status FROM huly_self_status_written WHERE issue_id = ?`, issueID).Scan(&st); err != nil {
+		return "", false
+	}
+	return st, true
+}
+
+// consumeSelfTransition reports whether a polled change on issueID is the echo
+// of the from->to transition this navi wrote itself, and CONSUMES the record.
+// The match is exact on both endpoints and fresh. The mem record is deleted
+// either way, so a later real return to the same status is not suppressed by a
+// stale entry. In the db branch an observed change that does NOT match
+// INVALIDATES the row for the same reason. Any db error fails toward EMITTING:
+// a change wrongly enqueued is a duplicate thought, a change wrongly dropped is
+// a lost event (NAVI-692). The error is reported so the caller can warn and
+// emit anyway; a non-nil error always means "not the echo, emit".
 func (s *seenStore) consumeSelfTransition(issueID, from, to string, now time.Time, window time.Duration) (bool, error) {
 	if s.db == nil {
 		s.mu.Lock()

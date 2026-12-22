@@ -1490,10 +1490,13 @@ func TestInboundExpiredSelfWriteRecordDoesNotSuppress(t *testing.T) {
 
 	// A record left behind by a write the poll never saw, already outside the
 	// window. It cannot explain the change below, so it must not suppress it.
+	// It is keyed by the Huly _id, not by the display identifier: the poll looks the
+	// record up by _id, so a record keyed "NAVI-408" would never be consulted and
+	// the test would pass vacuously.
 	// The MEM branch of consumeSelfTransition deletes the entry BEFORE it tests
 	// freshness, so the stale record is gone whether or not it looked fresh.
 	at := c.clock().Add(-3 * time.Hour)
-	if err := seen.recordSelfStatus("NAVI-408", "tracker:status:InProgress", "tracker:status:Done", at); err != nil {
+	if err := seen.recordSelfStatus("6acd168268c57585aac3fa3f", "tracker:status:InProgress", "tracker:status:Done", at); err != nil {
 		t.Fatalf("recordSelfStatus: %v", err)
 	}
 
@@ -1514,7 +1517,8 @@ func TestInboundExpiredSelfWriteRecordDoesNotSuppress(t *testing.T) {
 // explain the polled change is invalidated, not left behind to suppress a later
 // one (NAVI-692). It is the DB-store twin of
 // TestInboundEmitsReturnToAStatusAfterAStaleSelfWriteRecordWasInvalidated, and
-// the test that fails if the scoped DELETE at inbound.go:890 is dropped.
+// the test that fails if the scoped DELETE (selfWriteDeleteScoped) is
+// dropped.
 func TestInboundInvalidatesStaleSelfWriteRecordInDBStore(t *testing.T) {
 	f := newFakeHuly(t)
 	db, err := sql.Open("sqlite", ":memory:")
@@ -1778,8 +1782,8 @@ func TestInboundExpiredSelfWriteRecordInDBStoreDoesNotSuppress(t *testing.T) {
 // addresses the row by all four columns it read, so a row rewritten between the
 // read and the delete (recordSelfStatus upserts ON CONFLICT(issue_id)) carries
 // different values and is left alone. A delete by issue_id alone would take it.
-// Both scoped-DELETE sites are inbound.go:890 (mismatch/stale) and inbound.go:896
-// (match); this pins the statement they share.
+// Both scoped-DELETE sites run selfWriteDeleteScoped (the mismatch/stale site
+// and the match site); this pins the statement they share.
 func TestSelfWriteDeleteIsColumnScoped(t *testing.T) {
 	f := newFakeHuly(t)
 	db := newMemoryStateDB(t)
@@ -1888,4 +1892,105 @@ func tableExists(t *testing.T, db *sql.DB, name string) bool {
 		t.Fatalf("query sqlite_master: %v", err)
 	}
 	return n > 0
+}
+
+// TestInboundEmitsHumanChangeBeforeOwnWrite is NAVI-692 review-round-4 blocker 2:
+// a HUMAN status move that the poll has not yet observed must not be swallowed
+// by the navi's own later write. The navi writes In Progress -> Done without a
+// poll in between, so the poll's baseline is still Backlog while the fresh read
+// (and the transition actually written) is In Progress -> Done. Recording the
+// write against the stale baseline (Backlog -> Done) makes the poll's
+// (Backlog, Done) comparison match and drop the human's move; the record must
+// instead carry the fresh read, so the poll emits the human change.
+func TestInboundEmitsHumanChangeBeforeOwnWrite(t *testing.T) {
+	f := newFakeHuly(t)
+	ts := &fakeTS{}
+	c := inboundClient(t, f, Config{Subscriptions: []Subscription{{
+		Name: "s", Project: "NAVI",
+		Events: []EventKind{EventIssueAssigned, EventIssueStatusChanged},
+	}}})
+	cl, err := c.live.Get()
+	if err != nil {
+		t.Fatalf("live client: %v", err)
+	}
+	c.cfg.PollInterval = time.Hour
+	// Start's own wiring path, with the poll goroutine deliberately NOT launched:
+	// this test needs the fixed clock and a synchronous pollOnce.
+	seen, interval, err := c.startWired(context.Background(), connector.Deps{ThoughtSystem: ts}, cl)
+	if err != nil {
+		t.Fatalf("startWired: %v", err)
+	}
+
+	// The fake ships the issue at In Progress; start it at Backlog so the poll's
+	// baseline is a distinct status from the one the navi is about to write.
+	setFakeIssueStatus(f, "tracker:status:Backlog")
+	pollOnceNow(t, c, ts, seen, interval) // assignment baseline
+	if ts.count() != 1 {
+		t.Fatalf("baseline enqueued %d thoughts, want 1", ts.count())
+	}
+
+	// A HUMAN moves the issue Backlog -> In Progress, and NO poll observes it
+	// before the navi's own write.
+	setFakeIssueStatus(f, "tracker:status:InProgress")
+	addDoneStatus(f)
+	if _, err := cl.issueUpdate(context.Background(), map[string]any{
+		"issue": "NAVI-408", "status": "Done",
+	}); err != nil {
+		t.Fatalf("issueUpdate: %v", err)
+	}
+	setFakeIssueStatus(f, "tracker:status:Done")
+
+	pollOnceNow(t, c, ts, seen, interval)
+	if got := statusChangeThoughts(ts); got != 1 {
+		t.Fatalf("enqueued %d status-change thoughts, want 1: the human's move was swallowed by a stale self-write baseline", got)
+	}
+	if got := ts.count(); got != 2 {
+		t.Fatalf("enqueued %d thoughts, want 2 (assignment baseline + the human change)", got)
+	}
+}
+
+// TestSeenStoreSelfWriteMemRace is NAVI-692 review-round-4 blocker 1: the
+// in-memory self-write map is written under s.mu by recordSelfStatus and
+// consumeSelfTransition, but invalidateSelfStatus's mem branch reads and deletes
+// it with no lock. In the default no-state-store mode the poll goroutine
+// (invalidate on an unchanged-status poll) races the egress goroutine (record on
+// a write), so run the two paths concurrently and let -race catch it.
+func TestSeenStoreSelfWriteMemRace(t *testing.T) {
+	seen, err := newSeenStore(nil)
+	if err != nil {
+		t.Fatalf("newSeenStore: %v", err)
+	}
+	const id = "NAVI-408"
+	now := time.UnixMilli(10_000)
+	window := time.Hour
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	// The egress goroutine: record a self-write and consume its echo.
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 2000; i++ {
+			if err := seen.recordSelfStatus(id, "tracker:status:Backlog", "tracker:status:InProgress", now); err != nil {
+				t.Errorf("recordSelfStatus: %v", err)
+				return
+			}
+			if _, err := seen.consumeSelfTransition(id, "tracker:status:Backlog", "tracker:status:InProgress", now, window); err != nil {
+				t.Errorf("consumeSelfTransition: %v", err)
+				return
+			}
+		}
+	}()
+	// The poll goroutine: invalidate a surviving record on an unchanged poll and
+	// read the baseline.
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 2000; i++ {
+			if err := seen.invalidateSelfStatus(id, "tracker:status:Done"); err != nil {
+				t.Errorf("invalidateSelfStatus: %v", err)
+				return
+			}
+			seen.statusOf(id)
+		}
+	}()
+	wg.Wait()
 }

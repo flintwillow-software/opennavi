@@ -150,11 +150,9 @@ func (c *Connector) Start(ctx context.Context, deps connector.Deps) error {
 // — no state tables, no in-memory-dedupe warning, no failure on wiring — and
 // leaves client.selfStatus nil, so recordSelfStatus/observedStatus/
 // consumeSelfTransition are the documented no-ops and no self-write rows
-// accumulate for a poll that does not exist (NAVI-692). Start calls this and
-// then starts the poll loop; the split exists so a test can run the connector's
-// startWired wires the connector's polling state without starting the poll loop,
-// so a test decides when a poll happens.
-// pollOnce, which a launched pollLoop would race).
+// accumulate for a poll that does not exist (NAVI-692). Start calls this and then starts the poll loop; the split exists
+// so a test can drive the real wiring (startWired) without launching the poll
+// goroutine, which would race pollOnce.
 func (c *Connector) startWired(_ context.Context, deps connector.Deps, client *Client) (*seenStore, time.Duration, error) {
 	var seen *seenStore
 	var interval time.Duration

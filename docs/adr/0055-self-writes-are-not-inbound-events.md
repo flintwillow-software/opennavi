@@ -80,7 +80,10 @@ itself, which no event-identity dedupe can see.
   transition, and any non-matching observation in between invalidates the record. A no-change observation is indistinguishable from a read that lagged the navi's own write; under this rule a lagged read costs one extra echo thought (the safe direction) while a reverted round trip no longer suppresses a later human change. The
   invalidation is a column-scoped delete: a row concurrently rewritten by a later self-write
   is left alone rather than clobbered, and a delete error is surfaced with the change
-  emitted anyway. That is the intended reading: the navi acted, and it does not need to hear
+  emitted anyway. That surfacing is a residual, not a repair: a delete that keeps failing
+  leaves the record in place, and a surviving record can still match a later HUMAN move to
+  its recorded destination inside the window and suppress that thought — the safe direction
+  in time, but not a guarantee. That is the intended reading: the navi acted, and it does not need to hear
   about its own action twice.
 - The window is derived from the poll interval (`max(2*pollInterval, 5m)`), so a slow poll
   does not leave the echo outside the window it is meant to cover.

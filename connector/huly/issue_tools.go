@@ -132,10 +132,18 @@ func (c *Client) issueUpdate(ctx context.Context, args map[string]any) (string, 
 			// poll's (A,C) comparison to match. The baseline does not move until
 			// a poll observes it, so ONE row already covers the whole chain.
 			// Fall back to the fresh read when the poll has never seen the issue
-			// (no inbound half, or a first sighting). Residual: an invalidation can itself fail, or a poll read can lag the navi's own write, leaving a record whose `to` matches nothing observed; it still expires at the window and the cost is one extra echo, never a lost external change.
+			// (no inbound half, or a first sighting). Residual: an invalidation can itself fail, or a poll read can lag the navi's own write, leaving a record whose `to` matches nothing observed; it still expires at the window. The residual is an invalidating DELETE that fails (the code WARNS and continues), so a surviving record can still match a later human move to its recorded destination inside the window and suppress that thought.
 			from := curStatus
-			if observed, ok := c.observedStatus(stringField(issue, "_id")); ok {
-				from = observed
+			if observed, ok := c.observedStatus(stringField(issue, "_id")); ok && observed != curStatus {
+				// A pending self-write ending at curStatus means the baseline
+				// moved because of our own write, so the poll's baseline is the
+				// from the echo will be matched against. Anything else means
+				// someone moved the issue since that baseline: keep the fresh
+				// read, so their move is emitted rather than swallowed
+				// (NAVI-692).
+				if to, ok2 := c.pendingSelfWriteStatus(stringField(issue, "_id")); ok2 && to == curStatus {
+					from = observed
+				}
 			}
 			wroteFrom, wroteTo = from, status
 			changed = append(changed, "status")
