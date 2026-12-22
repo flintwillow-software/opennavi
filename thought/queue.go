@@ -843,7 +843,34 @@ func (q *Queue) parkLocked(id string, checkpoint []byte, reason ParkReason, with
 		return err
 	}
 	collect(evts, EventPaused, id, string(t.ParkReason))
+	// A park blocks every dependent that waits on it (ADR 0015 decision 3:
+	// a paused dependency is not complete). Surface that at park time
+	// (NAVI-709): a deliberate park never resumes on its own, so a chain
+	// whose predecessor parked is dead until the graph is rewired. The
+	// event names the stranded dependents so the deadlock is observable
+	// instead of silent; the preemption path resumes the victim and the
+	// event is still honest (they ARE blocked while it is parked).
+	if dep := q.pendingDependentsLocked(id); len(dep) > 0 {
+		collect(evts, EventDependentsBlocked, id, strings.Join(dep, ","))
+	}
 	return nil
+}
+
+// pendingDependentsLocked returns the ids of pending or paused thoughts whose
+// DependsOn names id. Caller holds q.mu.
+func (q *Queue) pendingDependentsLocked(id string) []string {
+	var out []string
+	for _, list := range [][]*Thought{q.pending, q.paused} {
+		for _, t := range list {
+			for _, dep := range t.DependsOn {
+				if dep == id {
+					out = append(out, t.ID)
+					break
+				}
+			}
+		}
+	}
+	return out
 }
 
 // applyHandoffFloor writes the mechanical handoff note when the thought has

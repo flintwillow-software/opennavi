@@ -566,6 +566,15 @@ const (
 	// from the edges, and lifecycle actions on the same seam emit their own
 	// lifecycle events.
 	EventGraphChanged EventKind = "graph_changed"
+	// EventDependentsBlocked fires when a thought is parked (paused) while
+	// other thoughts depend on it. A paused dependency is not complete
+	// (ADR 0015 decision 3), so those dependents are blocked for as long as
+	// the park lasts — and a deliberate park never auto-resumes, so the
+	// chain is dead until someone resumes or rewires it (NAVI-709).
+	// ThoughtID is the parked thought; Detail names the blocked dependent
+	// ids, comma-separated. The event makes the stuck chain observable at
+	// park time rather than discovered later by reading the database.
+	EventDependentsBlocked EventKind = "dependents_blocked"
 )
 
 // EventResumed details that distinguish an awaiting_input conversation's
