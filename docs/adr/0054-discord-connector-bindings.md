@@ -16,6 +16,24 @@ tags:
 
 # 0054 — Discord: an ordinary connector, not a new binding
 
+## Implementation status
+
+Decisions 1, 2, 3 and 5 ship in NAVI-560 (the transport half): the `discord_*`
+egress tools over `connector.SendTool`, the Ed25519 interactions webhook with its
+five-minute replay window, and the connector-owned gateway loop with
+subscriptions, the seen-set and the `MESSAGE_CREATE` enqueue path. Decisions 4
+and 6 (the conversation wiring — the thread-to-thought mapping, `Queue.Respond`
+and `/exit`) and decision 7's `ConnectorHealth` clause are deferred to NAVI-726,
+which keeps NAVI-560 open. The resume half of decision 7 is open question 1 and
+is not implemented; the interaction-kind mapping of a webhook delivery is
+deferred with the conversation wiring.
+
+The status stays `accepted`: the decision (Discord is an ordinary connector, no
+new seam, ADR 0030 decision 3 withdrawn, the replay window settling ADR 0029 open
+question 1) is settled and is what the shipping code obeys. Only the
+implementation schedule of decisions 4 and 6 and of decision 7's health clause
+slipped, which is what this note records.
+
 ## Context
 
 NAVI-560 was written against [ADR 0029](./0029-webhook-inbound-binding.md) and
@@ -71,7 +89,7 @@ or `navi/`.
    - **Gateway events** — a connector-owned loop through the same
      `Subscription`/seen-set/`Intent` enqueue path as `github/inbound.go` and
      `huly/inbound.go`. The connector dials out, identifies, heartbeats,
-     resumes; the navi hosts nothing.
+     does not resume across a reconnect (see open question 1); the navi hosts nothing.
 
    There is **no `connector`-level websocket transport** and **no new navi
    listener**. ADR 0030 decision 3's "outbound websocket binding" is withdrawn:
@@ -136,7 +154,7 @@ or `navi/`.
    holds without a new mechanism.
 
 7. **The gateway loop is a connector internal and changes no contract.**
-   `Start` dials, identifies, heartbeats, resumes, and feeds the existing
+   `Start` dials, identifies, heartbeats, and feeds the existing
    enqueue path; `Stop` closes the socket. The loop's health surfaces through
    the existing connector health path (NAVI-329 / `ConnectorHealth`), not
    through a new listener or port. A refused credential is the existing
