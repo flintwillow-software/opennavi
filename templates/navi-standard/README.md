@@ -99,7 +99,7 @@ systems, read/write on the navi's own aggregates**.
 | `NAVI_EMBED_MODEL` | embedding model | `nomic-embed-text` |
 | `NAVI_EMBED_DIMENSIONS` | embedding vector length | `768` |
 | `NAVI_TOKENIZER` | tiktoken encoding, or `heuristic` | `cl100k_base` |
-| `NAVI_THOUGHT_BUDGET` | per-thought context budget (tokens) | `16000` |
+| `NAVI_THOUGHT_BUDGET` | per-thought context budget (tokens); unset = derive from the default model's context window (half the window), `0` = disabled | derived |
 | `NAVI_MAX_TURNS` | provider round trips per thought (0 = agent default, 32) | `64` |
 | `NAVI_STM_SESSION_BUDGET` | short-term memory budget per `(scope, subject)` partition, `session` scope | `2000` |
 | `NAVI_STM_USER_BUDGET` | short-term memory budget per `(scope, subject)` partition, `user` scope | `2000` |

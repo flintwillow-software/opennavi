@@ -140,6 +140,33 @@ func TestCoreThoughtsTeachesPivot(t *testing.T) {
 	}
 }
 
+// TestCoreThoughtsForbidsParkingOnAPivot pins the NAVI-723 wording half: a
+// pivot ends with complete — a parked thought never resumes on its own and its
+// child depends on it, so pause is the interruption path only and never a way
+// to hand off. The model reached for the pause instruction of the "Being
+// interrupted" section when its budget ran out; the two sections now say
+// which is which.
+func TestCoreThoughtsForbidsParkingOnAPivot(t *testing.T) {
+	content := CoreThoughts().Content
+
+	obligations := []struct {
+		what string
+		want []string
+	}{
+		{"a pivot never parks to hand off", []string{"do not call thoughts_update with\nstatus: pause to hand off", "A pivot is a move-on, never a park"}},
+		{"a parked thought never resumes and its child is blocked", []string{"never resumes on its own", "child stays blocked forever"}},
+		{"pause is the interruption path only", []string{"only**\ncase in which you park a thought yourself", "never the way to hand\noff"}},
+		{"the repair if already parked is named", []string{"if you already parked one with a pending child", "resume it and complete it"}},
+	}
+	for _, o := range obligations {
+		for _, want := range o.want {
+			if !strings.Contains(content, want) {
+				t.Errorf("core_thoughts does not state %s (missing %q)", o.what, want)
+			}
+		}
+	}
+}
+
 // TestCoreThoughtsTeachesTurnSplit pins the obligation NAVI-662 adds: a thought
 // that keeps reaching for tools is too large, and the response is to finish and
 // queue a child — not to spend more round trips in place.
@@ -166,5 +193,84 @@ func TestCoreThoughtsTeachesTurnSplit(t *testing.T) {
 				t.Errorf("core thoughts does not teach %s (missing %q)", o.what, want)
 			}
 		}
+	}
+}
+
+// TestCoreConnectorsTeachesBatching pins the burst rule: a connector delivers a
+// burst as separate thoughts, and one of them coordinates the batch — it claims
+// the pending siblings and, if the claim commits, schedules ONE plan at the
+// batch's max priority within a one-poll window. The rule is connector-agnostic,
+// which is why it lives in the core skill rather than in one navi's authored
+// skill.
+//
+// It pins the real tool contract, not phrasing: thoughts_update's `status` enum
+// is pause|resume|cancel|retry (an action, not a state) and a `reason` is only
+// legal with pause, so the claim must be `status: cancel` with no reason and a
+// metadata tag; the search must carry the connector-stamped metadata keys, an
+// explicit limit, and the event-kind vocabulary so a thought can pick its own
+// kind from its notification; the election is a claim that is not retried.
+func TestCoreConnectorsTeachesBatching(t *testing.T) {
+	s := CoreConnectors()
+	content := s.Content
+
+	// The search query: the metadata keys it filters on, the pending filter,
+	// the age order, a raised limit, and the kind vocabulary the thought can
+	// actually resolve from its own notification (no <your own ...> placeholders).
+	for _, want := range []string{
+		`metadata: {"connector": "<name>", "subscription": "<name>", "event": "<kind>"}`,
+		`status: ["pending"]`,
+		"sort: age",
+		"limit: 50",
+		"issue_assigned", "issue_mentioned", "issue_status_changed", "comment_on_my_issue",
+	} {
+		if !strings.Contains(content, want) {
+			t.Errorf("core_connectors search query missing %q", want)
+		}
+	}
+	if strings.Contains(content, "<your own event kind>") || strings.Contains(content, `"subscription": <name>`) {
+		t.Error("core_connectors leaves an unaddressable placeholder the thought cannot resolve")
+	}
+
+	// The election: claimed, all-or-nothing, first to commit wins, not retried.
+	for _, want := range []string{
+		"**claim** decides which",
+		"one batch",
+		"status: cancel",
+		`metadata: {batch: <the oldest id you read from the search>}`,
+		"all-or-nothing",
+		"first to commit wins",
+		"Do not retry the claim",
+		"single-event triage",
+	} {
+		if !strings.Contains(content, want) {
+			t.Errorf("core_connectors claim rule missing %q", want)
+		}
+	}
+	// No `reason` with the cancel, and no state name where an action belongs.
+	if strings.Contains(content, "status: cancelled") {
+		t.Error("core_connectors prescribes status: cancelled; the enum is cancel")
+	}
+	if strings.Contains(content, "reason naming") || strings.Contains(content, "reason:") {
+		t.Error("core_connectors pairs a reason with a cancel; reason is pause-only")
+	}
+
+	// The boundaries and the coordinator's obligations.
+	for _, want := range []string{
+		"one poll interval",
+		"oldest returned sibling",
+		"running", "paused",
+		"one plan",
+		"highest",
+		"Pass that priority",
+		"p1",
+		"batch: <the oldest claimed sibling's id>",
+	} {
+		if !strings.Contains(content, want) {
+			t.Errorf("core_connectors batch rule missing %q", want)
+		}
+	}
+
+	if s.Version != "0.2.0" {
+		t.Errorf("core_connectors version = %q, want 0.2.0 (batch rule)", s.Version)
 	}
 }

@@ -95,10 +95,14 @@ func (r *AgentRunner) Run(ctx context.Context, t *thought.Thought) error {
 	// The thought carries the context it was created with (ADR 0013 decision
 	// 2): the runner consumes it rather than rebuilding it per turn.
 	a := agent.NewAgent(agent.AgentConfig{
-		Provider:      sel.provider.Name(),
-		Model:         sel.model,
-		SystemPrompt:  t.Assembled,
-		ContextBudget: r.navi.thoughtBudget,
+		Provider:     sel.provider.Name(),
+		Model:        sel.model,
+		SystemPrompt: t.Assembled,
+		// The budget for THIS thought's model (NAVI-721): the explicit
+		// WithThoughtBudget when set, else the window derived for the model
+		// the thought resolved to — a per-thought model override brings its
+		// own window with it.
+		ContextBudget: r.navi.thoughtContextBudget(sel),
 		// The round-trip cap (NAVI-662). 0 means the agent's own default; the
 		// loop reports remaining turns to the model during the last quarter of
 		// them, so this is a handoff cue rather than an invisible wall.
@@ -516,6 +520,28 @@ func (n *Navi) runOne(ctx context.Context, t *thought.Thought) {
 		// conversation either auto-continues to pending when input
 		// arrived mid-turn or rests in awaiting_input with no slot held.
 		if cerr := n.Thoughts.EndTurn(t.ID, t.Result); cerr != nil {
+			// A thought that parked itself mid-run (status=pause) is no
+			// longer running, so EndTurn's findRunning fails with
+			// ErrThoughtNotFound. ONLY that error is the benign end of a
+			// self-park (shelving, a budget pivot) — the thought's own
+			// state change is the record of what happened (NAVI-712). Any
+			// other EndTurn error is a genuine failure and stays an ERROR
+			// — a store write error must not be hidden by a coincidental
+			// paused state. When the park was deliberate and left
+			// dependents behind, that is the NAVI-723 mis-park and the
+			// stranded chain is surfaced here (NAVI-709 is the structural
+			// fix).
+			if errors.Is(cerr, thought.ErrThoughtNotFound) {
+				if p, deps := n.selfPark(t.ID); p != nil {
+					n.log.Debug("thought parked itself mid-run",
+						"thought", t.ID, "park_reason", string(p.ParkReason), "blocked", strings.Join(deps, ","))
+					if p.ParkReason == thought.ParkDeliberate && len(deps) > 0 {
+						n.log.Warn("thought parked with blocked dependents",
+							"thought", t.ID, "park_reason", string(p.ParkReason), "blocked", strings.Join(deps, ","))
+					}
+					return
+				}
+			}
 			n.log.Error("record thought turn end", "thought", t.ID, "err", cerr)
 		}
 		return
@@ -547,6 +573,24 @@ func (n *Navi) runOne(ctx context.Context, t *thought.Thought) {
 	if ferr := n.Thoughts.Fail(t.ID, err.Error()); ferr != nil {
 		n.log.Error("record thought failure", "thought", t.ID, "err", ferr)
 	}
+}
+
+// selfPark reports a thought that a successful run left parked — the model
+// called thoughts_update with status pause on itself mid-run rather than
+// finishing with complete (a shelf, or a budget pivot). It returns the parked
+// thought and the ids of the thoughts waiting on it. A nil thought means the
+// run did not end in a park, so the caller reports the EndTurn error as a
+// genuine persistence failure (NAVI-712).
+//
+// A parked thought never completes, so anything depending on it is blocked
+// forever (NAVI-709); when the park was deliberate and left dependents behind
+// (NAVI-723) the caller warns, naming them.
+func (n *Navi) selfPark(id string) (*thought.Thought, []string) {
+	p, err := n.Thoughts.GetThought(id)
+	if err != nil || p.Status != thought.ThoughtPaused {
+		return nil, nil
+	}
+	return p, n.Thoughts.PendingDependents(id)
 }
 
 // watchForWork wakes the execution pool whenever the thought system

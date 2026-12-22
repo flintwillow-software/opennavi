@@ -58,11 +58,18 @@ func (p *OpenRouterProvider) ModelName() string { return p.Model }
 
 // knownContextWindows maps model IDs to context windows
 // scenario). The live /models/{id} fetch covers everything else.
+//
+// The list is the models our navis actually run: the default thought budget
+// is derived from this window (NAVI-721), and a model missing from the table
+// costs a best-effort HTTP fetch at assembly (10s timeout, 4096 fallback) —
+// and with no network, the fallback means "unknown" and the 16,000 default
+// budget. Listing the common models keeps the derivation off the network.
 var knownContextWindows = map[string]int{
-	"z-ai/glm-5.3-flash":        1310000, // 1.31M
-	"anthropic/claude-sonnet-4": 200000,
-	"openai/gpt-4o":             128000,
-	"google/gemini-pro-1.5":     1000000,
+	"z-ai/glm-5.3-flash":           1310000, // 1.31M
+	"anthropic/claude-sonnet-4":    200000,
+	"openai/gpt-4o":                128000,
+	"google/gemini-pro-1.5":        1000000,
+	"deepseek/deepseek-v4.1-flash": 1040000, // bastilli's default (NAVI-721)
 }
 
 // MaxContextWindow resolves the model's context window: known-model
