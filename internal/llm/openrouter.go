@@ -23,16 +23,33 @@ type OpenRouterProvider struct {
 	// fallback chain can retarget a request at the fallback's own model.
 	Model  string
 	client *http.Client
+	// completeClient is the non-streaming client (a larger header bound:
+	// a non-streamed response's headers arrive only after generation). Nil
+	// means "use client" — an explicitly injected test client is used as-is.
+	completeClient *http.Client
 }
 
 // NewOpenRouterProviderWithClient builds a provider with a custom HTTP
 // client (daemon wiring uses the shared client; tests inject httptest
 // clients).
 func NewOpenRouterProviderWithClient(baseURL, apiKey string, client *http.Client) *OpenRouterProvider {
+	complete := (*http.Client)(nil)
 	if client == nil {
 		client = NewHTTPClient()
+		complete = NewCompleteHTTPClient()
 	}
-	return &OpenRouterProvider{BaseURL: baseURL, APIKey: apiKey, client: client}
+	return &OpenRouterProvider{BaseURL: baseURL, APIKey: apiKey, client: client, completeClient: complete}
+}
+
+// streamClient returns the client for a streamed request.
+func (p *OpenRouterProvider) streamClient() *http.Client { return p.client }
+
+// nonStreamClient returns the client for a non-streamed completion.
+func (p *OpenRouterProvider) nonStreamClient() *http.Client {
+	if p.completeClient != nil {
+		return p.completeClient
+	}
+	return p.client
 }
 
 // DefaultOpenRouterURL is the OpenRouter API base URL.
@@ -43,8 +60,9 @@ const DefaultOpenRouterURL = "https://openrouter.ai/api/v1"
 // request config has no key).
 func NewOpenRouterProvider() *OpenRouterProvider {
 	return &OpenRouterProvider{
-		BaseURL: DefaultOpenRouterURL,
-		client:  NewHTTPClient(),
+		BaseURL:        DefaultOpenRouterURL,
+		client:         NewHTTPClient(),
+		completeClient: NewCompleteHTTPClient(),
 	}
 }
 
@@ -263,7 +281,7 @@ func (p *OpenRouterProvider) Complete(ctx context.Context, messages []Message, t
 		httpReq.Header.Set("Authorization", "Bearer "+config.APIKey)
 	}
 
-	resp, err := p.client.Do(httpReq)
+	resp, err := p.nonStreamClient().Do(httpReq)
 	if err != nil {
 		return nil, fmt.Errorf("openrouter: request failed: %w", err)
 	}

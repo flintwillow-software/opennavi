@@ -27,6 +27,10 @@ type OllamaProvider struct {
 	// and a budget spent on hidden reasoning before any visible token.
 	Think  *bool
 	client *http.Client
+	// completeClient is the non-streaming client (a larger header bound: a
+	// non-streamed /api/chat response's headers arrive only after the model
+	// finished generating). Nil means "use client".
+	completeClient *http.Client
 }
 
 // NewOllamaProvider creates an OllamaProvider. The base URL is taken
@@ -34,17 +38,27 @@ type OllamaProvider struct {
 // a scheme), defaulting to http://localhost:11434.
 func NewOllamaProvider() *OllamaProvider {
 	return &OllamaProvider{
-		BaseURL: OllamaHostFromEnv(),
-		client:  NewHTTPClient(),
+		BaseURL:        OllamaHostFromEnv(),
+		client:         NewHTTPClient(),
+		completeClient: NewCompleteHTTPClient(),
 	}
 }
 
 // NewOllamaProviderAt creates an OllamaProvider at an explicit URL.
 func NewOllamaProviderAt(baseURL string) *OllamaProvider {
 	return &OllamaProvider{
-		BaseURL: strings.TrimSuffix(baseURL, "/"),
-		client:  NewHTTPClient(),
+		BaseURL:        strings.TrimSuffix(baseURL, "/"),
+		client:         NewHTTPClient(),
+		completeClient: NewCompleteHTTPClient(),
 	}
+}
+
+// nonStreamClient returns the client for a non-streamed completion.
+func (p *OllamaProvider) nonStreamClient() *http.Client {
+	if p.completeClient != nil {
+		return p.completeClient
+	}
+	return p.client
 }
 
 // OllamaHostFromEnv resolves the Ollama base URL from OLLAMA_HOST.
@@ -197,7 +211,7 @@ func (p *OllamaProvider) consume(ctx context.Context, body io.ReadCloser, out ch
 			if ctx.Err() != nil {
 				return
 			}
-			p.send(ctx, out, StreamEvent{Type: StreamEventError, Error: fmt.Errorf("decode stream: %v", err)})
+			p.send(ctx, out, StreamEvent{Type: StreamEventError, Error: fmt.Errorf("decode stream: %w", err)})
 			return
 		}
 
@@ -288,7 +302,7 @@ func (p *OllamaProvider) Complete(ctx context.Context, messages []Message, tools
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := p.client.Do(req)
+	resp, err := p.nonStreamClient().Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("ollama provider: request failed: %w", err)
 	}

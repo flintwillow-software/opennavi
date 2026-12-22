@@ -3,6 +3,7 @@ package llm
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -181,6 +182,49 @@ func TestOpenRouterStreamIdleTimeoutSurfacesAsError(t *testing.T) {
 	if !errors.As(streamErr, &netErr) || !netErr.Timeout() {
 		t.Errorf("stream error should carry a timeout net.Error: %v", streamErr)
 	}
+}
+
+// TestIdleTimeoutReaderIgnoresAStaleExpiry: a timer that has already fired
+// cannot be cancelled by Reset, so the expire callback can run after a Read
+// just returned bytes and reset the watchdog. The callback must re-check the
+// last activity rather than close a live body.
+func TestIdleTimeoutReaderIgnoresAStaleExpiry(t *testing.T) {
+	body := &countingReadCloser{data: []byte("abc")}
+	r := newIdleTimeoutReader(body, time.Second)
+	defer r.Close()
+
+	if _, err := r.Read(make([]byte, 3)); err != nil {
+		t.Fatal(err)
+	}
+	wrapped := r.(*idleTimeoutReader)
+	// Simulate the queued callback of an already-fired timer.
+	wrapped.expire()
+	if wrapped.tripped {
+		t.Fatal("a stale expiry tripped the watchdog on a body that just delivered bytes")
+	}
+	if body.closed {
+		t.Fatal("a stale expiry closed a live body")
+	}
+}
+
+type countingReadCloser struct {
+	data   []byte
+	off    int
+	closed bool
+}
+
+func (c *countingReadCloser) Read(p []byte) (int, error) {
+	if c.off >= len(c.data) {
+		return 0, io.EOF
+	}
+	n := copy(p, c.data[c.off:])
+	c.off += n
+	return n, nil
+}
+
+func (c *countingReadCloser) Close() error {
+	c.closed = true
+	return nil
 }
 
 // net_error is a tiny local alias so the test can assert errors.As against
