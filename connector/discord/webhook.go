@@ -3,7 +3,7 @@
 // Discord delivers an interaction (a slash command, a component click, a modal
 // submit) to a public HTTPS endpoint as a POST whose body is JSON and whose
 // authenticity is proven by two headers: X-Signature-Ed25519 (hex) and
-// X-Signature-Timestamp. The signed material is the RAW timestamp header bytes
+// X-Signature-Timestamp. The signed material is the TRIMMED timestamp header value
 // concatenated with the RAW body bytes, with no separator — so a tampered body
 // and a tampered timestamp both fail, and verification happens BEFORE anything
 // is parsed (ADR 0029 decision 4, ADR 0054 decision 2).
@@ -75,7 +75,6 @@ const (
 	headerTimestamp = "X-Signature-Timestamp"
 
 	interactionTypePing = 1
-	interactionTypePong = 1
 )
 
 // WebhookBinding declares one Discord interactions endpoint. It is build-time
@@ -113,7 +112,6 @@ type webhookBinding struct {
 	mu      sync.Mutex
 	limiter *sourceLimiter
 	refused bool
-	warned  bool
 }
 
 // validateWebhookBinding checks a declaration at composition time. It requires
@@ -214,7 +212,6 @@ func (c *Connector) startWebhooks(ctx context.Context, deps connector.Deps) (fun
 			return nil, fmt.Errorf("discord: %w", err)
 		}
 		registered = append(registered, b.route)
-		c.bindings = append(c.bindings, b)
 	}
 	return func() { c.unregisterWebhooks(deps, registered) }, nil
 }
@@ -345,8 +342,8 @@ func (c *Connector) webhookHandler(deps connector.Deps, b *webhookBinding) http.
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		// The signed material is the RAW timestamp header bytes followed by the
-		// RAW body bytes, with no separator and no re-serialization.
+		// The signed material is the TRIMMED timestamp value followed by the RAW
+		// body bytes, with no separator and no re-serialization.
 		if !ed25519.Verify(b.key, append([]byte(ts), body...), sig) {
 			logDelivery(deps, b, r, "refused", "bad_signature", "signature does not cover this timestamp and body", now)
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -406,7 +403,7 @@ func logDelivery(deps connector.Deps, b *webhookBinding, r *http.Request, delive
 		"route", b.route,
 		"binding", b.decl.Name,
 		"source", clientSource(r),
-		"delivery_id", delivery,
+		"delivery", delivery,
 		"outcome", outcome,
 		"detail", detail,
 		"at", now.UTC().Format(time.RFC3339Nano))
@@ -452,6 +449,44 @@ type sourceLimiter struct {
 	buckets map[string]*bucket
 }
 
+// maxLimiterSources bounds how many sources the limiter remembers. The buckets
+// are keyed by a peer address, which a flood can vary freely (spoofed or simply
+// many real peers), so an eviction-free map is unbounded memory growth driven by
+// the very traffic the limiter exists to shed. At the bound the limiter first
+// drops every bucket that has fully refilled (such a bucket is indistinguishable
+// from a fresh one, so dropping it changes no decision), and only then the
+// least-recently-seen bucket.
+const maxLimiterSources = 4096
+
+// refilled reports whether the bucket has refilled completely by now, so it
+// carries no state a fresh bucket would not.
+func (b *bucket) refilled(rate, burst float64, now time.Time) bool {
+	if rate <= 0 {
+		return true
+	}
+	return b.tokens+now.Sub(b.last).Seconds()*rate >= burst
+}
+
+// evictLocked makes room for one new source. The caller holds l.mu.
+func (l *sourceLimiter) evictLocked(now time.Time) {
+	for source, b := range l.buckets {
+		if b.refilled(l.rate, l.burst, now) {
+			delete(l.buckets, source)
+		}
+	}
+	if len(l.buckets) < maxLimiterSources {
+		return
+	}
+	var oldest string
+	var oldestAt time.Time
+	for source, b := range l.buckets {
+		if oldest == "" || b.last.Before(oldestAt) {
+			oldest, oldestAt = source, b.last
+		}
+	}
+	delete(l.buckets, oldest)
+}
+
 type bucket struct {
 	tokens float64
 	last   time.Time
@@ -471,6 +506,9 @@ func (l *sourceLimiter) allow(source string, now time.Time) bool {
 	defer l.mu.Unlock()
 	b := l.buckets[source]
 	if b == nil {
+		if len(l.buckets) >= maxLimiterSources {
+			l.evictLocked(now)
+		}
 		b = &bucket{tokens: l.burst, last: now}
 		l.buckets[source] = b
 	}

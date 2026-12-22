@@ -100,9 +100,6 @@ type Connector struct {
 	stateDB *sql.DB
 	// seen dedupes redelivered dispatches. Set at Start.
 	seen *seenStore
-	// bindings is the runtime state of the declared webhook endpoints; the
-	// public keys were resolved at Start.
-	bindings []*webhookBinding
 	// stopWebhooks unregisters the routes Start registered. Nil when no
 	// binding was declared.
 	stopWebhooks func()

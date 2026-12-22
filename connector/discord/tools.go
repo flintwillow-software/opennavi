@@ -36,7 +36,7 @@ func sendDef() tool.Def {
 		InputSchema:   schema,
 		OutputFormat:  "json",
 		Access:        tool.AccessExecute,
-		Timeout:       15 * time.Second,
+		Timeout:       20 * time.Second,
 		Recovery:      "capture_response",
 		Mode:          tool.ToolModeSequential,
 		Tags:          []string{"discord", "egress"},
@@ -83,7 +83,7 @@ func replyDef() tool.Def {
 		InputSchema:   schema,
 		OutputFormat:  "json",
 		Access:        tool.AccessExecute,
-		Timeout:       15 * time.Second,
+		Timeout:       20 * time.Second,
 		Recovery:      "capture_response",
 		Mode:          tool.ToolModeSequential,
 		Tags:          []string{"discord", "egress"},
@@ -109,6 +109,7 @@ func reactDef() tool.Def {
     },
     "emoji": {
       "type": "string",
+      "minLength": 1,
       "description": "A unicode emoji (e.g. 👍) or a custom emoji as name:id."
     },
     "channel": {
@@ -129,7 +130,7 @@ func reactDef() tool.Def {
 		InputSchema:   schema,
 		OutputFormat:  "json",
 		Access:        tool.AccessExecute,
-		Timeout:       15 * time.Second,
+		Timeout:       20 * time.Second,
 		Recovery:      "capture_response",
 		Mode:          tool.ToolModeSequential,
 		Tags:          []string{"discord", "egress"},

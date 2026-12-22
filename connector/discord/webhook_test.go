@@ -356,3 +356,39 @@ func TestDiscordWebhookRoutesAreRemovedOnStop(t *testing.T) {
 		t.Fatalf("status after Stop = %d, want 404 (the route is unregistered)", w.Code)
 	}
 }
+
+// ── rate limiter bound ──────────────────────────────────────────────────
+
+// TestDiscordSourceLimiterBoundsItsBucketMap pins the bound on the per-source
+// map: the key is a peer address, which a flood can vary freely, so a limiter
+// that remembers every source forever turns the shedding mechanism itself into
+// an unbounded memory growth vector. The map must stay at or below
+// maxLimiterSources however many distinct sources arrive.
+func TestDiscordSourceLimiterBoundsItsBucketMap(t *testing.T) {
+	l := newSourceLimiter(1, 2)
+	now := fixedClock(time.Now())()
+	for i := 0; i < maxLimiterSources*3; i++ {
+		l.allow("192.0.2."+strconv.Itoa(i), now)
+	}
+	l.mu.Lock()
+	got := len(l.buckets)
+	l.mu.Unlock()
+	if got > maxLimiterSources {
+		t.Fatalf("limiter remembered %d buckets, want at most %d", got, maxLimiterSources)
+	}
+	// A bound that evicted everything (rather than the oldest) would let a
+	// flood reset its own budget, so the map must still be holding buckets.
+	if got == 0 {
+		t.Fatal("limiter evicted every bucket; the bound must not disable rate limiting")
+	}
+	// The limiter must still shed: a source that spends its burst is refused.
+	src := "198.51.100.7"
+	for i := 0; i < 2; i++ {
+		if !l.allow(src, now) {
+			t.Fatalf("allow #%d = false, want true within the burst", i+1)
+		}
+	}
+	if l.allow(src, now) {
+		t.Fatal("allow after the burst = true, want false (the limiter still sheds)")
+	}
+}

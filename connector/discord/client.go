@@ -55,11 +55,25 @@ func (c *client) send(ctx context.Context, args map[string]any) (string, error) 
 	if err != nil {
 		return "", fmt.Errorf("discord: send: %w", err)
 	}
-	payload := map[string]any{"content": content}
-	if _, err := c.do(ctx, token, http.MethodPost, messagesPath(channel), "send", payload); err != nil {
+	payload := map[string]any{
+		"content": content,
+		// An empty parse list means nothing the model writes can ping a user,
+		// a role, or @everyone: the declared audience is the channel, and the
+		// model cannot widen it by pasting a mention into the text.
+		"allowed_mentions": map[string]any{"parse": []string{}},
+	}
+	respBody, err := c.do(ctx, token, http.MethodPost, messagesPath(channel), "send", payload)
+	if err != nil {
 		return "", err
 	}
-	return result(map[string]any{"channel": channel, "sent": true})
+	// Discord answers with the created message object. The model has no read
+	// tool, so the id in the result is how it later replies to or reacts to
+	// what it just posted.
+	out := map[string]any{"channel": channel, "sent": true}
+	if id := createdMessageID(respBody); id != "" {
+		out["message_id"] = id
+	}
+	return result(out)
 }
 
 // reply posts a message that references an earlier one in the same channel:
@@ -84,11 +98,17 @@ func (c *client) reply(ctx context.Context, args map[string]any) (string, error)
 	payload := map[string]any{
 		"content":           content,
 		"message_reference": map[string]any{"message_id": messageID},
+		"allowed_mentions":  map[string]any{"parse": []string{}},
 	}
-	if _, err := c.do(ctx, token, http.MethodPost, messagesPath(channel), "reply", payload); err != nil {
+	respBody, err := c.do(ctx, token, http.MethodPost, messagesPath(channel), "reply", payload)
+	if err != nil {
 		return "", err
 	}
-	return result(map[string]any{"channel": channel, "replied_to": messageID, "sent": true})
+	out := map[string]any{"channel": channel, "replied_to": messageID, "sent": true}
+	if id := createdMessageID(respBody); id != "" {
+		out["message_id"] = id
+	}
+	return result(out)
 }
 
 // react adds a reaction: PUT
@@ -154,6 +174,21 @@ func (c *client) do(ctx context.Context, token, method, path, op string, payload
 		return "", fmt.Errorf("discord: %s: http %d: %s", op, resp.StatusCode, strings.TrimSpace(string(respBody)))
 	}
 	return string(respBody), nil
+}
+
+// createdMessageID reads the id of the message Discord created out of the
+// response body of POST /channels/{channel}/messages. A body that is not the
+// expected object, or that carries no id, yields "" rather than an error: the
+// message WAS created, and failing the call over an unread id would invite the
+// caller to post it again. Note this reads the full body, which do bounds.
+func createdMessageID(body string) string {
+	var msg struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal([]byte(body), &msg); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(msg.ID)
 }
 
 // messagesPath is the messages collection for a channel.

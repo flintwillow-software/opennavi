@@ -77,10 +77,9 @@ func TestDiscordChannelArgExplicitBadValueIsAnError(t *testing.T) {
 // "additionalProperties": false, so a typo'd key (say "channle") is rejected
 // rather than silently ignored and the message posted to the default channel.
 //
-// The string properties listed here must carry "minLength": 1. NOTE: react's
-// "emoji" property carries none today — a real gap against the spec, left
-// standing deliberately and recorded as a stage-3 should-fix candidate rather
-// than asserted, so fixing it does not have to rewrite this test.
+// The string properties listed here must carry "minLength": 1 — including
+// react's "emoji", which gained one in this rework; asserting it here is what
+// pins the fix.
 func TestDiscordToolSchemasCloseTheirObjects(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -89,7 +88,7 @@ func TestDiscordToolSchemasCloseTheirObjects(t *testing.T) {
 	}{
 		{"send", sendDef, []string{"content", "channel"}},
 		{"reply", replyDef, []string{"content", "message_id", "channel"}},
-		{"react", reactDef, []string{"message_id", "channel"}},
+		{"react", reactDef, []string{"emoji", "message_id", "channel"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			def := tc.def()
