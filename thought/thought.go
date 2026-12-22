@@ -572,11 +572,10 @@ const (
 	// the park lasts — and a deliberate park never auto-resumes, so the
 	// chain is dead until someone resumes or rewires it (NAVI-709).
 	// ThoughtID is the parked thought; Detail lists the blocked dependent
-	// ids space-separated inside brackets ("[id1 id2]"), the same shape
-	// EventGraphChanged uses for its dependency list (an id the model
-	// supplied may contain anything, so a comma-joined field would be
-	// ambiguous). The event makes the stuck chain observable at park time
-	// rather than discovered later by reading the database.
+	// ids space-separated inside brackets ("[id1 id2]"), sorted — an id
+	// the model supplied may contain anything, so a comma-joined field
+	// would be ambiguous. The event makes the stuck chain observable at
+	// park time rather than discovered later by reading the database.
 	EventDependentsBlocked EventKind = "dependents_blocked"
 )
 

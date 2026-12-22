@@ -97,6 +97,36 @@ func TestDeliberateParkEmitsBlockedDependents(t *testing.T) {
 	}
 }
 
+// TestDeliberateParkDetailIsSortedAndComplete pins the detail encoding: two
+// dependents come out as "[a b]" sorted, regardless of enqueue order.
+func TestDeliberateParkDetailIsSortedAndComplete(t *testing.T) {
+	q, events := stuckChainObserver()
+	if err := q.Enqueue(&Thought{ID: "parent", Prompt: "parent", Priority: 0}); err != nil {
+		t.Fatal(err)
+	}
+	// Enqueue the dependents in reverse alphabetical order.
+	for _, id := range []string{"zchild", "achild"} {
+		if err := q.Enqueue(&Thought{ID: id, Prompt: "successor " + id, Priority: 1,
+			DependsOn: []string{"parent"},
+			Metadata:  map[string]string{MetadataImplicitDep: "parent"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, ok := q.Dequeue(); !ok || got.ID != "parent" {
+		t.Fatalf("Dequeue = %v (ok=%v), want parent", got, ok)
+	}
+	if err := q.Update(ThoughtUpdate{ID: "parent", Action: ActionPause, Reason: "budget"}); err != nil {
+		t.Fatal(err)
+	}
+	ev, found := findEvent(events(), EventDependentsBlocked, "parent")
+	if !found {
+		t.Fatal("no EventDependentsBlocked emitted")
+	}
+	if ev.Detail != "[achild zchild]" {
+		t.Errorf("detail = %q, want %q", ev.Detail, "[achild zchild]")
+	}
+}
+
 // TestParkWithoutDependentsEmitsNoBlockedSignal: a shelf with nothing waiting
 // on it is not a stuck chain — no EventDependentsBlocked.
 func TestParkWithoutDependentsEmitsNoBlockedSignal(t *testing.T) {

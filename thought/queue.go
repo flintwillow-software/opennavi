@@ -2,6 +2,7 @@ package thought
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -872,6 +873,8 @@ func (q *Queue) pendingDependentsLocked(id string) []string {
 			}
 		}
 	}
+	// Deterministic order: the event detail must not depend on slice order.
+	slices.Sort(out)
 	return out
 }
 
