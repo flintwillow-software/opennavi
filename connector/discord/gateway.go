@@ -76,7 +76,9 @@ const (
 
 // gatewayReadPoll is how long a single read blocks before the loop re-checks
 // its context. It bounds how long a shutdown waits on an idle socket; it is
-// not a liveness deadline (a timeout is retried, not treated as a failure).
+// not a liveness deadline. A timeout ends the session and the redial path
+// reconnects, because gorilla marks a connection corrupt after any read error
+// — a timeout cannot simply be retried.
 const gatewayReadPoll = 5 * time.Second
 
 // gatewayWriteTimeout bounds how long a single write blocks. The heartbeat
@@ -130,29 +132,49 @@ type gatewayDialer func(ctx context.Context, url string) (gatewayConn, error)
 // gorillaConn is the default gatewayConn, over gorilla/websocket.
 type gorillaConn struct {
 	conn *websocket.Conn
+
+	// readPoll overrides gatewayReadPoll; zero means the package default. It
+	// exists so a test can exercise the timeout path in milliseconds rather
+	// than waiting out the production five seconds.
+	readPoll time.Duration
 }
 
-// ReadMessage reads one text frame, renewing the read deadline each time so a
-// silent connection still notices a cancelled context within gatewayReadPoll.
-// A deadline timeout is retried; any other error ends the session.
+// ReadMessage reads one text frame, setting a read deadline so a silent
+// connection still notices a cancelled context within the poll interval.
+//
+// It is a single read and deliberately not a retry loop: gorilla/websocket
+// marks the connection corrupt after ANY read error, so re-reading after a
+// deadline timeout would spin with no wait and panic ("repeated read on failed
+// websocket connection"). A deadline timeout is therefore returned as a
+// session error, which the redial path re-observes as a reconnect; a cancelled
+// context returns ctx.Err() instead, so a clean shutdown is not a fault.
 func (g *gorillaConn) ReadMessage(ctx context.Context) ([]byte, error) {
-	for {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if err := g.conn.SetReadDeadline(time.Now().Add(gatewayReadPoll)); err != nil {
-			return nil, err
-		}
-		_, data, err := g.conn.ReadMessage()
-		if err == nil {
-			return data, nil
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := g.conn.SetReadDeadline(time.Now().Add(g.poll())); err != nil {
+		return nil, err
+	}
+	_, data, err := g.conn.ReadMessage()
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
 		var netErr net.Error
 		if errors.As(err, &netErr) && netErr.Timeout() {
-			continue
+			return nil, fmt.Errorf("discord gateway: read timeout after %s: %w", g.poll(), err)
 		}
 		return nil, err
 	}
+	return data, nil
+}
+
+// poll is the read deadline for a single read.
+func (g *gorillaConn) poll() time.Duration {
+	if g.readPoll > 0 {
+		return g.readPoll
+	}
+	return gatewayReadPoll
 }
 
 func (g *gorillaConn) WriteMessage(ctx context.Context, data []byte) error {
@@ -174,6 +196,8 @@ func defaultGatewayDialer(ctx context.Context, url string) (gatewayConn, error) 
 	if err != nil {
 		return nil, fmt.Errorf("discord gateway: dial %s: %w", url, err)
 	}
+	// Discord frames are small; this bounds a hostile or oversized frame.
+	conn.SetReadLimit(1 << 20)
 	return &gorillaConn{conn: conn}, nil
 }
 

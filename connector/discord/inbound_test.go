@@ -488,6 +488,59 @@ func TestDiscordValidateSubscriptionRejectsBadDeclarations(t *testing.T) {
 	}
 }
 
+// TestDiscordValidateSubscriptionRejectsBlankScope pins the second half of ADR
+// 0054 d5: a scope ENTRY is the declaration, so a blank one must be refused at
+// composition time.
+//
+// Guilds: []string{""} is exactly what an unset env var yields, and validateSubscription
+// used to accept it — the len==0 check only caught the empty LIST. covers() then
+// compared ids exactly, so that blank entry matched every message with an empty
+// guild_id: every direct message, i.e. reach the author never declared. The
+// whitespace cases are refused for the same reason (a " " id matches nothing
+// real, so it is a declaration that does not declare anything).
+//
+// The control case is the shape the declaration is supposed to have.
+func TestDiscordValidateSubscriptionRejectsBlankScope(t *testing.T) {
+	cases := []struct {
+		name string
+		sub  Subscription
+		want string // "" means the declaration must be accepted
+	}{
+		{"blank guild id", Subscription{Name: "room", Guilds: []string{""}, Events: []EventKind{EventMessageCreate}}, "blank"},
+		{"whitespace guild id", Subscription{Name: "room", Guilds: []string{"  "}, Events: []EventKind{EventMessageCreate}}, "blank"},
+		{"blank channel id", Subscription{Name: "room", Channels: []string{""}, Events: []EventKind{EventMessageCreate}}, "blank"},
+		{"whitespace channel id", Subscription{Name: "room", Channels: []string{"\t"}, Events: []EventKind{EventMessageCreate}}, "blank"},
+		{"a real guild id", Subscription{Name: "room", Guilds: []string{"g1"}, Events: []EventKind{EventMessageCreate}}, ""},
+	}
+	for _, tc := range cases {
+		err := validateSubscription(tc.sub)
+		if tc.want == "" {
+			if err != nil {
+				t.Errorf("%s: validateSubscription = %v, want nil", tc.name, err)
+			}
+			continue
+		}
+		if err == nil {
+			t.Errorf("%s: validateSubscription = nil, want an error", tc.name)
+			continue
+		}
+		// The message must name the offending subscription: the author has to be
+		// able to find it among the declared bindings.
+		if !strings.Contains(err.Error(), tc.sub.Name) {
+			t.Errorf("%s: error %q does not name the subscription %q", tc.name, err, tc.sub.Name)
+		}
+	}
+
+	// The hazard this refusal closes, stated directly: a blank guild entry DOES
+	// match the empty guild_id every direct message carries, so a subscription
+	// left with one would route all of them. That is why composition must refuse
+	// the entry rather than let it reach covers().
+	blank := Subscription{Name: "room", Guilds: []string{""}, Events: []EventKind{EventMessageCreate}}
+	if !blank.covers("", "c1") {
+		t.Error("covers(\"\", \"c1\") = false for a blank-guild subscription: the blank entry does match an empty guild id, which is exactly why validateSubscription must refuse it")
+	}
+}
+
 // TestDiscordValidateSubscriptionsRejectsADuplicateName pins the slice-level
 // rule: the name is the subscription's identity (the seen-set keys on it and the
 // thought id derives from it), so the same name declared twice is refused at

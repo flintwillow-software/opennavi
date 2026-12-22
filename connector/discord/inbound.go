@@ -230,6 +230,21 @@ func validateSubscription(s Subscription) error {
 		// see, which is the opposite of a declaration.
 		return fmt.Errorf("subscription %q: declare at least one guild or channel; otherwise it listens everywhere", s.Name)
 	}
+	for _, g := range s.Guilds {
+		if strings.TrimSpace(g) == "" {
+			// ADR 0054 d5: a scope entry IS the declaration. A blank one is
+			// what an unset env var yields, and covers() compares ids exactly,
+			// so it would match every message with an empty guild id — every
+			// direct message — which is the opposite of a declaration.
+			return fmt.Errorf("subscription %q: guild ids must not be blank; a blank entry would match every guild (an unset env var produces one)", s.Name)
+		}
+	}
+	for _, ch := range s.Channels {
+		if strings.TrimSpace(ch) == "" {
+			return fmt.Errorf("subscription %q: channel ids must not be blank; a blank entry would match every channel", s.Name)
+		}
+	}
+
 	intent := s.Intent
 	if intent == "" {
 		intent = IntentSpawn
