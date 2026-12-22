@@ -1454,8 +1454,8 @@ func (q *Queue) preemptClaimSlotFor(t *Thought) string {
 // widening findSlotFor, so the reservation still holds for ordinary
 // scheduling. The victim is chosen by the strict priority rule first: equal or
 // lower priority never preempts. At an equal victim priority the choice is
-// lexicographic — a strictly shallower chainDepth wins (`preferFreshVictim`),
-// and slot type is only a strict secondary at equal depth
+// lexicographic — a strictly shallower chainDepth wins, compared inline in
+// preferVictimOnTie — and slot type is only a strict secondary at equal depth
 // (`preferNormalSlotVictim`).
 func (q *Queue) preemptCandidate(t *Thought) string {
 	victimID := ""
@@ -1507,30 +1507,17 @@ func chainDepth(t *Thought, lookup func(string) (*Thought, bool)) int {
 	return depth
 }
 
-// preferFreshVictim reports whether candidate has strictly less invested chain
-// work than current: parking a fresh head costs one warm-up, while parking a
-// mid-chain head discards the progress of predecessors that already completed.
-// It is consulted only when the two depths DIFFER, and there it must strictly
-// win: it blocks the slot-type preference from promoting a strictly deeper
-// candidate. Equal depths never reach it — they fall through to
-// preferNormalSlotVictim, via preferVictimOnTie. A strictly higher-priority
-// preemptor is unaffected either way (ADR 0035 decision 2). Caller holds q.mu.
-func (q *Queue) preferFreshVictim(t, candidate *Thought, currentID string) bool {
-	if t == nil || candidate == nil || currentID == "" {
-		return false
-	}
-	current, ok := q.findByID(currentID)
-	if !ok {
-		return false
-	}
-	return chainDepth(candidate, q.findByID) < chainDepth(current, q.findByID)
-}
-
 // preferVictimOnTie decides between two running victims of equal priority. The
 // comparison is lexicographic: chain depth comes FIRST — a strictly shallower
-// chainDepth wins (preferFreshVictim), so a fresh head is parked before a
-// mid-chain one — and slot type is a strict secondary, consulted only at equal
-// depth (preferNormalSlotVictim). Caller holds q.mu.
+// chainDepth wins. Parking a fresh head costs one warm-up; parking a mid-chain
+// head discards the progress of predecessors that already completed. Both
+// depths are computed once, here, and compared inline: keeping the comparison
+// in this method leaves no parameter that exists only as a nil guard. Slot type
+// is a strict secondary, consulted only at equal depth — equal depths fall
+// through to preferNormalSlotVictim. A strictly higher-priority preemptor is
+// unaffected either way (ADR 0035 decision 2). The guard below stays: the
+// fallthrough dereferences t.Foreground with no nil check of its own. Caller
+// holds q.mu.
 func (q *Queue) preferVictimOnTie(t, candidate *Thought, currentID string) bool {
 	if t == nil || candidate == nil || currentID == "" {
 		return false
@@ -1539,8 +1526,10 @@ func (q *Queue) preferVictimOnTie(t, candidate *Thought, currentID string) bool 
 	if !ok {
 		return false
 	}
-	if candDepth, curDepth := chainDepth(candidate, q.findByID), chainDepth(current, q.findByID); candDepth != curDepth {
-		return q.preferFreshVictim(t, candidate, currentID)
+	candDepth := chainDepth(candidate, q.findByID)
+	curDepth := chainDepth(current, q.findByID)
+	if candDepth != curDepth {
+		return candDepth < curDepth
 	}
 	return q.preferNormalSlotVictim(t, candidate, currentID)
 }
