@@ -61,14 +61,24 @@ rather than deduped after the fact.
    `issue_id` alone, and the change is emitted; and no row at all is not an error. A no-op
    status write records nothing.
 4. The record is persisted in the `huly_self_status_written` table, created in
-   `newSeenStore` beside `huly_seen_events`, `huly_poll_watermark` and `huly_issue_status` — but only when a
-   state store is wired (`WithStateStore`, the same condition ADR 0023 decision 5's seen-set
-   has). With none, records live in memory only, a restart may replay the echo, and the
-   connector warns that inbound dedupe and the poll watermark are in-memory only.
+   `newSeenStore` beside `huly_seen_events`, `huly_poll_watermark` and `huly_issue_status` —
+   but only when a state store is wired (`WithStateStore`, the same condition ADR 0023
+   decision 5's seen-set has). With none, records live in memory only, a restart may replay
+   the echo, and the connector warns that inbound dedupe and the poll watermark are in-memory
+   only. The inbound half is itself wired only when a subscription declares one
+   (`len(c.cfg.Subscriptions) > 0`, `connector/huly/huly.go:161`), so an egress-only connector
+   records nothing at all and creates no state tables (pinned by the egress-only test near
+   `connector/huly/inbound_test.go:1854`).
 5. The connector builds the store and wires the client (`selfStatus`, `selfWindow`, `now`,
-   `warn`) in `wireInbound`, before `c.live.Set(client)` in `Start`, so the egress tools and
-   the poll goroutine share one instance and the published client is never mutated; a
-   wiring error returns before publish and leaves no live client with a nil self status.
+   `warn`) in `wireInbound`, and publishes that client with `c.live.Set(client)` in
+   `startWired` (`connector/huly/huly.go:158-169`, the call at `:168`), which `Start` (`:131`)
+   invokes at `:138`, so the egress tools and the poll goroutine share one instance and the
+   published client is never mutated; a wiring error returns before publish and leaves no live
+   client with a nil self status.
+6. A status-only update that names the issue's current status is refused rather than posted:
+   the transaction would change nothing, so the tool returns `huly: nothing to update ...` and
+   no self-write record is written, because there is no transition to record — decision 3's
+   "a no-op status write records nothing" therefore covers the refused call too.
 
 This **amends ADR 0023 decision 5**. Decision 5's rule stands for provider redelivery; it
 is extended here with the case decision 5 does not cover, the navi's own action observed by
@@ -88,11 +98,12 @@ itself, which no event-identity dedupe can see.
   status rather than to the whole recorded row, so a row concurrently rewritten by a later
   self-write to a different destination is dropped and its echo emitted once more; the
   mismatch delete in the consume path is column-scoped and leaves such a row alone. A
-  delete error is surfaced with the change emitted anyway. That surfacing is a residual, not a repair: a delete that keeps failing
-  leaves the record in place, and a surviving record can still match a later HUMAN move to
-  its recorded destination inside the window and suppress that thought — the lost-event direction, not the safe one,
-  in time, but not a guarantee. That is the intended reading: the navi acted, and it does not need to hear
-  about its own action twice.
+  delete error is surfaced with the change emitted anyway. That surfacing is a residual, not
+  a repair: a delete that keeps failing leaves the record in place, and a surviving record can
+  still match a later HUMAN move to its recorded destination inside the window and suppress
+  that thought — the lost-event direction, not the safe one. That failure case is separate
+  from the design: for the same transition the record was written for, suppression is
+  intended — the navi acted, and it does not need to hear about its own action twice.
 - The window is derived from the poll interval (`max(2*pollInterval, 5m)`), so a slow poll
   does not leave the echo outside the window it is meant to cover.
 

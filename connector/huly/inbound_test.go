@@ -1169,9 +1169,9 @@ func TestInboundSuppressesOwnStatusWriteEcho(t *testing.T) {
 	if err != nil {
 		t.Fatalf("live client: %v", err)
 	}
-	// Wire the client this test will use over the store it wants, exactly as
-	// Start does: startWired builds the store and gives the client its
-	// self-write wiring before the client is published.
+	// Re-run Start's wiring path on the client `inboundClient` already published,
+	// fetched above with c.live.Get(): startWired builds the store over that
+	// client and installs the fixed clock and the self-write wiring.
 	c.cfg.PollInterval = time.Hour
 	// Start's own wiring path, with the poll goroutine deliberately NOT launched:
 	// this test needs the fixed clock and a synchronous pollOnce, and pollLoop
