@@ -715,3 +715,95 @@ func TestPlanningSmallPromptRunsAsItselfWithAssessmentRecorded(t *testing.T) {
 		t.Fatalf("queue holds %d thoughts, want only the parent", len(thoughts))
 	}
 }
+
+// TestPlanningSkipsCheckFollowUpsButSplitsOrdinaryOnes pins the exclusion in
+// planFirstStep (ADR 0016 decision 3, ADR 0056) from both sides. The prompt in
+// both cases is one the heuristic scores as a plan, so the only thing that can
+// keep the first case from splitting is the check-follow-up guard: a follow-up
+// that tripped Assess would mint its own verify-<planID>, a check spawning a
+// check.
+//
+//   - Case A: the follow-up depends on a synthesized check, so
+//     isCheckFollowUp recognises it through its durable depends_on edge and
+//     planFirstStep returns before assessing anything — it records no plan
+//     metadata and creates no children.
+//   - Case B: the same prompt on an ordinary follow-up (no check ancestry)
+//     still splits, so a blanket "never split a follow-up" would fail here.
+func TestPlanningSkipsCheckFollowUpsButSplitsOrdinaryOnes(t *testing.T) {
+	alice := planningAlice(t)
+	runner := &gatedRunner{hold: make(chan struct{}), held: make(chan struct{})}
+	origin, info := aliceOrigin()
+	now := time.Now().UTC()
+
+	// The closing check has already finished, so it is not claimable; the
+	// worker's first thought is the follow-up. It is seeded straight into the
+	// thought store because the queue refuses to adopt a finished thought via
+	// Enqueue.
+	st := seedStore(t, &thought.Thought{
+		ID: "verify-1", Prompt: "check the plan", Priority: 4,
+		Status:    thought.ThoughtComplete,
+		Metadata:  map[string]string{thought.MetadataRole: thought.RoleVerification},
+		CreatedAt: now, UpdatedAt: now,
+	})
+	n := planningNaviForAlice(t, alice,
+		Allows(Enqueue(), Call("todo_read"), Call("todo_write"), Call("shell_exec")),
+		WithMaxTurns(2), WithRunner(runner), WithThoughtStore(st))
+
+	cancel, done := startServing(t, n)
+	defer stopServing(t, cancel, done)
+
+	if err := n.Thoughts.Enqueue(&thought.Thought{
+		ID: "f1", Prompt: "1. Read the notes\n2. Update the config", Priority: 4,
+		DependsOn: []string{"verify-1"}, Origin: origin, OriginInfo: info,
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// planFirstStep runs before the runner, so a held run means the assessment
+	// has already happened.
+	waitHeld(t, runner)
+
+	got, err := n.Thoughts.GetThought("f1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Metadata[thought.MetadataPlanChildren] != "" {
+		t.Fatalf("check follow-up split into %q; a follow-up of a check must not be planned",
+			got.Metadata[thought.MetadataPlanChildren])
+	}
+	if shape := got.Metadata[thought.MetadataPlanShape]; shape == string(thought.PlanShapeChain) {
+		t.Fatalf("plan_shape = %q for a check follow-up, want no plan", shape)
+	}
+	if held := n.Thoughts.GetThoughts(); len(held) != 2 {
+		t.Fatalf("queue holds %d thoughts; the check follow-up must create none", len(held))
+	}
+
+	close(runner.hold)
+	waitStatus(t, n, "f1", "complete")
+
+	// Case B: the same prompt on an ordinary follow-up — one that depends on a
+	// thought but not on a check — must still split.
+	if err := n.Thoughts.Enqueue(&thought.Thought{
+		ID: "prev", Prompt: "an earlier ordinary step", Priority: 4,
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.Thoughts.Enqueue(&thought.Thought{
+		ID: "t2", Prompt: "1. Read the notes\n2. Update the config", Priority: 4,
+		DependsOn: []string{"prev"}, Origin: origin, OriginInfo: info,
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	parent := waitPlanMetadata(t, n, "t2", thought.MetadataPlanChildren)
+	if parent.Metadata[thought.MetadataPlanShape] != string(thought.PlanShapeChain) {
+		t.Fatalf("ordinary follow-up plan_shape = %q, want chain: the exclusion must not be a blanket never-split",
+			parent.Metadata[thought.MetadataPlanShape])
+	}
+	if parent.Metadata[thought.MetadataPlanChildren] == "" {
+		t.Fatal("ordinary follow-up created no children; the exclusion is too broad")
+	}
+}

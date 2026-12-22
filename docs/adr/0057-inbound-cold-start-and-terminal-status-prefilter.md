@@ -11,7 +11,7 @@ tags:
   - statuses
 ---
 
-# 0056 — Inbound cold start and the terminal-status prefilter
+# 0057 — Inbound cold start and the terminal-status prefilter
 
 ## Context
 
