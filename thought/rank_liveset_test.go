@@ -10,11 +10,11 @@ import (
 // The chain bonus (ADR 0055) is derived from WHICH thoughts are live when
 // rebalanceLocked counts live[lineageRoot]. These tests pin the two ways that
 // count could go wrong, through the observable claim order (Dequeue) rather
-// than q.ranks, so they survive Rank becoming unexported.
+// than q.ranks, so they do not depend on the rank type's export status.
 //
-// Polarity, read off queue.go: Rank.chainBonus is 0 for a pending thought
+// Polarity, read off queue.go: rank.chainBonus is 0 for a pending thought
 // whose lineage root has a live member — a half-done chain — and 1 for a
-// fresh peer; Rank.less sorts 0 first. "Has the chain bonus" means 0.
+// fresh peer; rank.less sorts 0 first. "Has the chain bonus" means 0.
 
 // TestCancelledRootDoesNotConferAChainBonus pins blocker 1. cancelLocked
 // parks a cancelled thought in q.running (terminal, kept for inspection), so
