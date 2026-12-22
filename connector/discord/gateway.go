@@ -318,11 +318,16 @@ func (c *Connector) startGateway(ctx context.Context, deps connector.Deps, seen 
 	}
 	cl := newClient(c.cfg)
 	if _, err := cl.token(ctx); err != nil {
+		// Refused credential: the loop is inert but the connector started
+		// (ADR 0020 decision 7). Report degraded so the navi's health view
+		// names why (ADR 0054 decision 7).
+		c.setHealthReason("discord gateway loop inert: no usable credential")
 		if deps.Log != nil {
 			deps.Log.Warn("discord connector has no usable credential; its gateway loop is inert until one is set", "err", err)
 		}
 		return nil
 	}
+	c.setHealthReason("")
 	// The default channel resolver is the REST client just proven to have a
 	// usable credential.
 	c.gatewayClient = cl
@@ -370,6 +375,7 @@ func (c *Connector) gatewayLoop(ctx context.Context, deps connector.Deps, seen *
 			backoff = min
 		}
 		if deps.Log != nil {
+			c.setHealthReason("discord gateway disconnected; reconnecting")
 			deps.Log.Warn("discord gateway session ended; reconnecting (dispatches sent while disconnected are lost — no RESUME in this cut)", "err", err, "backoff", backoff)
 		}
 		timer := time.NewTimer(backoff)
@@ -520,6 +526,7 @@ func (c *Connector) gatewaySession(ctx context.Context, deps connector.Deps, see
 				// From here the credential and the endpoint are both known
 				// good; the session is HEALTHY even if it later drops.
 				healthy = true
+				c.setHealthReason("")
 			case "MESSAGE_CREATE":
 				c.dispatch(ctx, deps, seen, botID, p.D)
 			}

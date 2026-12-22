@@ -1419,6 +1419,11 @@ func TestDiscordGatewayRefusedCredentialIsInertNotFatal(t *testing.T) {
 	if gw.closedOnce() {
 		t.Error("the gateway was dialled despite the missing credential; the loop should never have started")
 	}
+	// NAVI-736 / ADR 0054 d7: the refused credential is reported through the
+	// SDK health self-report capability, so the navi's health view names it.
+	if got := c.HealthReason(); strings.Contains(got, "credential") == false {
+		t.Errorf("HealthReason() = %q, want a reason naming the missing credential", got)
+	}
 }
 
 // TestDiscordGatewayHealthFailureIsInertNotFatal asserts a gateway that cannot

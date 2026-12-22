@@ -69,3 +69,26 @@ func describeHealth(v any) (string, string) {
 	}
 	return name, ""
 }
+
+// healthSelfReporter is the optional capability a component implements to
+// report its OWN degraded state into the same start-time health view
+// (ADR 0054 decision 7; NAVI-329). A component whose Start SUCCEEDS but whose
+// runtime capability is degraded — the Discord connector's gateway loop with a
+// refused credential is the motivating case ("the connector starts, reports
+// degraded, and the navi runs", ADR 0020 decision 7) — returns a non-empty
+// reason from it. The SDK turns that into a ConnectorFailed entry naming the
+// reason, so "reports degraded" has a place in the contract that a connector
+// can actually reach without inventing a new listener or port (ADR 0054 d1).
+//
+// Matched structurally (like healthAddr) so connector/ needs no import of
+// navi/.
+type healthSelfReporter interface{ HealthReason() string }
+
+// selfReportedReason returns the component's own degraded-state reason, or ""
+// when it reports itself healthy (or does not implement the capability).
+func selfReportedReason(v any) string {
+	if r, ok := v.(healthSelfReporter); ok {
+		return r.HealthReason()
+	}
+	return ""
+}

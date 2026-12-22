@@ -502,3 +502,70 @@ func TestRequestOptionsValidation(t *testing.T) {
 		}
 	})
 }
+
+// degradedConnector is a connector whose Start SUCCEEDS but whose runtime
+// capability is degraded, reported through the SDK's optional health
+// self-report capability (ADR 0054 decision 7).
+type degradedConnector struct {
+	started chan struct{}
+	stopped chan struct{}
+	reason  string
+}
+
+func (c *degradedConnector) Start(ctx context.Context, deps connector.Deps) error {
+	close(c.started)
+	return nil
+}
+func (c *degradedConnector) Stop() error          { close(c.stopped); return nil }
+func (c *degradedConnector) Name() string         { return "degraded-connector" }
+func (c *degradedConnector) HealthReason() string { return c.reason }
+
+// TestRunRecordsADegradedConnectorInTheHealthView pins NAVI-736 / ADR 0054
+// decision 7: a connector that starts but reports itself degraded appears in
+// the health view as a failed door NAMING its reason, while still running and
+// still stopping on shutdown (ADR 0020 decision 7's "capability inert, not
+// fatal").
+func TestRunRecordsADegradedConnectorInTheHealthView(t *testing.T) {
+	deg := &degradedConnector{started: make(chan struct{}), stopped: make(chan struct{}), reason: "gateway loop inert: no usable credential"}
+	recorded := make(chan []ConnectorHealth, 1)
+	n := New("t", WithHealthRecorder(func(h []ConnectorHealth) { recorded <- h }))
+	if err := n.Connectors.Add(deg); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- n.Run(ctx) }()
+	waitFor(t, deg.started, "degraded connector start")
+
+	var got []ConnectorHealth
+	select {
+	case got = <-recorded:
+	case <-time.After(5 * time.Second):
+		t.Fatal("health recorder was not called")
+	}
+	var found *ConnectorHealth
+	for i := range got {
+		if got[i].Name == "degraded-connector" {
+			found = &got[i]
+		}
+	}
+	if found == nil {
+		t.Fatalf("degraded connector absent from health view: %+v", got)
+	}
+	if found.State != ConnectorFailed {
+		t.Errorf("state = %s, want failed (degraded)", found.State)
+	}
+	if found.Reason != deg.reason {
+		t.Errorf("reason = %q, want %q", found.Reason, deg.reason)
+	}
+
+	// It is still STARTED — Stop is called on shutdown.
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return after cancellation")
+	}
+	waitFor(t, deg.stopped, "degraded connector stop")
+}
