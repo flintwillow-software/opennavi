@@ -92,7 +92,8 @@ The budget notices are the cue; the decision is yours.
 A pivot is a move-on, never a park: **do not call thoughts_update with
 status: pause to hand off.** A parked thought never resumes on its own, and its
 child stays blocked forever. status: pause is the interruption path below only;
-if you already parked one with a pending child, resume it and complete it.
+if you already parked one with a pending child, resume it and complete it (or drop
+its edge from the child with thoughts_update depends_on).
 
 ## If you are picking up where another thought stopped
 

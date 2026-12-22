@@ -105,11 +105,24 @@ func TestBudgetPivotMisParkIsSurfaced(t *testing.T) {
 	if !strings.Contains(text, "thought parked with blocked dependents") {
 		t.Fatalf("a deliberate park with blocked dependents was not surfaced; logs:\n%s", text)
 	}
-	if !strings.Contains(text, child.ID) {
-		t.Errorf("warning does not name the blocked dependent %s; logs:\n%s", child.ID, text)
+	// Assert on the warning record itself: it must name the blocked child and
+	// the deliberate park reason (the debug line also carries park_reason,
+	// so match the blocked= field and the warning message together).
+	warnLine := ""
+	for _, line := range strings.Split(text, "\n") {
+		if strings.Contains(line, "thought parked with blocked dependents") {
+			warnLine = line
+			break
+		}
 	}
-	if !strings.Contains(text, "park_reason=deliberate") {
-		t.Errorf("warning does not identify the park as deliberate; logs:\n%s", text)
+	if warnLine == "" {
+		t.Fatalf("no warning line found; logs:\n%s", text)
+	}
+	if !strings.Contains(warnLine, "blocked="+child.ID) {
+		t.Errorf("warning does not name the blocked dependent %s in blocked=; line:\n%s", child.ID, warnLine)
+	}
+	if !strings.Contains(warnLine, "park_reason=deliberate") {
+		t.Errorf("warning does not identify the park as deliberate; line:\n%s", warnLine)
 	}
 	// Nothing released the child: it is still pending, blocked on the paused
 	// parent (NAVI-709 is the structural fix for that).

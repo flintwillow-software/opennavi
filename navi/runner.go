@@ -521,21 +521,26 @@ func (n *Navi) runOne(ctx context.Context, t *thought.Thought) {
 		// arrived mid-turn or rests in awaiting_input with no slot held.
 		if cerr := n.Thoughts.EndTurn(t.ID, t.Result); cerr != nil {
 			// A thought that parked itself mid-run (status=pause) is no
-			// longer running, so EndTurn has nothing to complete. That is
-			// the benign end of a self-park (shelving, a budget pivot) —
-			// the thought's own state change is the record of what
-			// happened (NAVI-712). When the park was deliberate and left
+			// longer running, so EndTurn's findRunning fails with
+			// ErrThoughtNotFound. ONLY that error is the benign end of a
+			// self-park (shelving, a budget pivot) — the thought's own
+			// state change is the record of what happened (NAVI-712). Any
+			// other EndTurn error is a genuine failure and stays an ERROR
+			// — a store write error must not be hidden by a coincidental
+			// paused state. When the park was deliberate and left
 			// dependents behind, that is the NAVI-723 mis-park and the
 			// stranded chain is surfaced here (NAVI-709 is the structural
-			// fix). Anything else is a genuine persistence failure.
-			if p, deps := n.selfPark(t.ID); p != nil {
-				n.log.Debug("thought parked itself mid-run",
-					"thought", t.ID, "park_reason", string(p.ParkReason), "blocked", strings.Join(deps, ","))
-				if p.ParkReason == thought.ParkDeliberate && len(deps) > 0 {
-					n.log.Warn("thought parked with blocked dependents",
+			// fix).
+			if errors.Is(cerr, thought.ErrThoughtNotFound) {
+				if p, deps := n.selfPark(t.ID); p != nil {
+					n.log.Debug("thought parked itself mid-run",
 						"thought", t.ID, "park_reason", string(p.ParkReason), "blocked", strings.Join(deps, ","))
+					if p.ParkReason == thought.ParkDeliberate && len(deps) > 0 {
+						n.log.Warn("thought parked with blocked dependents",
+							"thought", t.ID, "park_reason", string(p.ParkReason), "blocked", strings.Join(deps, ","))
+					}
+					return
 				}
-				return
 			}
 			n.log.Error("record thought turn end", "thought", t.ID, "err", cerr)
 		}

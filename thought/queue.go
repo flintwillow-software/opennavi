@@ -1375,7 +1375,7 @@ func (q *Queue) PendingDependents(id string) []string {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	var out []string
-	for _, list := range [][]*Thought{q.pending, q.paused} {
+	for _, list := range [][]*Thought{q.pending, q.paused, q.awaiting} {
 		for _, t := range list {
 			for _, dep := range t.DependsOn {
 				if dep == id {
