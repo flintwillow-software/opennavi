@@ -132,7 +132,13 @@ func TestClaimReranksTheRemainingSiblings(t *testing.T) {
 // directly: with the chain head already running its pending siblings already
 // carry the bonus, so claiming one of them must leave the NEXT sibling — not
 // an older fresh peer — at the front. It pins the order the claim path must
-// not disturb.
+// not disturb — a real regression guard, because the claim path must never
+// reorder work it did not have to touch. What it does NOT pin is blocker 2,
+// the Dequeue-path re-rank itself: root is already live when b and c are
+// enqueued, so the pending slice is in rank order before the claim arrives and
+// the claim only removes an element. That path could lose its re-rank entirely
+// and this test would still be green; TestClaimReranksTheRemainingSiblings
+// above is the guard for it.
 func TestClaimKeepsSiblingOrderWithALiveRoot(t *testing.T) {
 	q, err := NewQueue(Config{MaxConcurrent: 3, SlotExhaustion: PolicyQueue}, NewMemoryStore())
 	if err != nil {
@@ -181,8 +187,10 @@ func TestClaimKeepsSiblingOrderWithALiveRoot(t *testing.T) {
 // Complete and Fail do not call sortPending themselves — but both end in
 // resumeVictimsOf, whose LAST statement is an unconditional q.sortPending()
 // (option (a) of the PR #554 review, and no code change at all). That re-rank
-// is what moves b and c from bonus 1 to bonus 0, letting the older fresh peer
-// d win and putting b ahead of c.
+// takes b and c from bonus 0 to bonus 1: root is TERMINAL, so its lineage has
+// no live member any more and the survivors become fresh peers. All three are
+// then bonus 1, so arrival decides — d (the older fresh peer) first, then b,
+// then c.
 //
 // The siblings are Lineage-only and carry NO DependsOn: Fail fails a
 // dependent, which would strand it instead of leaving it pending to be

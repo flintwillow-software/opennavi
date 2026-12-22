@@ -184,11 +184,16 @@ func TestRebalanceLockedIsIdempotent(t *testing.T) {
 // slot is never granted to a thought that did not qualify for it
 // (reservedSlotBand is a capacity policy, not an urgency statement).
 //
-// The parts are ordered so that no enqueue ever takes the preempt path: every
-// pending thought is p4 and the runner is p4, so findSlotFor finds nothing
-// free and preemptCandidate finds no strictly-higher victim — which is what
-// makes the "claims nothing" assertions below meaningful rather than a
-// restatement of whatever the code happens to do.
+// The parts are ordered so that no enqueue ever takes the preempt path. In
+// (a), (b) and (d) every pending thought is p4 and the runner is p4, so
+// findSlotFor finds nothing free and preemptCandidate finds no strictly-higher
+// victim — that is what makes their "claims nothing" assertions meaningful
+// rather than a restatement of whatever the code happens to do.
+//
+// Part (c), run last, is NOT a no-preempt claim: its arrivals are p3, and a p3
+// IS `high`, so findSlotFor does offer them the free reserved slot-1. What (c)
+// pins is the FILL ORDER of that reserved slot between two equally eligible
+// thoughts — rank decides, not urgency.
 func TestDerivedRankDoesNotWidenPreemptionOrSlotEligibility(t *testing.T) {
 	// slot-1 is Reserved, slot-2 is normal. A p4 is not `high`, so
 	// findSlotFor never offers it the reserved slot-1 — that is the
