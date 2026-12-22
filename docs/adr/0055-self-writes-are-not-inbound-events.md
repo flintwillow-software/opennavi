@@ -45,15 +45,21 @@ rather than deduped after the fact.
    event for it, and only while the record is fresh (`0 <= age < window`, the window
    `max(2*pollInterval, 5m)`).
 3. A record explains one transition and is spent on it: the first observed change that does
-   not match the recorded transition invalidates the record, so a stale record never
-   swallows a change someone else made. A poll that observes no change at all also
-   invalidates a record whose recorded destination is not the status just observed. The invalidating delete is column-scoped — it
-   matches the columns the record was read by — so a row concurrently rewritten by a later
-   self-write is left alone rather than clobbered; a delete error is surfaced and the caller
-   warns and emits the change anyway (a change wrongly emitted is a duplicate thought, a
-   change wrongly dropped is a lost event); a stored timestamp that cannot be parsed is
-   deleted by `issue_id` alone, and the change is emitted; and no row at all is not an
-   error. A no-op status write records nothing.
+   not match the recorded transition invalidates the record, so a stale record does not
+   swallow a change someone else made — when the invalidation succeeds; a failed DELETE is
+   the residual (a surviving record can still suppress a later change inside its window).
+   A poll that observes no change at all also invalidates a record whose recorded
+   destination is not the status just observed; that invalidation matches `issue_id` and
+   `status <>` the observed status rather than the whole recorded row, so a record
+   concurrently rewritten by a later self-write to a different destination is dropped and
+   its echo is emitted once more (a duplicate thought) rather than suppressed. The
+   mismatch delete in the consume path is column-scoped — it matches the columns the record
+   was read by — so a row concurrently rewritten by a later self-write is left alone rather
+   than clobbered; a delete error at either site is surfaced and the caller warns and emits
+   the change anyway (a change wrongly emitted is a duplicate thought, a change wrongly
+   dropped is a lost event); a stored timestamp that cannot be parsed is deleted by
+   `issue_id` alone, and the change is emitted; and no row at all is not an error. A no-op
+   status write records nothing.
 4. The record is persisted in the `huly_self_status_written` table, created in
    `newSeenStore` beside `huly_seen_events`, `huly_poll_watermark` and `huly_issue_status` — but only when a
    state store is wired (`WithStateStore`, the same condition ADR 0023 decision 5's seen-set
@@ -78,11 +84,13 @@ itself, which no event-identity dedupe can see.
   return to a status the connector has already emitted.
 - A status flip and flip-back inside the window is delivered at most once for the matching
   transition, and any non-matching observation in between invalidates the record. A no-change observation is indistinguishable from a read that lagged the navi's own write; under this rule a lagged read costs one extra echo thought (the safe direction) while a reverted round trip no longer suppresses a later human change. The
-  invalidation is a column-scoped delete: a row concurrently rewritten by a later self-write
-  is left alone rather than clobbered, and a delete error is surfaced with the change
-  emitted anyway. That surfacing is a residual, not a repair: a delete that keeps failing
+  invalidation by observed status is scoped to `issue_id` and `status <>` the observed
+  status rather than to the whole recorded row, so a row concurrently rewritten by a later
+  self-write to a different destination is dropped and its echo emitted once more; the
+  mismatch delete in the consume path is column-scoped and leaves such a row alone. A
+  delete error is surfaced with the change emitted anyway. That surfacing is a residual, not a repair: a delete that keeps failing
   leaves the record in place, and a surviving record can still match a later HUMAN move to
-  its recorded destination inside the window and suppress that thought — the safe direction
+  its recorded destination inside the window and suppress that thought — the lost-event direction, not the safe one,
   in time, but not a guarantee. That is the intended reading: the navi acted, and it does not need to hear
   about its own action twice.
 - The window is derived from the poll interval (`max(2*pollInterval, 5m)`), so a slow poll

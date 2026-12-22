@@ -147,16 +147,16 @@ func (c *Client) observedStatus(issueID string) (string, bool) {
 	return c.selfStatus.statusOf(issueID)
 }
 
-// pendingSelfWriteStatus returns the destination status of the self-write still
-// pending on the issue, and whether one is recorded. The egress update tools use
+// pendingSelfWrite returns both endpoints of the self-write still pending on
+// the issue, and whether one is recorded and fresh. The egress update tools use
 // it to tell whether the baseline the poll holds is the navi's own last write
-// rather than someone else's move (NAVI-692). False on a client with no inbound
-// half.
-func (c *Client) pendingSelfWriteStatus(issueID string) (string, bool) {
+// rather than someone else's move: they trust the baseline only when the record
+// spans observed->curStatus (NAVI-692). False on a client with no inbound half.
+func (c *Client) pendingSelfWrite(issueID string) (from, to string, ok bool) {
 	if c.selfStatus == nil {
-		return "", false
+		return "", "", false
 	}
-	return c.selfStatus.pendingSelfWriteStatus(issueID)
+	return c.selfStatus.pendingSelfWrite(issueID, c.stamp(), c.selfWindow)
 }
 
 func defaultEnv(name string) string        { return os.Getenv(name) }

@@ -877,28 +877,35 @@ func (s *seenStore) invalidateSelfStatus(issueID, observed string) error {
 	return err
 }
 
-// pendingSelfWriteStatus returns the destination status of the self-write still
-// pending for issueID, and whether one is recorded. It is the other half of the
-// baseline decision in the egress update tools: a pending record whose
-// destination is the status just read means the last move on this issue was the
-// navi's own, so the poll's baseline (not the fresh read) is the `from` endpoint
-// the echo will be matched against (NAVI-692). Any error reports no record, so
-// the helper never fails toward suppression: falling back to the fresh read
-// can only cost a duplicate echo. The residual is the invalidating DELETE,
-// which only WARNS on failure: a surviving record can still match a later human
-// move to its recorded destination inside the window and suppress that thought.
-func (s *seenStore) pendingSelfWriteStatus(issueID string) (string, bool) {
+// pendingSelfWrite returns both endpoints of the self-write still pending for
+// issueID and whether one is recorded AND fresh. It is the other half of the
+// baseline decision in the egress update tools: only a pending record that
+// starts at the poll's observed baseline and ends at the status just read
+// proves the navi moved the issue itself, so the observed baseline is the
+// `from` the echo will be matched against (NAVI-692). Any error, a missing
+// row, an unreadable timestamp or a record outside its window reports no
+// record, so the helper never fails toward suppression: falling back to the
+// fresh read can only cost a duplicate echo.
+func (s *seenStore) pendingSelfWrite(issueID string, now time.Time, window time.Duration) (from, to string, ok bool) {
 	if s.db == nil {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		w, ok := s.selfWrites[issueID]
-		return w.status, ok
+		if !ok {
+			return "", "", false
+		}
+		return w.from, w.status, selfWriteFresh(w.at, now, window)
 	}
-	var st string
-	if err := s.db.QueryRow(`SELECT status FROM huly_self_status_written WHERE issue_id = ?`, issueID).Scan(&st); err != nil {
-		return "", false
+	var haveFrom, haveTo string
+	var raw any
+	if err := s.db.QueryRow(`SELECT status_before, status, written_at FROM huly_self_status_written WHERE issue_id = ?`, issueID).Scan(&haveFrom, &haveTo, &raw); err != nil {
+		return "", "", false
 	}
-	return st, true
+	at, ok := parseStoredTime(raw)
+	if !ok {
+		return "", "", false
+	}
+	return haveFrom, haveTo, selfWriteFresh(at, now, window)
 }
 
 // consumeSelfTransition reports whether a polled change on issueID is the echo

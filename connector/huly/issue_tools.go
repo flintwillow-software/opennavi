@@ -132,16 +132,22 @@ func (c *Client) issueUpdate(ctx context.Context, args map[string]any) (string, 
 			// poll's (A,C) comparison to match. The baseline does not move until
 			// a poll observes it, so ONE row already covers the whole chain.
 			// Fall back to the fresh read when the poll has never seen the issue
-			// (no inbound half, or a first sighting). Residual: an invalidation can itself fail, or a poll read can lag the navi's own write, leaving a record whose `to` matches nothing observed; it still expires at the window. The residual is an invalidating DELETE that fails (the code WARNS and continues), so a surviving record can still match a later human move to its recorded destination inside the window and suppress that thought.
+			// (no inbound half, or a first sighting), and when the pending record
+			// cannot explain the fresh read. Residual: the invalidating DELETE can
+			// itself fail (the code WARNS and continues), so a surviving record can
+			// still suppress a later human move to its recorded destination inside
+			// the window.
 			from := curStatus
 			if observed, ok := c.observedStatus(stringField(issue, "_id")); ok && observed != curStatus {
-				// A pending self-write ending at curStatus means the baseline
-				// moved because of our own write, so the poll's baseline is the
-				// from the echo will be matched against. Anything else means
-				// someone moved the issue since that baseline: keep the fresh
-				// read, so their move is emitted rather than swallowed
-				// (NAVI-692).
-				if to, ok2 := c.pendingSelfWriteStatus(stringField(issue, "_id")); ok2 && to == curStatus {
+				// Trust the poll's baseline only when the pending record spans
+				// exactly this step: it must start at the observed baseline AND
+				// end at the status just read. Checking the destination alone
+				// proves only that some write landed on curStatus, not that the
+				// baseline was set by our own write — after an UNOBSERVED human
+				// move the second write of a chain would otherwise re-adopt the
+				// stale baseline and swallow that human change (NAVI-692).
+				pendingFrom, pendingTo, ok2 := c.pendingSelfWrite(stringField(issue, "_id"))
+				if ok2 && pendingFrom == observed && pendingTo == curStatus {
 					from = observed
 				}
 			}
