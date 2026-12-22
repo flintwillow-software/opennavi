@@ -843,7 +843,30 @@ func (q *Queue) parkLocked(id string, checkpoint []byte, reason ParkReason, with
 		return err
 	}
 	collect(evts, EventPaused, id, string(t.ParkReason))
+	// A park can strand pending thoughts that depend on this one: a
+	// deliberate park is a hand-off, not an outcome, so depsSatisfied
+	// (only "complete" satisfies) will never release them, and a resume
+	// may never come. Report the dependents so the stall is visible
+	// instead of silent (NAVI-709). They are NOT failed — the parked
+	// thought can still be resumed, and failing them would foreclose that.
+	if deps := q.pendingDependentsLocked(id); len(deps) > 0 {
+		collect(evts, EventChainStalled, id,
+			fmt.Sprintf("blocked by paused %s (%s): %s", id, t.ParkReason, strings.Join(deps, ", ")))
+	}
 	return nil
+}
+
+// pendingDependentsLocked returns the ids of pending thoughts that wait on
+// id, in queue order. A dependent is pending precisely because it is blocked
+// — a claimable thought would have been claimed. Caller holds q.mu.
+func (q *Queue) pendingDependentsLocked(id string) []string {
+	var deps []string
+	for _, t := range q.pending {
+		if dependsOn(t, id) {
+			deps = append(deps, t.ID)
+		}
+	}
+	return deps
 }
 
 // applyHandoffFloor writes the mechanical handoff note when the thought has

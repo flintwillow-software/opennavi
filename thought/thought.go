@@ -566,6 +566,14 @@ const (
 	// from the edges, and lifecycle actions on the same seam emit their own
 	// lifecycle events.
 	EventGraphChanged EventKind = "graph_changed"
+	// EventChainStalled fires when a park leaves pending thoughts blocked
+	// on the parked one. A deliberate park is a hand-off, not an outcome —
+	// the parked thought can be resumed — so its dependents are REPORTED
+	// here, never failed (contrast EventFailed, which is emitted for a
+	// failed/cancelled dependency). ThoughtID is the parked thought; Detail
+	// names the pending dependents and carries the ParkReason, so an
+	// observer can tell a deliberate park from a preemption.
+	EventChainStalled EventKind = "chain_stalled"
 )
 
 // EventResumed details that distinguish an awaiting_input conversation's
