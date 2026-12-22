@@ -107,6 +107,7 @@ func TestInboundAssignedIssueEnqueuesThought(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newSeenStore: %v", err)
 	}
+	warmBaseline(seen, "assigned", c.clock())
 	pollOnceNow(t, c, ts, seen, time.Hour)
 
 	if ts.count() != 1 {
@@ -146,6 +147,7 @@ func TestInboundAssignedIssueContextCarriesTheDescription(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newSeenStore: %v", err)
 	}
+	warmBaseline(seen, "assigned", c.clock())
 	pollOnceNow(t, c, ts, seen, time.Hour)
 
 	if ts.count() != 1 {
@@ -173,16 +175,16 @@ func TestInboundStatusChangeContextCarriesTheDescription(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newSeenStore: %v", err)
 	}
-	pollOnceNow(t, c, ts, seen, time.Hour) // assignment baseline
+	pollOnceNow(t, c, ts, seen, time.Hour) // cold-start seed: records the baseline, emits nothing
 	f.mu.Lock()
 	f.issues[0]["status"] = "In Progress"
 	f.mu.Unlock()
 	pollOnceNow(t, c, ts, seen, time.Hour)
 
-	if ts.count() != 2 {
+	if ts.count() != 1 {
 		t.Fatalf("enqueued %d thoughts, want 2", ts.count())
 	}
-	got := ts.GetThoughts()[1]
+	got := ts.GetThoughts()[0]
 	if got.Metadata["event"] != string(EventIssueStatusChanged) {
 		t.Fatalf("event = %q, want a status change", got.Metadata["event"])
 	}
@@ -203,6 +205,7 @@ func TestInboundIssueWithNoDescriptionStillEmits(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newSeenStore: %v", err)
 	}
+	warmBaseline(seen, "assigned", c.clock())
 	pollOnceNow(t, c, ts, seen, time.Hour)
 
 	if ts.count() != 1 {
@@ -225,6 +228,7 @@ func TestInboundDedupesAcrossPolls(t *testing.T) {
 		Name: "assigned", Project: "NAVI", Events: []EventKind{EventIssueAssigned},
 	}}})
 	seen, _ := newSeenStore(nil)
+	warmBaseline(seen, "assigned", c.clock())
 	pollOnceNow(t, c, ts, seen, time.Hour)
 	pollOnceNow(t, c, ts, seen, time.Hour)
 	if ts.count() != 1 {
@@ -242,21 +246,21 @@ func TestInboundStatusChangeEnqueuesThought(t *testing.T) {
 		Events: []EventKind{EventIssueAssigned, EventIssueStatusChanged},
 	}}})
 	seen, _ := newSeenStore(nil)
-	pollOnceNow(t, c, ts, seen, time.Hour) // assignment baseline
+	pollOnceNow(t, c, ts, seen, time.Hour) // cold-start seed: records the baseline, emits nothing
 
 	f.mu.Lock()
-	f.issues[0]["status"] = "tracker:status:Done"
+	f.issues[0]["status"] = "tracker:status:Backlog"
 	f.mu.Unlock()
 	pollOnceNow(t, c, ts, seen, time.Hour)
 
-	if ts.count() != 2 {
+	if ts.count() != 1 {
 		t.Fatalf("enqueued %d thoughts, want 2 (assigned + status change)", ts.count())
 	}
-	got := ts.GetThoughts()[1]
+	got := ts.GetThoughts()[0]
 	if got.Metadata["event"] != string(EventIssueStatusChanged) {
 		t.Errorf("event = %q, want issue_status_changed", got.Metadata["event"])
 	}
-	if !strings.Contains(got.Prompt, "tracker:status:Done") {
+	if !strings.Contains(got.Prompt, "tracker:status:Backlog") {
 		t.Errorf("prompt = %q, want the new status", got.Prompt)
 	}
 }
@@ -331,6 +335,7 @@ func TestInboundSeenSetPersistsAcrossRestart(t *testing.T) {
 		Name: "assigned", Project: "NAVI", Events: []EventKind{EventIssueAssigned},
 	}}})
 	seen1, _ := newSeenStore(db)
+	warmBaseline(seen1, "assigned", c.clock())
 	pollOnceNow(t, c, ts, seen1, time.Hour)
 	if ts.count() != 1 {
 		t.Fatalf("first poll enqueued %d, want 1", ts.count())
@@ -476,6 +481,7 @@ func TestInboundAssignedIssuesFollowKeysetPaging(t *testing.T) {
 		Name: "assigned", Project: "NAVI", Events: []EventKind{EventIssueAssigned},
 	}}})
 	seen, _ := newSeenStore(nil)
+	warmBaseline(seen, "assigned", c.clock())
 	pollOnceNow(t, c, ts, seen, time.Hour)
 
 	if got := ts.count(); got != total {
@@ -721,6 +727,7 @@ func TestInboundUnsetHintLandsAtTheDefault(t *testing.T) {
 		// Priority deliberately unset.
 	}}})
 	seen, _ := newSeenStore(nil)
+	warmBaseline(seen, "assigned", c.clock())
 	pollOnceNow(t, c, ts, seen, time.Hour)
 
 	if ts.count() != 1 {
@@ -768,6 +775,7 @@ func TestInboundIssuePriorityDrivesTheHint(t *testing.T) {
 				Priority: tc.subHint,
 			}}})
 			seen, _ := newSeenStore(nil)
+			warmBaseline(seen, "assigned", c.clock())
 			pollOnceNow(t, c, ts, seen, time.Hour)
 
 			if ts.count() != 1 {
@@ -800,6 +808,7 @@ func TestInboundUrgentIssueActuallyPreempts(t *testing.T) {
 			Priority: subHint,
 		}}})
 		seen, _ := newSeenStore(nil)
+		warmBaseline(seen, "assigned", c.clock())
 		pollOnceNow(t, c, ts, seen, time.Hour)
 		if ts.count() != 1 {
 			t.Fatalf("enqueued %d thoughts, want 1", ts.count())
@@ -1070,6 +1079,7 @@ func TestInboundDescriptionReadFailureStillEmitsTheEvent(t *testing.T) {
 		t.Fatalf("newSeenStore: %v", err)
 	}
 	var logged strings.Builder
+	warmBaseline(seen, "assigned", c.clock())
 	pollOnceNowLog(t, c, ts, seen, time.Hour, &logged)
 
 	if ts.count() != 1 {
@@ -1105,6 +1115,11 @@ func TestInboundCommentOnlySubscriptionFetchesNoDescription(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newSeenStore: %v", err)
 	}
+	// A baseline, so this poll takes the FIRST-SIGHTING path and actually
+	// reaches the description fetch: on a cold start the seed branch returns
+	// before readIssueDescription, and collabCalls == 0 would hold even with
+	// the declares gate removed (the test would be vacuous).
+	warmBaseline(seen, "c", time.Now().UTC())
 	pollOnceNow(t, c, ts, seen, time.Hour)
 
 	if calls := collabCalls(f); len(calls) != 0 {
@@ -1141,6 +1156,19 @@ func setFakeIssueStatus(f *fakeHuly, status string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.issues[0]["status"] = status
+}
+
+// warmBaseline warms BOTH halves of the warm path for a test whose poll must
+// see a subscription that is already seeded: it records the baseline STATUS row
+// (so a later change reads as a transition) and it records the EXPLICIT
+// per-subscription marker (so pollSubscription does not treat the store as a
+// cold start and seed silently). The two cold-start tests deliberately do NOT
+// use it: they need the marker absent.
+func warmBaseline(seen *seenStore, sub string, at time.Time) {
+	seen.setStatus("NAVI-000-baseline", "tracker:status:Backlog", at)
+	if err := seen.recordBaselineSeeded(sub, at); err != nil {
+		panic(err)
+	}
 }
 
 // statusChangeThoughts counts the queued thoughts that were a status change.
@@ -1181,18 +1209,18 @@ func TestInboundSuppressesOwnStatusWriteEcho(t *testing.T) {
 		t.Fatalf("startWired: %v", err)
 	}
 
+	warmBaseline(seen, "s", c.clock())
 	pollOnceNow(t, c, ts, seen, interval) // assignment baseline
 	if ts.count() != 1 {
 		t.Fatalf("baseline enqueued %d thoughts, want 1", ts.count())
 	}
 
-	addDoneStatus(f)
 	if _, err := cl.issueUpdate(context.Background(), map[string]any{
-		"issue": "NAVI-408", "status": "Done",
+		"issue": "NAVI-408", "status": "Backlog",
 	}); err != nil {
 		t.Fatalf("issueUpdate: %v", err)
 	}
-	setFakeIssueStatus(f, "tracker:status:Done")
+	setFakeIssueStatus(f, "tracker:status:Backlog")
 	pollOnceNow(t, c, ts, seen, interval)
 
 	if got := ts.count(); got != 1 {
@@ -1232,16 +1260,17 @@ func TestInboundSuppressesChainedSelfWriteEcho(t *testing.T) {
 	// The fake ships the issue at In Progress; start it at Backlog so the chain
 	// below has a distinct baseline to record.
 	setFakeIssueStatus(f, "tracker:status:Backlog")
+	warmBaseline(seen, "s", c.clock())
 	pollOnceNow(t, c, ts, seen, interval) // assignment baseline
 	if ts.count() != 1 {
 		t.Fatalf("baseline enqueued %d thoughts, want 1", ts.count())
 	}
 
-	// addDoneStatus gives the fake a Done status to resolve. serveTx only records
+	// addFakeStatus gives the fake an In Review status to resolve. serveTx only records
 	// transactions, so each write is mirrored into the document the way the
 	// server would apply it -- otherwise the second write's fresh read would read
 	// the same status as the first and the test would pin nothing.
-	addDoneStatus(f)
+	addFakeStatus(f, "tracker:status:InReview", "In Review", "task:statusCategory:Active")
 	if _, err := cl.issueUpdate(context.Background(), map[string]any{
 		"issue": "NAVI-408", "status": "In Progress",
 	}); err != nil {
@@ -1252,11 +1281,11 @@ func TestInboundSuppressesChainedSelfWriteEcho(t *testing.T) {
 	// interval. The second write's transition is recorded against the baseline,
 	// not against the In Progress status the fresh read reports.
 	if _, err := cl.issueUpdate(context.Background(), map[string]any{
-		"issue": "NAVI-408", "status": "Done",
+		"issue": "NAVI-408", "status": "In Review",
 	}); err != nil {
 		t.Fatalf("second issueUpdate: %v", err)
 	}
-	setFakeIssueStatus(f, "tracker:status:Done")
+	setFakeIssueStatus(f, "tracker:status:InReview")
 
 	pollOnceNow(t, c, ts, seen, interval)
 	if got := ts.count(); got != 1 {
@@ -1287,15 +1316,15 @@ func TestInboundSuppressesOwnEchoOnlyOnce(t *testing.T) {
 		t.Fatalf("startWired: %v", err)
 	}
 
+	warmBaseline(seen, "s", c.clock())
 	pollOnceNow(t, c, ts, seen, interval) // assignment baseline
 
-	addDoneStatus(f)
 	if _, err := cl.issueUpdate(context.Background(), map[string]any{
-		"issue": "NAVI-408", "status": "Done",
+		"issue": "NAVI-408", "status": "Backlog",
 	}); err != nil {
 		t.Fatalf("issueUpdate: %v", err)
 	}
-	setFakeIssueStatus(f, "tracker:status:Done")
+	setFakeIssueStatus(f, "tracker:status:Backlog")
 	pollOnceNow(t, c, ts, seen, interval) // the echo: suppressed
 	if got := ts.count(); got != 1 {
 		t.Fatalf("the own-write poll enqueued %d thoughts, want 1", got)
@@ -1310,7 +1339,7 @@ func TestInboundSuppressesOwnEchoOnlyOnce(t *testing.T) {
 
 	// And back to the status the navi wrote: the record was consumed, so this is
 	// a new change, not a second echo.
-	setFakeIssueStatus(f, "tracker:status:Done")
+	setFakeIssueStatus(f, "tracker:status:Backlog")
 	pollOnceNow(t, c, ts, seen, interval)
 	if got := ts.count(); got != 3 {
 		t.Fatalf("enqueued %d thoughts, want 3: the consumed self-write suppressed a later real change", got)
@@ -1349,11 +1378,16 @@ func TestInboundSelfStatusPersistsAcrossRestart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("startWired: %v", err)
 	}
+	// A warm baseline: this poll must take the ordinary status-change path
+	// (consumeSelfTransition -> suppress the echo), not the cold-start seed
+	// branch and not the terminal-status no-op branch — either of those would
+	// leave the test passing even with self-write suppression disabled.
+	warmBaseline(seen1, "s", time.Now().UTC())
 	pollOnceNow(t, c, ts, seen1, interval) // assignment baseline
 
-	addDoneStatus(f)
+	addFakeStatus(f, "tracker:status:InReview", "In Review", "task:statusCategory:Active")
 	if _, err := cl.issueUpdate(context.Background(), map[string]any{
-		"issue": "NAVI-408", "status": "Done",
+		"issue": "NAVI-408", "status": "In Review",
 	}); err != nil {
 		t.Fatalf("issueUpdate: %v", err)
 	}
@@ -1367,7 +1401,7 @@ func TestInboundSelfStatusPersistsAcrossRestart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("startWired: %v", err)
 	}
-	setFakeIssueStatus(f, "tracker:status:Done")
+	setFakeIssueStatus(f, "tracker:status:InReview")
 	pollOnceNow(t, c, ts, seen2, interval2)
 
 	if got := statusChangeThoughts(ts); got != 0 {
@@ -1407,14 +1441,15 @@ func TestInboundEmitsReturnToAStatusAfterAStaleSelfWriteRecordWasInvalidated(t *
 		t.Fatalf("startWired: %v", err)
 	}
 
+	warmBaseline(seen, "s", c.clock())
 	pollOnceNow(t, c, ts, seen, interval) // baseline: In Progress
 	if got := ts.count(); got != 1 {
 		t.Fatalf("baseline enqueued %d thoughts, want 1", got)
 	}
 
-	addDoneStatus(f)
+	addFakeStatus(f, "tracker:status:InReview", "In Review", "task:statusCategory:Active")
 	if _, err := cl.issueUpdate(context.Background(), map[string]any{
-		"issue": "NAVI-408", "status": "Done",
+		"issue": "NAVI-408", "status": "In Review",
 	}); err != nil {
 		t.Fatalf("issueUpdate: %v", err)
 	}
@@ -1430,7 +1465,7 @@ func TestInboundEmitsReturnToAStatusAfterAStaleSelfWriteRecordWasInvalidated(t *
 
 	// Back to the status the navi had written, inside the window. The record is
 	// gone, so this is a real change and must be enqueued.
-	setFakeIssueStatus(f, "tracker:status:Done")
+	setFakeIssueStatus(f, "tracker:status:InReview")
 	pollOnceNow(t, c, ts, seen, interval)
 	if got := ts.count(); got != 3 {
 		t.Fatalf("enqueued %d thoughts, want 3: a stale self-write record suppressed a later real change", got)
@@ -1494,6 +1529,7 @@ func TestInboundExpiredSelfWriteRecordDoesNotSuppress(t *testing.T) {
 		t.Fatalf("startWired: %v", err)
 	}
 
+	warmBaseline(seen, "s", c.clock())
 	pollOnceNow(t, c, ts, seen, interval) // assignment baseline
 	if ts.count() != 1 {
 		t.Fatalf("baseline enqueued %d thoughts, want 1", ts.count())
@@ -1507,12 +1543,11 @@ func TestInboundExpiredSelfWriteRecordDoesNotSuppress(t *testing.T) {
 	// The MEM branch of consumeSelfTransition deletes the entry BEFORE it tests
 	// freshness, so the stale record is gone whether or not it looked fresh.
 	at := c.clock().Add(-3 * time.Hour)
-	if err := seen.recordSelfStatus("6acd168268c57585aac3fa3f", "tracker:status:InProgress", "tracker:status:Done", at); err != nil {
+	if err := seen.recordSelfStatus("6acd168268c57585aac3fa3f", "tracker:status:InProgress", "tracker:status:Backlog", at); err != nil {
 		t.Fatalf("recordSelfStatus: %v", err)
 	}
 
-	addDoneStatus(f)
-	setFakeIssueStatus(f, "tracker:status:Done")
+	setFakeIssueStatus(f, "tracker:status:Backlog")
 	pollOnceNow(t, c, ts, seen, interval)
 
 	if got := ts.count(); got != 2 {
@@ -1560,19 +1595,19 @@ func TestInboundInvalidatesStaleSelfWriteRecordInDBStore(t *testing.T) {
 	}
 
 	// A record for a write that does not explain the change the poll will see:
-	// recorded In Progress->Backlog, while the poll sees In Progress->Done.
+	// recorded In Progress->In Review, while the poll sees In Progress->Backlog.
 	// Keyed by the Huly _id, not the display identifier: the egress path records the self-write by _id and the poll consumes it by _id, so the record is only addressable under that key.
-	if err := cl.recordSelfStatus("6acd168268c57585aac3fa3f", "tracker:status:InProgress", "tracker:status:Backlog"); err != nil {
+	if err := cl.recordSelfStatus("6acd168268c57585aac3fa3f", "tracker:status:InProgress", "tracker:status:InReview"); err != nil {
 		t.Fatalf("recordSelfStatus: %v", err)
 	}
 
+	warmBaseline(seen, "s", c.clock())
 	pollOnceNow(t, c, ts, seen, interval) // assignment baseline: In Progress
 	if got := ts.count(); got != 1 {
 		t.Fatalf("baseline enqueued %d thoughts, want 1", got)
 	}
 
-	addDoneStatus(f)
-	setFakeIssueStatus(f, "tracker:status:Done")
+	setFakeIssueStatus(f, "tracker:status:Backlog")
 	pollOnceNow(t, c, ts, seen, interval)
 
 	if got := ts.count(); got != 2 {
@@ -1614,10 +1649,11 @@ func TestInboundInvalidatesSelfWriteRecordOnUnchangedPoll(t *testing.T) {
 
 	// Keyed by the Huly _id, not the display identifier: the egress path records
 	// the self-write by _id and the poll consumes it by _id.
-	if err := cl.recordSelfStatus("6acd168268c57585aac3fa3f", "tracker:status:InProgress", "tracker:status:Done"); err != nil {
+	if err := cl.recordSelfStatus("6acd168268c57585aac3fa3f", "tracker:status:InProgress", "tracker:status:Backlog"); err != nil {
 		t.Fatalf("recordSelfStatus: %v", err)
 	}
 
+	warmBaseline(seen, "s", c.clock())
 	pollOnceNow(t, c, ts, seen, interval) // baseline: In Progress
 	if got := ts.count(); got != 1 {
 		t.Fatalf("baseline enqueued %d thoughts, want 1", got)
@@ -1641,8 +1677,7 @@ func TestInboundInvalidatesSelfWriteRecordOnUnchangedPoll(t *testing.T) {
 
 	// A real change to the same status, inside the window: with the record gone
 	// this is nobody's echo and must be enqueued.
-	addDoneStatus(f)
-	setFakeIssueStatus(f, "tracker:status:Done")
+	setFakeIssueStatus(f, "tracker:status:Backlog")
 	pollOnceNow(t, c, ts, seen, interval)
 	if got := ts.count(); got != 2 {
 		t.Fatalf("enqueued %d thoughts, want 2: a stale self-write record suppressed a later real change", got)
@@ -1679,11 +1714,12 @@ func TestInboundInvalidatesSelfWriteRecordOnUnchangedPollInDBStore(t *testing.T)
 		t.Fatalf("startWired: %v", err)
 	}
 
-	if err := cl.recordSelfStatus("6acd168268c57585aac3fa3f", "tracker:status:InProgress", "tracker:status:Done"); err != nil {
+	if err := cl.recordSelfStatus("6acd168268c57585aac3fa3f", "tracker:status:InProgress", "tracker:status:Backlog"); err != nil {
 		t.Fatalf("recordSelfStatus: %v", err)
 	}
 	assertSelfWriteRows(t, db, "6acd168268c57585aac3fa3f", 1)
 
+	warmBaseline(seen, "s", c.clock())
 	pollOnceNow(t, c, ts, seen, interval) // baseline: In Progress
 	if got := ts.count(); got != 1 {
 		t.Fatalf("baseline enqueued %d thoughts, want 1", got)
@@ -1698,8 +1734,7 @@ func TestInboundInvalidatesSelfWriteRecordOnUnchangedPollInDBStore(t *testing.T)
 	}
 	assertSelfWriteRows(t, db, "6acd168268c57585aac3fa3f", 0)
 
-	addDoneStatus(f)
-	setFakeIssueStatus(f, "tracker:status:Done")
+	setFakeIssueStatus(f, "tracker:status:Backlog")
 	pollOnceNow(t, c, ts, seen, interval)
 	if got := ts.count(); got != 2 {
 		t.Fatalf("enqueued %d thoughts, want 2: a stale self-write record suppressed a later real change", got)
@@ -1732,13 +1767,13 @@ func TestInboundInvalidatesSelfWriteRecordOnFromEndpointMismatch(t *testing.T) {
 	}
 
 	// Keyed by the Huly _id for the same reason as above: the poll addresses the record by _id, so a record written under the identifier would never match.
-	if err := cl.recordSelfStatus("6acd168268c57585aac3fa3f", "tracker:status:Backlog", "tracker:status:Done"); err != nil {
+	if err := cl.recordSelfStatus("6acd168268c57585aac3fa3f", "tracker:status:Backlog", "tracker:status:InReview"); err != nil {
 		t.Fatalf("recordSelfStatus: %v", err)
 	}
 
+	warmBaseline(seen, "s", c.clock())
 	pollOnceNow(t, c, ts, seen, interval) // baseline: In Progress
-	addDoneStatus(f)
-	setFakeIssueStatus(f, "tracker:status:Done")
+	setFakeIssueStatus(f, "tracker:status:InReview")
 	pollOnceNow(t, c, ts, seen, interval) // polled change: In Progress->Done
 
 	if got := statusChangeThoughts(ts); got != 1 {
@@ -1771,14 +1806,14 @@ func TestInboundExpiredSelfWriteRecordInDBStoreDoesNotSuppress(t *testing.T) {
 	// Stamped three hours before the poll's fixed clock: past the two-hour
 	// window, so not fresh.
 	// Keyed by the Huly _id for the same reason as above: the poll addresses the record by _id, so a record written under the identifier would never match.
-	if err := seen.recordSelfStatus("6acd168268c57585aac3fa3f", "tracker:status:InProgress", "tracker:status:Done",
+	if err := seen.recordSelfStatus("6acd168268c57585aac3fa3f", "tracker:status:InProgress", "tracker:status:InReview",
 		c.clock().Add(-3*time.Hour)); err != nil {
 		t.Fatalf("recordSelfStatus: %v", err)
 	}
 
+	warmBaseline(seen, "s", c.clock())
 	pollOnceNow(t, c, ts, seen, interval) // baseline: In Progress
-	addDoneStatus(f)
-	setFakeIssueStatus(f, "tracker:status:Done")
+	setFakeIssueStatus(f, "tracker:status:InReview")
 	pollOnceNow(t, c, ts, seen, interval) // polled change: In Progress->Done
 
 	if got := statusChangeThoughts(ts); got != 1 {
@@ -1935,6 +1970,7 @@ func TestInboundEmitsHumanChangeBeforeOwnWrite(t *testing.T) {
 	// The fake ships the issue at In Progress; start it at Backlog so the poll's
 	// baseline is a distinct status from the one the navi is about to write.
 	setFakeIssueStatus(f, "tracker:status:Backlog")
+	warmBaseline(seen, "s", c.clock())
 	pollOnceNow(t, c, ts, seen, interval) // assignment baseline
 	if ts.count() != 1 {
 		t.Fatalf("baseline enqueued %d thoughts, want 1", ts.count())
@@ -1943,13 +1979,13 @@ func TestInboundEmitsHumanChangeBeforeOwnWrite(t *testing.T) {
 	// A HUMAN moves the issue Backlog -> In Progress, and NO poll observes it
 	// before the navi's own write.
 	setFakeIssueStatus(f, "tracker:status:InProgress")
-	addDoneStatus(f)
+	addFakeStatus(f, "tracker:status:InReview", "In Review", "task:statusCategory:Active")
 	if _, err := cl.issueUpdate(context.Background(), map[string]any{
-		"issue": "NAVI-408", "status": "Done",
+		"issue": "NAVI-408", "status": "In Review",
 	}); err != nil {
 		t.Fatalf("issueUpdate: %v", err)
 	}
-	setFakeIssueStatus(f, "tracker:status:Done")
+	setFakeIssueStatus(f, "tracker:status:InReview")
 
 	pollOnceNow(t, c, ts, seen, interval)
 	if got := statusChangeThoughts(ts); got != 1 {
@@ -1991,6 +2027,7 @@ func TestInboundEmitsHumanChangeBeforeChainedSelfWrite(t *testing.T) {
 	// The fake ships the issue at In Progress; start it at Backlog so the poll's
 	// baseline is distinct from every status the navi is about to write.
 	setFakeIssueStatus(f, "tracker:status:Backlog")
+	warmBaseline(seen, "s", c.clock())
 	pollOnceNow(t, c, ts, seen, interval) // assignment baseline
 	if ts.count() != 1 {
 		t.Fatalf("baseline enqueued %d thoughts, want 1", ts.count())
@@ -2061,6 +2098,7 @@ func TestInboundEmitsHumanChangeBeforeChainedSelfWriteInDBStore(t *testing.T) {
 	}
 
 	setFakeIssueStatus(f, "tracker:status:Backlog")
+	warmBaseline(seen, "s", c.clock())
 	pollOnceNow(t, c, ts, seen, interval) // assignment baseline
 	if got := ts.count(); got != 1 {
 		t.Fatalf("baseline enqueued %d thoughts, want 1", got)
@@ -2141,4 +2179,211 @@ func TestSeenStoreSelfWriteMemRace(t *testing.T) {
 		}
 	}()
 	wg.Wait()
+}
+
+// TestInboundColdStartSeedsTheBaselineInsteadOfReplayingIt pins NAVI-711's
+// cold-start rule: a seen-set with no status baseline yet SEEDS the baseline
+// from what is already assigned rather than replaying every assigned issue as a
+// fresh assignment. The second poll proves the seed stuck; the fourth issue
+// proves a genuinely new issue still emits, so the emptiness check must be
+// taken ONCE before the loop rather than per issue.
+func TestInboundColdStartSeedsTheBaselineInsteadOfReplayingIt(t *testing.T) {
+	const personID = "6aa2a3038376b1c099c0403d"
+	issue := func(i int, status string) map[string]any {
+		return map[string]any{
+			"_id": fmt.Sprintf("issue-%03d", i), "identifier": fmt.Sprintf("NAVI-%d", i),
+			"title": "already assigned", "status": status, "assignee": personID,
+			"modifiedOn": int64(1000 + i), "space": "space-1",
+		}
+	}
+	f := newFakeHuly(t)
+	f.issues = []map[string]any{issue(0, "tracker:status:InProgress"), issue(1, "tracker:status:InProgress"), issue(2, "tracker:status:InProgress")}
+	ts := &fakeTS{}
+	c := inboundClient(t, f, Config{Subscriptions: []Subscription{{
+		Name: "assigned", Project: "NAVI", Events: []EventKind{EventIssueAssigned},
+	}}})
+	seen, err := newSeenStore(nil)
+	if err != nil {
+		t.Fatalf("newSeenStore: %v", err)
+	}
+
+	pollOnceNow(t, c, ts, seen, time.Hour)
+	if got := ts.count(); got != 0 {
+		t.Fatalf("the cold-start poll enqueued %d thoughts, want 0 (3 issues seeded, not replayed)", got)
+	}
+	pollOnceNow(t, c, ts, seen, time.Hour)
+	if got := ts.count(); got != 0 {
+		t.Fatalf("the second poll enqueued %d thoughts, want 0", got)
+	}
+
+	// A fourth issue, not in the seeded baseline, is a real assignment.
+	f.mu.Lock()
+	f.issues = append(f.issues, issue(3, "tracker:status:InProgress"))
+	f.mu.Unlock()
+	pollOnceNow(t, c, ts, seen, time.Hour)
+	if got := ts.count(); got != 1 {
+		t.Fatalf("enqueued %d thoughts after one new issue, want exactly 1", got)
+	}
+}
+
+// TestInboundDoneOrCanceledWorkIsNeverEnqueued pins the no-op rule: work that
+// is already Done or Canceled is not a notification. It holds on a warm store
+// (the statuses are already known, so the pre-filter is the only guard) and on
+// a cold store (the seed records them silently).
+func TestInboundDoneOrCanceledWorkIsNeverEnqueued(t *testing.T) {
+	const personID = "6aa2a3038376b1c099c0403d"
+	finished := func() []map[string]any {
+		out := make([]map[string]any, 0, 3)
+		for i, st := range []string{"tracker:status:Done", "tracker:status:Done", "tracker:status:Canceled"} {
+			out = append(out, map[string]any{
+				"_id": fmt.Sprintf("issue-%03d", i), "identifier": fmt.Sprintf("NAVI-%d", i),
+				"title": "finished work", "status": st, "assignee": personID,
+				"modifiedOn": int64(1000 + i), "space": "space-1",
+			})
+		}
+		return out
+	}
+	sub := []Subscription{{Name: "assigned", Project: "NAVI",
+		Events: []EventKind{EventIssueAssigned, EventIssueStatusChanged}}}
+
+	// Warm store: a baseline exists, so the issues are known and their status
+	// is still Done/Canceled — nothing may be enqueued.
+	f := newFakeHuly(t)
+	f.issues = finished()
+	ts := &fakeTS{}
+	c := inboundClient(t, f, Config{Subscriptions: sub})
+	seen, err := newSeenStore(nil)
+	if err != nil {
+		t.Fatalf("newSeenStore: %v", err)
+	}
+	warmBaseline(seen, "assigned", c.clock())
+	pollOnceNow(t, c, ts, seen, time.Hour)
+	if got := ts.count(); got != 0 {
+		t.Fatalf("a warm store enqueued %d thoughts for Done/Canceled work, want 0", got)
+	}
+
+	// Cold store over the same three issues: the seed records them silently.
+	f2 := newFakeHuly(t)
+	f2.issues = finished()
+	ts2 := &fakeTS{}
+	c2 := inboundClient(t, f2, Config{Subscriptions: sub})
+	seen2, err := newSeenStore(nil)
+	if err != nil {
+		t.Fatalf("newSeenStore: %v", err)
+	}
+	pollOnceNow(t, c2, ts2, seen2, time.Hour)
+	if got := ts2.count(); got != 0 {
+		t.Fatalf("a cold store enqueued %d thoughts for Done/Canceled work, want 0", got)
+	}
+}
+
+// TestInboundATransitionIntoDoneIsSuppressedButStillRecorded pins the other
+// half of the no-op rule: a KNOWN issue moving into Done enqueues nothing, but
+// the status is still recorded — that recording is what makes a later reopen
+// read as a transition rather than a first sighting.
+func TestInboundATransitionIntoDoneIsSuppressedButStillRecorded(t *testing.T) {
+	const issueID = "6acd168268c57585aac3fa3f"
+	f := newFakeHuly(t)
+	ts := &fakeTS{}
+	c := inboundClient(t, f, Config{Subscriptions: []Subscription{{
+		Name: "s", Project: "NAVI",
+		Events: []EventKind{EventIssueAssigned, EventIssueStatusChanged},
+	}}})
+	seen, err := newSeenStore(nil)
+	if err != nil {
+		t.Fatalf("newSeenStore: %v", err)
+	}
+	warmBaseline(seen, "s", c.clock())
+	seen.setStatus(issueID, "tracker:status:InProgress", c.clock())
+	setFakeIssueStatus(f, "tracker:status:Done")
+	pollOnceNow(t, c, ts, seen, time.Hour)
+
+	if got := ts.count(); got != 0 {
+		t.Fatalf("enqueued %d thoughts for a transition into Done, want 0", got)
+	}
+	if got, ok := seen.statusOf(issueID); !ok || got != "tracker:status:Done" {
+		t.Fatalf("statusOf = %q (known %v), want %q: the no-op status must still be recorded so a reopen is a transition", got, ok, "tracker:status:Done")
+	}
+}
+
+// TestInboundEmitsHumanMoveIntoTerminalWithDifferentDestination pins blocker 1
+// of the NAVI-711 review: a pending self-write whose DESTINATION differs from
+// the status the poll observed cannot explain the poll either. The pending
+// record (Backlog, Done) says the navi wrote Backlog -> Done, but the poll
+// observes Backlog -> Cancelled — someone else moved the issue. The transition
+// must be emitted, not swallowed, even though the observed status is a
+// terminal no-op and the pending record's `from` matches the baseline.
+func TestInboundEmitsHumanMoveIntoTerminalWithDifferentDestination(t *testing.T) {
+	f := newFakeHuly(t)
+	ts := &fakeTS{}
+	c := inboundClient(t, f, Config{Subscriptions: []Subscription{{
+		Name: "s", Project: "NAVI",
+		Events: []EventKind{EventIssueAssigned, EventIssueStatusChanged},
+	}}})
+	cl, err := c.live.Get()
+	if err != nil {
+		t.Fatalf("live client: %v", err)
+	}
+	c.cfg.PollInterval = time.Hour
+	seen, interval, err := c.startWired(connector.Deps{ThoughtSystem: ts}, cl)
+	if err != nil {
+		t.Fatalf("startWired: %v", err)
+	}
+
+	setFakeIssueStatus(f, "tracker:status:Backlog")
+	warmBaseline(seen, "s", c.clock())
+	pollOnceNow(t, c, ts, seen, interval) // assignment baseline
+	if ts.count() != 1 {
+		t.Fatalf("baseline enqueued %d thoughts, want 1", ts.count())
+	}
+
+	// The navi records a self-write Backlog -> Done (a verdict it intended to
+	// post) but the issue is observed at Cancelled: the destination differs.
+	if err := seen.recordSelfStatus("6acd168268c57585aac3fa3f", "tracker:status:Backlog", "tracker:status:Done", c.clock()); err != nil {
+		t.Fatalf("recordSelfStatus: %v", err)
+	}
+	addFakeStatus(f, "tracker:status:Cancelled", "Cancelled", "task:statusCategory:Canceled")
+	setFakeIssueStatus(f, "tracker:status:Cancelled")
+
+	pollOnceNow(t, c, ts, seen, interval)
+	if got := statusChangeThoughts(ts); got != 1 {
+		t.Fatalf("enqueued %d status-change thoughts, want 1: a pending self-write with a different destination swallowed someone else's move", got)
+	}
+	if got := ts.count(); got != 2 {
+		t.Fatalf("enqueued %d thoughts, want 2 (assignment baseline + the human change)", got)
+	}
+}
+
+// TestInboundColdStartIsPerSubscription pins the second half of the cold-start
+// design: the seeded marker is per subscription, so one cold subscription
+// seeding its project does not make a second subscription look warm.
+func TestInboundColdStartIsPerSubscription(t *testing.T) {
+	f := newFakeHuly(t)
+	ts := &fakeTS{}
+	c := inboundClient(t, f, Config{Subscriptions: []Subscription{
+		{Name: "a", Project: "NAVI", Events: []EventKind{EventIssueAssigned}},
+		{Name: "b", Project: "NAVI", Events: []EventKind{EventIssueAssigned}},
+	}})
+	seen, err := newSeenStore(nil)
+	if err != nil {
+		t.Fatalf("newSeenStore: %v", err)
+	}
+
+	// Cold start: both subscriptions seed and emit nothing.
+	pollOnceNow(t, c, ts, seen, time.Hour)
+	if got := ts.count(); got != 0 {
+		t.Fatalf("cold start enqueued %d thoughts, want 0 (both subscriptions seed)", got)
+	}
+	if seeded, err := seen.baselineSeeded("a"); err != nil || !seeded {
+		t.Fatalf("subscription a not marked seeded: %v %v", seeded, err)
+	}
+	if seeded, err := seen.baselineSeeded("b"); err != nil || !seeded {
+		t.Fatalf("subscription b not marked seeded: %v %v", seeded, err)
+	}
+
+	// A warm poll after the seed still sees no change (no replay).
+	pollOnceNow(t, c, ts, seen, time.Hour)
+	if got := ts.count(); got != 0 {
+		t.Fatalf("warm poll replayed %d thoughts, want 0", got)
+	}
 }
