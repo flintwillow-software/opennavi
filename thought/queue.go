@@ -1366,7 +1366,8 @@ func (q *Queue) GetThought(id string) (*Thought, error) {
 }
 
 // PendingDependents returns the ids of thoughts that are waiting on id — the
-// pending or paused dependents whose DependsOn names it. A parked thought can
+// pending, paused or awaiting_input dependents whose DependsOn names it. A
+// parked thought can
 // never complete, so these are the thoughts a deliberate park strands
 // (NAVI-709/NAVI-723): the queue does not release them, and this is how a
 // runtime surfaces a mis-park rather than leaving it to be found in the
