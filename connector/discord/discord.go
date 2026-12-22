@@ -103,6 +103,9 @@ type Connector struct {
 	stateDB *sql.DB
 	// seen dedupes redelivered dispatches. Set at Start.
 	seen *seenStore
+	// threads maps a Discord thread to the thought carrying its conversation.
+	// Set at Start. Nil before then; the store's methods are nil-safe.
+	threads *threadStore
 	// stopWebhooks unregisters the routes Start registered. Nil when no
 	// binding was declared.
 	stopWebhooks func()
@@ -161,6 +164,18 @@ func (c *Connector) Start(ctx context.Context, deps connector.Deps) error {
 		return err
 	}
 	c.seen = seen
+	// A typed-nil *sql.DB inside the interface would not compare == nil, so the
+	// absence of a state store is spelled out rather than passed through.
+	var tdb threadDB
+	if c.stateDB != nil {
+		tdb = c.stateDB
+	}
+	threads, err := newThreadStore(tdb)
+	if err != nil {
+		c.live.Clear()
+		return err
+	}
+	c.threads = threads
 	if c.stateDB == nil && deps.Log != nil {
 		deps.Log.Warn("discord connector has no state store; its seen-set is in-memory only and a restart will forget what it has handled — wire WithStateStore")
 	}

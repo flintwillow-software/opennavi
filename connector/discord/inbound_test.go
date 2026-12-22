@@ -192,6 +192,13 @@ func (f *fakeGateway) dialer() gatewayDialer {
 	}
 }
 
+// roomThreadID is the thought id the conversation wiring derives for a message
+// in guild g1 with no parent channel and no thread id — the shape of
+// frameMesg1/frameOther, and of the events the pre-thread tests build by hand.
+// It is computed rather than hardcoded so the test pins the RELATIONSHIP (a
+// redelivery collides; a message id is not an ingredient) instead of a digest.
+func roomThreadID() string { return threadThoughtID("room", "g1", "", "c1") }
+
 // ── fixtures ────────────────────────────────────────────────────────────
 
 // discordCredConfig is a Config whose credential resolves to a token, so the
@@ -263,8 +270,8 @@ func TestDiscordGatewayEnqueuesADeclaredMessage(t *testing.T) {
 	waitFor(t, "one enqueued thought", func() bool { return ts.count() == 1 })
 
 	got := ts.first()
-	if got.ID != "discord-room-msg-1" {
-		t.Errorf("thought id = %q, want %q", got.ID, "discord-room-msg-1")
+	if got.ID != roomThreadID() {
+		t.Errorf("thought id = %q, want %q", got.ID, roomThreadID())
 	}
 	if got.Status != thought.ThoughtPending {
 		t.Errorf("status = %q, want pending", got.Status)
@@ -610,7 +617,7 @@ func TestDiscordEnqueueEventUsesTheDeclaredPromptAndPrincipal(t *testing.T) {
 	ts := &fakeTS{}
 	deps := connector.Deps{Log: discardLogger(), ThoughtSystem: ts}
 	sub := Subscription{Name: "room", Guilds: []string{"g1"}, Events: []EventKind{EventMessageCreate}, Prompt: "handle it"}
-	ev := inboundEvent{ID: "msg-7", Guild: "g1", Channel: "c1", Author: "alice", Content: "hi"}
+	ev := inboundEvent{ID: "msg-7", Guild: "g1", Channel: "c1", ThreadID: "c1", Author: "alice", Content: "hi"}
 	if err := c.enqueueEvent(deps, sub, EventMessageCreate, ev, time.Now()); err != nil {
 		t.Fatalf("enqueueEvent: %v", err)
 	}
@@ -618,8 +625,8 @@ func TestDiscordEnqueueEventUsesTheDeclaredPromptAndPrincipal(t *testing.T) {
 	if got.Prompt != "handle it" {
 		t.Errorf("prompt = %q, want the declared prompt", got.Prompt)
 	}
-	if got.ID != "discord-room-msg-7" {
-		t.Errorf("id = %q, want discord-room-msg-7", got.ID)
+	if got.ID != roomThreadID() {
+		t.Errorf("id = %q, want %q", got.ID, roomThreadID())
 	}
 }
 
@@ -870,7 +877,7 @@ func TestDiscordGatewayRedialsAfterTheServerDropsTheSession(t *testing.T) {
 				return len(sent) >= 1 && sent[0]["op"] == float64(opIdentify)
 			})
 			waitFor(t, "the frame delivered after the redial to enqueue", func() bool { return ts.count() == 1 })
-			if got := ts.first().ID; got != "discord-room-msg-1" {
+			if got := ts.first().ID; got != roomThreadID() {
 				t.Errorf("thought id = %q, want discord-room-msg-1", got)
 			}
 			if !first.closedOnce() {
@@ -888,16 +895,16 @@ func TestDiscordGatewayRedialsAfterTheServerDropsTheSession(t *testing.T) {
 func TestDiscordGatewayRetriesAnEventWhoseEnqueueFailed(t *testing.T) {
 	gw := newFakeGateway(frameHello, frameReady, frameMesg1, frameMesg1)
 	ts := &fakeTS{}
-	ts.failNextEnqueue("discord-room-msg-1", 1)
+	ts.failNextEnqueue(roomThreadID(), 1)
 	startGatewayConnector(t, gw.dialer(), ts, roomSubscription())
 
 	waitFor(t, "a second enqueue attempt for the refused event", func() bool {
-		return ts.enqueueAttempts("discord-room-msg-1") == 2
+		return ts.enqueueAttempts(roomThreadID()) == 2
 	})
 	if got := ts.count(); got != 1 {
 		t.Errorf("queued %d thoughts, want exactly 1", got)
 	}
-	if got := ts.first().ID; got != "discord-room-msg-1" {
+	if got := ts.first().ID; got != roomThreadID() {
 		t.Errorf("thought id = %q, want discord-room-msg-1", got)
 	}
 }

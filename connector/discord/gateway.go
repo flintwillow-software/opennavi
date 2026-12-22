@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/rand"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
@@ -275,6 +276,14 @@ type gatewayMessage struct {
 		ID string `json:"id"`
 	} `json:"mentions"`
 	MentionEveryone bool `json:"mention_everyone"`
+	// ThreadID is the thread's own id, when the message was sent in a thread.
+	// Discord reports it as the message's channel_id.
+	ThreadID string `json:"thread_id"`
+	// ParentID is the channel the thread hangs off; empty outside a thread.
+	ParentID string `json:"parent_id"`
+	// Type is the message type. Discord sends 0 for a normal message; the
+	// /end entry point may key on a content form instead (see dispatch).
+	Type int `json:"type"`
 }
 
 // startGateway validates the declarations and starts the single loop
@@ -562,17 +571,40 @@ func (c *Connector) dispatch(deps connector.Deps, seen *seenStore, botID string,
 		}
 	}
 	ev := inboundEvent{
-		ID:        m.ID,
-		Guild:     m.GuildID,
-		Channel:   m.ChannelID,
-		Author:    m.Author.Username,
-		AuthorID:  m.Author.ID,
-		Content:   m.Content,
-		Mentioned: mentioned,
+		ID:            m.ID,
+		Guild:         m.GuildID,
+		Channel:       m.ChannelID,
+		ParentChannel: m.ParentID,
+		ThreadID:      m.ChannelID,
+		Author:        m.Author.Username,
+		AuthorID:      m.Author.ID,
+		Content:       m.Content,
+		Mentioned:     mentioned,
 	}
 	now := c.clock()
 	for _, sub := range c.cfg.Subscriptions {
-		if !sub.declares(EventMessageCreate) || !sub.covers(ev.Guild, ev.Channel) {
+		if !sub.declares(EventMessageCreate) {
+			continue
+		}
+		// ADR 0054 d5 with threads: a declaration naming the PARENT channel
+		// reaches the threads under it, so a thread the bot did not start can
+		// still be covered without declaring each new thread id. A thread id
+		// declared directly is matched by covers() on the event's own
+		// channel. A parent channel that is NOT declared is still a drop.
+		covered := sub.covers(ev.Guild, ev.Channel)
+		if !covered && ev.ParentChannel != "" {
+			covered = sub.covers(ev.Guild, ev.ParentChannel)
+		}
+		if !covered {
+			continue
+		}
+		// /end is the conversation's own terminator, recognised as MESSAGE
+		// CONTENT rather than as an application command: the webhook's decoded
+		// envelope carries no `data`, so a slash command would need a second
+		// decode. It is tested AFTER coverage and BEFORE MentionOnly, so a
+		// declared channel can end its conversation without addressing the bot.
+		if strings.TrimSpace(ev.Content) == "/end" {
+			c.handleEnd(deps, ev, now)
 			continue
 		}
 		if sub.MentionOnly && !ev.Mentioned {
@@ -643,4 +675,39 @@ func (c *Connector) gatewayBackoff() (time.Duration, time.Duration) {
 		max = min
 	}
 	return min, max
+}
+
+// handleEnd terminates the conversation a thread was carrying. The thought is
+// closed through CloseAwaiting — the queue's own door, the same one a human's
+// /end reaches — and the thread row is marked closed only once the close has
+// been attempted: marking it first would forget the conversation if the close
+// failed, and the next message would open a second one beside a live thought.
+//
+// A thread with no open conversation, or a second /end in the same thread, is
+// refused and logged. dispatch is void, so there is nowhere to return it to.
+// Closing a thought that has already left awaiting_input (ErrInvalidTransition)
+// still closes the row: the conversation is over either way, and the row is what
+// makes the NEXT message start a fresh one.
+func (c *Connector) handleEnd(deps connector.Deps, ev inboundEvent, now time.Time) {
+	row, ok := c.threads.threadThought(ev.Guild, ev.ParentChannel, ev.ThreadID)
+	if !ok || row.Status != threadOpen || row.ThoughtID == "" {
+		if deps.Log != nil {
+			deps.Log.Warn("discord: /end in a thread with no open conversation", "guild", ev.Guild, "channel", ev.Channel, "thread", ev.ThreadID)
+		}
+		return
+	}
+	closer, ok := deps.ThoughtSystem.(awaitingCloser)
+	if !ok {
+		if deps.Log != nil {
+			deps.Log.Warn("discord: thought system cannot close an awaiting thought; /end ignored", "thought_id", row.ThoughtID)
+		}
+		return
+	}
+	if err := closer.CloseAwaiting(row.ThoughtID, "discord"); err != nil && !errors.Is(err, thought.ErrInvalidTransition) {
+		if deps.Log != nil {
+			deps.Log.Warn("discord: /end could not close the conversation", "thought_id", row.ThoughtID, "err", err)
+		}
+		return
+	}
+	c.threads.closeThreadThought(ev.Guild, ev.ParentChannel, ev.ThreadID, now)
 }

@@ -1,6 +1,7 @@
 package discord
 
 import (
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -160,6 +161,12 @@ type inboundEvent struct {
 	// Mentioned reports whether the message mentioned the bot, so a
 	// MentionOnly subscription can be applied without re-parsing content.
 	Mentioned bool
+	// ParentChannel is the channel a thread hangs off; empty outside a
+	// thread. A declaration naming this channel reaches the thread.
+	ParentChannel string
+	// ThreadID is the thread's own id (the message's channel_id when
+	// the message was sent in a thread).
+	ThreadID string
 }
 
 // where names the message's location for a generated prompt, preferring the
@@ -262,11 +269,43 @@ func validateSubscription(s Subscription) error {
 	return nil
 }
 
-// enqueueEvent turns one stimulus into a thought and enqueues it. The thought
-// id is deterministic from the subscription and the message id, so a
-// redelivery that slips past the seen-set still collides on the queue rather
-// than spawning a second thought. ErrDuplicateID is reported to the caller so
-// that case can be treated as handled.
+// threadThoughtID names the thought carrying one Discord thread. It is derived
+// from the thread's identity alone — the subscription, the guild, the PARENT
+// channel and the thread id — so every message of one conversation maps to the
+// same thought without a timestamp or a random part, and a redelivery that
+// slipped past the seen-set collides on the queue rather than opening a second
+// conversation. The message id is deliberately NOT an ingredient: two messages
+// in one thread must reach one thought.
+func threadThoughtID(subName, guild, parent, thread string) string {
+	sum := sha256.Sum256([]byte(threadKey(guild, parent, thread)))
+	return fmt.Sprintf("discord-%s-%x", subName, sum[:8])
+}
+
+// messageResponder is the slice of the queue the conversation wiring needs in
+// order to push a later message into a thought that is waiting for one. It is a
+// NARROW LOCAL interface rather than a widening of thought.ThoughtSystem (ADR
+// 0054 d1): the connector asserts it on the injected system and falls back to
+// routing when the system does not implement it.
+type messageResponder interface {
+	Respond(id, msg string) error
+}
+
+// awaitingCloser is the slice of the queue the /end entry point needs in order
+// to close the thought a thread was carrying. CloseAwaiting is the queue's own
+// door (it refuses a blank source); this connector does not use Cancel.
+type awaitingCloser interface {
+	CloseAwaiting(id, source string) error
+}
+
+// enqueueEvent turns one stimulus from one conversation into the thought that
+// carries that conversation. The thread the message arrived in decides which
+// thought that is (NAVI-726): the first message of a thread opens a new
+// conversation thought and records the mapping, a later message is delivered
+// into the thought the mapping names, and a thread whose row was closed by /end
+// starts a fresh conversation.
+//
+// ErrDuplicateID is reported to the caller so a redelivery that slipped past
+// the seen-set can be treated as handled.
 func (c *Connector) enqueueEvent(deps connector.Deps, sub Subscription, kind EventKind, ev inboundEvent, now time.Time) error {
 	prompt := strings.TrimSpace(sub.Prompt)
 	if prompt == "" {
@@ -284,8 +323,22 @@ func (c *Connector) enqueueEvent(deps connector.Deps, sub Subscription, kind Eve
 		}
 		actor = ref
 	}
+	base := threadThoughtID(sub.Name, ev.Guild, ev.ParentChannel, ev.ThreadID)
+	row, known := c.threads.threadThought(ev.Guild, ev.ParentChannel, ev.ThreadID)
+	if known && row.Status == threadOpen && row.ThoughtID != "" {
+		return c.continueThread(deps, row.ThoughtID, prompt)
+	}
+	// A thread the store has never seen OPENS a conversation; a thread whose row
+	// was closed by /end REOPENS one. The reopened id is derived from the
+	// opening message, so it is deterministic per message: a redelivery of that
+	// same message collides, while a genuinely second conversation in the same
+	// thread does not collide with the first.
+	id := base
+	if known {
+		id = base + "-" + ev.ID
+	}
 	t := &thought.Thought{
-		ID:     fmt.Sprintf("discord-%s-%s", sub.Name, ev.ID),
+		ID:     id,
 		Prompt: prompt,
 		// Discord states no per-message priority, so the subscription's hint is
 		// the whole signal (ADR 0035 decision 5). Advisory: the triaging
@@ -304,9 +357,36 @@ func (c *Connector) enqueueEvent(deps connector.Deps, sub Subscription, kind Eve
 			"event_id":     ev.ID,
 			"author":       ev.Author,
 			"principal":    actor.String(),
+			// The role is what makes the queue treat this as a foreground
+			// conversation (ADR 0050 decisions 1 and 9) — normalized to
+			// Foreground at the creation door — and what lets a later message
+			// be delivered as an answer rather than a second spawn.
+			thought.MetadataRole: thought.RoleConversation,
 		},
 	}
-	return deps.ThoughtSystem.Enqueue(t)
+	if err := deps.ThoughtSystem.Enqueue(t); err != nil {
+		return err
+	}
+	c.threads.putThreadThought(ev.Guild, ev.ParentChannel, ev.ThreadID, t.ID, now)
+	return nil
+}
+
+// continueThread delivers a later message of a thread into the thought that
+// carries it: an ANSWER when that thought is awaiting input (Respond), a ROUTED
+// message in any other live state (RouteMessage, which delivers by lifecycle).
+// A system that implements neither is not something to panic on — the message
+// is routed, which is the pre-NAVI-726 behaviour, and the degradation is logged.
+func (c *Connector) continueThread(deps connector.Deps, thoughtID, prompt string) error {
+	if responder, ok := deps.ThoughtSystem.(messageResponder); ok {
+		if t, err := deps.ThoughtSystem.GetThought(thoughtID); err == nil && t != nil && t.Status == thought.ThoughtAwaitingInput {
+			return responder.Respond(thoughtID, prompt)
+		}
+		return deps.ThoughtSystem.RouteMessage(thoughtID, prompt)
+	}
+	if deps.Log != nil {
+		deps.Log.Warn("discord: thought system cannot answer a conversation; routing instead", "thought_id", thoughtID)
+	}
+	return deps.ThoughtSystem.RouteMessage(thoughtID, prompt)
 }
 
 // ── the persisted seen-set (ADR 0023 decision 5) ────────────────────────
