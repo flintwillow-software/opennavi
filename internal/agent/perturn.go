@@ -99,8 +99,10 @@ func turnBudgetNotice(tc TurnCounter) string {
 		"context rewrite a stage), delete what is no longer needed with " +
 		"thoughts_delete, then finish this thought with complete — the child runs " +
 		"once you do. A pivot is a deliberate move-on, not a park and not a failure; " +
-		"being cut off mid-step is. Batch independent tool calls into one turn — " +
-		"each round trip you save is one you keep."
+		"do NOT call thoughts_update with status pause to hand off (pause is for " +
+		"being interrupted by more urgent work — a parked thought never resumes on " +
+		"its own, so its child stays blocked); being cut off mid-step is. Batch " +
+		"independent tool calls into one turn — each round trip you save is one you keep."
 }
 
 // turnWarningThreshold is the fraction of a run's round trips past which the

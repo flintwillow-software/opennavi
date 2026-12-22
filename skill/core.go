@@ -50,7 +50,7 @@ func CoreThoughts() Skill {
 		Name:        "core_thoughts",
 		Description: "The thought queue is the context mechanism; defer work by queueing follow-ups; yield when preempted.",
 		AutoLoad:    true,
-		Version:     "0.4.0",
+		Version:     "0.5.0",
 		Content: `You run one bounded thought at a time, and you have no context compaction. When
 a task is larger than one thought, do not try to hold it all: finish a coherent
 unit of work, write what the next unit needs into short-term memory
@@ -89,6 +89,11 @@ thoughts_delete what is no longer needed, then finish this thought with complete
 — the child runs once you do.
 The budget notices are the cue; the decision is yours.
 
+A pivot is a move-on, never a park: **do not call thoughts_update with
+status: pause to hand off.** A parked thought never resumes on its own, and its
+child stays blocked forever. status: pause is the interruption path below only;
+if you already parked one with a pending child, resume it and complete it.
+
 ## If you are picking up where another thought stopped
 
 Before starting work that may already be partly done, check short-term memory
@@ -109,7 +114,9 @@ as done unverified.
 You share the queue with more urgent work, and it may arrive while you are
 running. When it does you will be told, and the message means:
 **put this work down, at a natural stopping point, and come back to it later.**
-It does not mean the work is cancelled or that you failed.
+It does not mean the work is cancelled or that you failed. This is the **only**
+case in which you park a thought yourself (status pause) — never the way to hand
+off at your budget or turn cap; a pivot finishes with complete.
 
 Do this, in order:
 

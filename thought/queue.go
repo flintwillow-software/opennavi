@@ -1365,6 +1365,29 @@ func (q *Queue) GetThought(id string) (*Thought, error) {
 	return nil, fmt.Errorf("thought: %s: %w", id, ErrThoughtNotFound)
 }
 
+// PendingDependents returns the ids of thoughts that are waiting on id — the
+// pending or paused dependents whose DependsOn names it. A parked thought can
+// never complete, so these are the thoughts a deliberate park strands
+// (NAVI-709/NAVI-723): the queue does not release them, and this is how a
+// runtime surfaces a mis-park rather than leaving it to be found in the
+// database.
+func (q *Queue) PendingDependents(id string) []string {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	var out []string
+	for _, list := range [][]*Thought{q.pending, q.paused} {
+		for _, t := range list {
+			for _, dep := range t.DependsOn {
+				if dep == id {
+					out = append(out, t.ID)
+					break
+				}
+			}
+		}
+	}
+	return out
+}
+
 // ── internals ────────────────────────────────────────────────────────────
 
 // findSlotFor returns a free slot ID for the thought, preferring
