@@ -335,9 +335,17 @@ func (q *Queue) rebalanceLocked() {
 	// running or paused.
 	live := make(map[string]int, len(q.running)+len(q.paused))
 	for _, t := range q.running {
+		// A cancelled thought is kept in q.running (terminal, for inspection) but
+		// is not live: counting it would keep its lineage bonus at 0 forever.
+		if t.Status != ThoughtRunning && t.Status != ThoughtPaused {
+			continue
+		}
 		live[lineageRoot(t)]++
 	}
 	for _, t := range q.paused {
+		if t.Status != ThoughtRunning && t.Status != ThoughtPaused {
+			continue
+		}
 		live[lineageRoot(t)]++
 	}
 
@@ -781,6 +789,10 @@ func (q *Queue) Dequeue() (*Thought, bool) {
 		q.claimSlot(t, slotID)
 		q.pending = append(q.pending[:i], q.pending[i+1:]...)
 		q.running = append(q.running, t)
+		// A claim moved this thought out of pending and into the live set: the
+		// remaining members of its lineage must be re-ranked now, or a sibling
+		// keeps a stale bonus until some unrelated ordering path runs.
+		q.sortPending()
 		collect(&evts, EventStarted, t.ID, fmt.Sprintf("slot %s", slotID))
 		// NAVI-338 memory-first: claim state change marks dirty (the
 		// flusher persists outside the lock).
