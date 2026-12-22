@@ -233,8 +233,10 @@ foreground thoughts are bounded by `ForegroundSlots`.
 - **Waking is `Queue.Respond(id, msg)`.** It validates `awaiting_input` (a
   lifecycle error names the state otherwise), appends `msg` to `Context` on the
   existing newline boundary, and transitions to `pending` **at the thought's
-  own priority** — ordered by the existing `(priority, created_at)` comparator,
-  so the conversation keeps its arrival position in its band. There is no
+  own priority** — ordered by the derived rank (urgency asc → chain bonus asc →
+  arrival asc → id asc, see ADR 0055), so the conversation takes its place in
+  that order rather than a fixed position in its band: a woken sibling of a
+  half-done chain moves ahead of equally-urgent fresh arrivals. There is no
   priority parameter in v1 and no promotion: `awaiting_input` confers no
   priority protection, and anything more urgent that arrived while it waited
   goes first. It emits `EventResumed` (detail `responded`) plus the delivery ack

@@ -58,20 +58,34 @@ clock read (arrival is the already-stamped `CreatedAt`), and no `Priority`
 write. `BumpPriority` is unchanged and keeps writing stored `Priority`: it is
 just another state change that triggers a fresh recompute.
 
-**4. The rank is recomputed at the top of `sortPending`, not at the 11 call
-sites.** Every ordering path — enqueue, bump, resume, respond, retry, cancel,
-end-of-turn auto-continue, crash recovery, adoption — REACHES `sortPending`,
-so computing there means no call site has to know the rank exists and none can
-forget to refresh it. `Dequeue` was the exception: it ordered the pending slice
-without re-ranking, so a claim that changed the live set could leave the
-survivors stale. That is now covered by an explicit `sortPending()` inside
-`Dequeue` (NAVI-708), pinned by `TestClaimReranksTheRemainingSiblings`. The
-terminal paths (`Complete`, `Fail`, `Cancel`) do not call it directly either,
-but all three end in `resumeVictimsOf`, whose last statement is an
-unconditional `sortPending()` — option (a) of the PR #554 review, no code
-change — pinned by `TestTerminalPathReranksTheSurvivingSiblings`. The
+**4. The rank is recomputed at the top of `sortPending`, not at the 16 call
+sites (11 in `thought/queue.go`, 3 in `thought/reconcile.go`, and one each in
+`thought/routing.go` and `thought/update.go`).** Every ordering path — enqueue,
+bump, resume, respond, retry, cancel, end-of-turn auto-continue, crash recovery,
+adoption — REACHES `sortPending`, so computing there means no call site has to
+know the rank exists and none can forget to refresh it. `Dequeue` was the
+exception: it ordered the pending slice without re-ranking, so a claim that
+changed the live set could leave the survivors stale. That is now covered by an
+explicit `sortPending()` inside `Dequeue` (NAVI-708), pinned by
+`TestClaimReranksTheRemainingSiblings`. The terminal paths (`Complete`, `Fail`,
+`Cancel`) do not call it directly either. `Complete` and `Fail` end in
+`resumeVictimsOf`, and so does the *paused* branch of `Cancel` (`cancelLocked`);
+a pending `Cancel` never reaches it — the thought was never live, so it parked
+no victims — and returns from CANCELLED. Option (a) of the PR #554 review, no
+code change; pinned by `TestTerminalPathReranksTheSurvivingSiblings`. The
 comparator reads the rank map directly and `rebalanceLocked()` runs first in
 the same function, so an entry absent from the map is unreachable.
+
+**The adoption pass re-ranks once, at the end.** Adopting an externally
+created thought changes the live set the chain bonus is derived from, and the
+two adoption branches differ: `ThoughtPaused` only appended to `q.paused`,
+while `ThoughtFailed` appended to `q.pending` unsorted. Stage 1 therefore
+added ONE `q.sortPending()` at the end of `reconcileOnce`'s adoption loop —
+after `q.settlePendingDependents(&evts)` and immediately before
+`q.mu.Unlock()` (`thought/reconcile.go:212`) — rather than an edit in each
+branch: one pass over the whole loop, mirroring `recover()` at
+`thought/queue.go:259`, not a paused-only rule. Pinned by
+`TestPausedAdoptionReranksThePendingSiblings`.
 
 **5. Capacity and preemption are untouched.** `reservedSlotBand`,
 `findSlotFor` and `preemptCandidate` keep reading `EffectivePriority`, never
@@ -99,10 +113,11 @@ lost, and no interleaving that leaves a pending thought unranked.
 - A half-done chain keeps its place against a stream of equally-urgent fresh
   work, which is what the chain's invested first stage has earned. It does not
   outrank anything more urgent: the bonus sits *below* urgency.
-- The bonus is bounded. It promotes at most within one priority band and only
-  where a sibling is already running or paused, so the worst case is that a
-  fresh peer at the same urgency waits one extra thought — and a p0 still cuts
-  in front of everything.
+- The bonus is bounded. It applies only where a sibling is already running or
+  paused, and it reorders within one urgency only: a fresh peer at the same
+  urgency is ordered behind every pending member of that half-done chain (they
+  all carry the same, lowest, bonus), not merely behind the one stage already
+  running — and a p0 still cuts in front of everything.
 - Priority stays what ADR 0035 says it is: a declared, editable, persisted
   value. Nothing a human or a navi wrote is ever rewritten by the scheduler,
   so a rebalance can never be observed as "my priority changed by itself".
@@ -130,8 +145,8 @@ lost, and no interleaving that leaves a pending thought unranked.
 - **A second comparator beside `sortPending` (a rank-aware `Dequeue`).**
   Rejected: two orderings to keep in agreement, and `Dequeue` already relies on
   the pending slice's order.
-- **Calling `rebalanceLocked()` at each of the 11 `sortPending` sites.**
-  Rejected: 11 places to keep in step, each a silent omission away from a
+- **Calling `rebalanceLocked()` at each of the 16 `sortPending` sites.**
+  Rejected: 16 places to keep in step, each a silent omission away from a
   stale rank. One call inside `sortPending` is the single choke point.
 - **A larger bonus (promote a chain above its own urgency band).** Rejected:
   that is a priority rewrite wearing a rank's clothes, and it would let a
