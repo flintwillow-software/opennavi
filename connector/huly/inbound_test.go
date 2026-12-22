@@ -1190,6 +1190,68 @@ func TestInboundSuppressesOwnStatusWriteEcho(t *testing.T) {
 	}
 }
 
+// TestInboundSuppressesChainedSelfWriteEcho is NAVI-692's blocker-1 regression:
+// TWO self-writes inside ONE poll interval must not come back as a thought. The
+// poll compares (last baseline, status now), so the record has to carry the
+// BASELINE as its `from` endpoint, not the fresh read the second write sees. A
+// record taken from the fresh read keeps only the last pair (InProgress, Done)
+// and the poll's (Backlog, Done) comparison misses, emitting the navi's own echo.
+func TestInboundSuppressesChainedSelfWriteEcho(t *testing.T) {
+	f := newFakeHuly(t)
+	ts := &fakeTS{}
+	c := inboundClient(t, f, Config{Subscriptions: []Subscription{{
+		Name: "s", Project: "NAVI",
+		Events: []EventKind{EventIssueAssigned, EventIssueStatusChanged},
+	}}})
+	cl, err := c.live.Get()
+	if err != nil {
+		t.Fatalf("live client: %v", err)
+	}
+	c.cfg.PollInterval = time.Hour
+	seen, interval, err := c.wireInbound(cl, connector.Deps{ThoughtSystem: ts})
+	if err != nil {
+		t.Fatalf("wireInbound: %v", err)
+	}
+	c.live.Set(cl)
+
+	// The fake ships the issue at In Progress; start it at Backlog so the chain
+	// below has a distinct baseline to record.
+	setFakeIssueStatus(f, "tracker:status:Backlog")
+	pollOnceNow(t, c, ts, seen, interval) // assignment baseline
+	if ts.count() != 1 {
+		t.Fatalf("baseline enqueued %d thoughts, want 1", ts.count())
+	}
+
+	// addDoneStatus gives the fake a Done status to resolve. serveTx only records
+	// transactions, so each write is mirrored into the document the way the
+	// server would apply it -- otherwise the second write's fresh read would read
+	// the same status as the first and the test would pin nothing.
+	addDoneStatus(f)
+	if _, err := cl.issueUpdate(context.Background(), map[string]any{
+		"issue": "NAVI-408", "status": "In Progress",
+	}); err != nil {
+		t.Fatalf("first issueUpdate: %v", err)
+	}
+	setFakeIssueStatus(f, "tracker:status:InProgress")
+	// NO poll between the two writes: the whole point is that both land inside one
+	// interval. The second write's transition is recorded against the baseline,
+	// not against the In Progress status the fresh read reports.
+	if _, err := cl.issueUpdate(context.Background(), map[string]any{
+		"issue": "NAVI-408", "status": "Done",
+	}); err != nil {
+		t.Fatalf("second issueUpdate: %v", err)
+	}
+	setFakeIssueStatus(f, "tracker:status:Done")
+
+	pollOnceNow(t, c, ts, seen, interval)
+	if got := ts.count(); got != 1 {
+		t.Fatalf("enqueued %d thoughts, want 1: a chained self-write came back as a thought", got)
+	}
+	if got := statusChangeThoughts(ts); got != 0 {
+		t.Fatalf("enqueued %d status-change thoughts, want 0 for the navi's own chained writes", got)
+	}
+}
+
 // TestInboundSuppressesOwnEchoOnlyOnce is NAVI-692's consume-once regression: the
 // record explains one poll. A later real change to the same issue, even one that
 // returns to the status the navi wrote, still enqueues its thought.

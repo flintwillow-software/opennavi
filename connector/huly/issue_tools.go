@@ -125,7 +125,25 @@ func (c *Client) issueUpdate(ctx context.Context, args map[string]any) (string, 
 		}
 		if status != curStatus {
 			set["status"] = status
-			wroteFrom, wroteTo = curStatus, status
+			// Record the transition against the LAST OBSERVED BASELINE, not the
+			// fresh read: the poll matches (prev, status) where prev is that
+			// baseline, so a chain of self-writes inside one poll interval
+			// (A->B->C with no poll between) must all record from=A for the
+			// poll's (A,C) comparison to match. The baseline does not move until
+			// a poll observes it, so ONE row already covers the whole chain.
+			// Fall back to the fresh read when the poll has never seen the issue
+			// (no inbound half, or a first sighting). Residual, not covered: if
+			// an EXTERNAL change lands between this write and the poll (baseline
+			// Backlog, a human moves it to Done, the navi writes Done->Backlog),
+			// the poll emits the external change and then compares the navi's
+			// return against a record whose from is the stale Backlog, so that
+			// one echo can still emit; that case needs per-issue pending
+			// destinations and is out of scope here (NAVI-692).
+			from := curStatus
+			if observed, ok := c.observedStatus(stringField(issue, "_id")); ok {
+				from = observed
+			}
+			wroteFrom, wroteTo = from, status
 			changed = append(changed, "status")
 		}
 	}

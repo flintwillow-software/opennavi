@@ -124,6 +124,17 @@ func (c *Client) consumeSelfTransition(issueID, from, to string) bool {
 	return c.selfStatus.consumeSelfTransition(issueID, from, to, c.stamp(), c.selfWindow)
 }
 
+// observedStatus returns the last status the inbound poll saw for the issue,
+// and whether one is known. It is the baseline the poll compares a change
+// against, so it is also the `from` endpoint a self-write record must carry for
+// the echo to match (NAVI-692). False on a client with no inbound half.
+func (c *Client) observedStatus(issueID string) (string, bool) {
+	if c.selfStatus == nil {
+		return "", false
+	}
+	return c.selfStatus.statusOf(issueID)
+}
+
 func defaultEnv(name string) string        { return os.Getenv(name) }
 func readFile(path string) ([]byte, error) { return os.ReadFile(path) }
 
