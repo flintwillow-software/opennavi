@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"path/filepath"
@@ -19,19 +20,50 @@ import (
 )
 
 // ── fakes ───────────────────────────────────────────────────────────────
-
 // fakeTS is a thought.ThoughtSystem that records what is enqueued. It is
 // mutex-guarded because the gateway loop runs in a goroutine.
 type fakeTS struct {
-	mu     sync.Mutex
-	queued []*thought.Thought
+	mu       sync.Mutex
+	queued   []*thought.Thought
+	attempts map[string]int // enqueue attempts per thought id
+	failFor  map[string]int // outstanding forced failures per thought id
 }
+
+// errFakeEnqueue is the error a forced enqueue failure returns. It is not a
+// duplicate, so the caller must treat the event as unhandled.
+var errFakeEnqueue = errors.New("fake thought system: enqueue refused")
 
 func (f *fakeTS) Enqueue(t *thought.Thought) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.attempts == nil {
+		f.attempts = make(map[string]int)
+	}
+	f.attempts[t.ID]++
+	if n := f.failFor[t.ID]; n > 0 {
+		f.failFor[t.ID] = n - 1
+		return errFakeEnqueue
+	}
 	f.queued = append(f.queued, t)
 	return nil
+}
+
+// failNextEnqueue makes the next n enqueues of id fail.
+func (f *fakeTS) failNextEnqueue(id string, n int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failFor == nil {
+		f.failFor = make(map[string]int)
+	}
+	f.failFor[id] = n
+}
+
+// enqueueAttempts reports how many times id has been offered to Enqueue,
+// whether or not the enqueue succeeded.
+func (f *fakeTS) enqueueAttempts(id string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.attempts[id]
 }
 func (f *fakeTS) RouteMessage(id, text string) error     { return nil }
 func (f *fakeTS) Pause(id string) error                  { return nil }
