@@ -363,10 +363,7 @@ func gatewayTestConnector(t *testing.T, gw *fakeGateway, subs ...Subscription) (
 // enough.
 func waitFor(t *testing.T, what string, ok func() bool) {
 	t.Helper()
-	// Generous: a previous cut used 3s and the persisted-seen-set test timed
-	// out on a loaded CI runner (TestDiscordGatewaySuppressesAReplayedMessage-
-	// AcrossAStateStore, ~once per few runs) while passing locally 8/8.
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		if ok() {
 			return
@@ -452,6 +449,12 @@ func TestDiscordGatewaySuppressesAReplayedMessageAcrossAStateStore(t *testing.T)
 		if err != nil {
 			t.Fatalf("sql.Open (%s): %v", what, err)
 		}
+		// One connection: the gateway goroutine reads and writes the seen-set
+		// while the test polls it, and a pooled second connection makes
+		// SQLite return SQLITE_BUSY on the INSERT — which seenStore.mark
+		// ignores, so the mark silently never lands (NAVI-736 CI flake).
+		// The other DB tests in this repo do the same.
+		db.SetMaxOpenConns(1)
 		return db
 	}
 	gwConfig := func(gw *fakeGateway) GatewayConfig {
@@ -532,6 +535,12 @@ func TestDiscordThreadRestartRemembersTheConversation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("sql.Open (%s): %v", what, err)
 		}
+		// One connection: the gateway goroutine reads and writes the seen-set
+		// while the test polls it, and a pooled second connection makes
+		// SQLite return SQLITE_BUSY on the INSERT — which seenStore.mark
+		// ignores, so the mark silently never lands (NAVI-736 CI flake).
+		// The other DB tests in this repo do the same.
+		db.SetMaxOpenConns(1)
 		return db
 	}
 	cfgFor := func(gw *fakeGateway) Config {
