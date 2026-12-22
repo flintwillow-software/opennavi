@@ -239,8 +239,11 @@ func declareIdentity() (*navi.Navi, error) {
 		navi.WithShortTermMemory(),
 		// The per-thought context budget in tokens. Assembly truncates past
 		// it and a running thought is told as it approaches it so it can
-		// defer. Zero or negative disables both.
-		navi.WithThoughtBudget(envInt("NAVI_THOUGHT_BUDGET", navi.DefaultThoughtBudget)),
+		// defer. Left unset, the SDK derives it from the default model's
+		// context window (half the window, NAVI-721); an explicit value —
+		// including 0, which disables truncation and the deferral notice —
+		// wins over the derivation.
+		thoughtBudgetOption(),
 		// The cap on provider round trips per thought. A turn is a model
 		// response, not a tool call — one response may carry several calls that
 		// run concurrently — so this bounds handoffs, not work. Inside the last
@@ -1036,6 +1039,22 @@ func envOr(key, def string) string {
 }
 
 // envInt parses an integer environment value, falling back to def.
+// thoughtBudgetOption is the per-thought context budget: unset leaves the SDK
+// to derive it from the model's context window (NAVI-721), set passes the
+// explicit value through verbatim (0 disables truncation and the deferral
+// notice). An empty or unparsable value is treated as unset.
+func thoughtBudgetOption() navi.Option {
+	v := strings.TrimSpace(os.Getenv("NAVI_THOUGHT_BUDGET"))
+	if v == "" {
+		return nil
+	}
+	var n int
+	if _, err := fmt.Sscanf(v, "%d", &n); err != nil {
+		return nil
+	}
+	return navi.WithThoughtBudget(n)
+}
+
 func envInt(key string, def int) int {
 	v := strings.TrimSpace(os.Getenv(key))
 	if v == "" {
