@@ -10,9 +10,25 @@ import (
 )
 
 // DefaultThoughtBudget is the assembled-context budget in tokens when
-// WithThoughtBudget is unset. It is a soft ceiling: assembly truncates past
-// it with a reported marker, and the agent is told as it approaches it.
+// WithThoughtBudget is unset and the model's context window cannot be
+// resolved. It is a soft ceiling: assembly truncates past it with a reported
+// marker, and the agent is told as it approaches it.
 const DefaultThoughtBudget = 16000
+
+// ThoughtBudgetFraction is the share of a model's context window a derived
+// thought budget takes (NAVI-721). The window also holds the response and
+// the tool results the thought produces, so the assembled context is budgeted
+// at half: the same kind of headroom the 16K fallback gives a small-window
+// model. A 1,040,000-token model budgets 520,000 tokens, not 16,000.
+const ThoughtBudgetFraction = 0.5
+
+// MinUsableContextWindow is the floor below which a provider's reported
+// window is treated as "unknown" rather than a real answer (NAVI-721). The
+// provider adapters fall back to 4096 when their lookup fails; deriving from
+// that would shrink every thought's budget to 2,048 — far worse than the
+// default — so a window this small means the model was not resolved and the
+// DefaultThoughtBudget fallback applies.
+const MinUsableContextWindow = 8192
 
 // assembleThought is the creation-time assembler the navi installs on its own
 // thought queue (ADR 0013 decision 2). It is the single place a thought's
@@ -123,4 +139,87 @@ func (n *Navi) truncateContext(block string) string {
 // two independent estimates could disagree, which is the bug this closes.
 func (n *Navi) countTokens(s string) int {
 	return llm.CountText(n.tokenizer, s)
+}
+
+// deriveThoughtBudget resolves the default per-thought budget from the
+// model's context window (NAVI-721). Precedence: the explicit WithThoughtBudget
+// (kept verbatim, including 0 = disabled) > the declared context-window
+// override (model.WithContextWindow) > the provider's MaxContextWindow
+// (known table + live lookup) > DefaultThoughtBudget when neither resolves
+// a usable window.
+func (n *Navi) deriveThoughtBudget() {
+	if n.thoughtBudgetSet {
+		return
+	}
+	window := n.contextWindowFor(n.selection.Provider, n.selection.Model)
+	if window < MinUsableContextWindow {
+		n.thoughtBudget = DefaultThoughtBudget
+		return
+	}
+	n.thoughtBudget = int(float64(window) * ThoughtBudgetFraction)
+}
+
+// contextWindowFor resolves the context window in tokens for a provider/model
+// pair, with the same precedence in assembly and in a per-thought fallback
+// (a thought may name another model than the default):
+//
+//  1. the declared override, model.WithContextWindow on the descriptor that
+//     serves the model (and, when the named provider does not declare the
+//     model, on a descriptor declaring it — a thought may name another
+//     provider's model);
+//  2. the provider adapter's MaxContextWindow(config), which consults the
+//     known table and the best-effort live lookup;
+//  3. the injected provider (WithProvider, the test/embedding seam) when no
+//     descriptor declares a window;
+//
+// 0 means no usable window ("unknown") — the caller falls back.
+func (n *Navi) contextWindowFor(providerName, modelName string) int {
+	cfg := llm.Config{Provider: providerName, Model: modelName}
+	// WithProvider replaces the declared set entirely (documented on the
+	// option: "It bypasses the declared set and credential resolution
+	// entirely"): the injected provider is the only source, so neither a
+	// descriptor's declared override nor the fallback chain is consulted.
+	if n.override != nil {
+		return n.override.MaxContextWindow(cfg)
+	}
+	if w := n.declaredContextWindow(providerName, modelName); w > 0 {
+		return w
+	}
+	// The fallback chain applies to the default path only (ADR 0009); its
+	// MaxContextWindow delegates to the primary, which is what budgeting
+	// wants — the primary is the model most runs take.
+	if n.fallback != nil && (providerName == "" || providerName == n.selection.Provider) {
+		return n.fallback.MaxContextWindow(cfg)
+	}
+	if n.providers == nil || providerName == "" {
+		return 0
+	}
+	p, err := n.providers.For(providerName)
+	if err != nil {
+		return 0
+	}
+	return p.MaxContextWindow(cfg)
+}
+
+// declaredContextWindow returns the explicit model.WithContextWindow override
+// for a provider/model pair, or 0 when none is declared. The named provider is
+// tried first; a thought that names a model the provider does not declare
+// (an upstream routing to another model) falls back to a descriptor that does.
+func (n *Navi) declaredContextWindow(providerName, modelName string) int {
+	if n.providers == nil || modelName == "" {
+		return 0
+	}
+	if providerName != "" {
+		if d, ok := n.providers.Find(providerName); ok {
+			if w := d.ContextWindowFor(modelName); w > 0 {
+				return w
+			}
+		}
+	}
+	for _, d := range n.providers.Descriptors() {
+		if w := d.ContextWindowFor(modelName); w > 0 {
+			return w
+		}
+	}
+	return 0
 }

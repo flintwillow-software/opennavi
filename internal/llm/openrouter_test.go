@@ -363,3 +363,18 @@ func TestOpenRouterAllowFallbacksUnsetVsFalse(t *testing.T) {
 }
 
 func boolPtr(v bool) *bool { return &v }
+
+// TestOpenRouterMaxContextWindowDeepSeekPinsBastilli pins the model bastilli
+// runs (NAVI-721): it has a 1,040,000-token window and is served from the
+// known table, so the default thought budget derives from it without a live
+// fetch (and without a network, the 4096 fallback would leave the budget at
+// the 16,000 default).
+func TestOpenRouterMaxContextWindowDeepSeekPinsBastilli(t *testing.T) {
+	if _, ok := knownContextWindows["deepseek/deepseek-v4.1-flash"]; !ok {
+		t.Fatal("deepseek/deepseek-v4.1-flash is missing from knownContextWindows")
+	}
+	p := &OpenRouterProvider{BaseURL: "http://127.0.0.1:1", client: http.DefaultClient}
+	if got := p.MaxContextWindow(Config{Model: "deepseek/deepseek-v4.1-flash"}); got != 1040000 {
+		t.Fatalf("deepseek/deepseek-v4.1-flash window = %d, want 1040000", got)
+	}
+}

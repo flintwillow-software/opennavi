@@ -95,10 +95,14 @@ func (r *AgentRunner) Run(ctx context.Context, t *thought.Thought) error {
 	// The thought carries the context it was created with (ADR 0013 decision
 	// 2): the runner consumes it rather than rebuilding it per turn.
 	a := agent.NewAgent(agent.AgentConfig{
-		Provider:      sel.provider.Name(),
-		Model:         sel.model,
-		SystemPrompt:  t.Assembled,
-		ContextBudget: r.navi.thoughtBudget,
+		Provider:     sel.provider.Name(),
+		Model:        sel.model,
+		SystemPrompt: t.Assembled,
+		// The budget for THIS thought's model (NAVI-721): the explicit
+		// WithThoughtBudget when set, else the window derived for the model
+		// the thought resolved to — a per-thought model override brings its
+		// own window with it.
+		ContextBudget: r.navi.thoughtContextBudget(sel),
 		// The round-trip cap (NAVI-662). 0 means the agent's own default; the
 		// loop reports remaining turns to the model during the last quarter of
 		// them, so this is a handoff cue rather than an invisible wall.

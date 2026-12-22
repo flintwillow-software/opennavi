@@ -144,6 +144,15 @@ func (n *Navi) assemble() error {
 		}
 	}
 
+	// The derived per-thought context budget (NAVI-721): unset WithThoughtBudget
+	// resolves to a fraction of the default model's context window — an
+	// explicit model.WithContextWindow override first, then the provider's own
+	// MaxContextWindow, then DefaultThoughtBudget when the window is unknown.
+	// It runs after the provider set and default selection are resolved and
+	// before anything is queued, so assembly, planning, navi_config and the
+	// TUI meter all report the same number.
+	n.deriveThoughtBudget()
+
 	// Resolve the datastore candidate set and bind the stable handle.
 	// This is assembly-time binding validation (ADR 0011 decision 4):
 	// registration checked the shape, this checks that a handle with a
@@ -458,7 +467,10 @@ func (n *Navi) resolveFor(pt *thought.Thought) (modelSelection, error) {
 		if modelName == "" {
 			modelName = n.selection.Model
 		}
-		return modelSelection{provider: n.override, model: modelName}, nil
+		// No descriptor set to declare an override, but the injected provider
+		// still reports its own window for the model it serves.
+		return modelSelection{provider: n.override, model: modelName,
+			window: n.override.MaxContextWindow(llm.Config{Provider: n.override.Name(), Model: modelName})}, nil
 	}
 	if n.providers == nil {
 		return modelSelection{}, fmt.Errorf("navi: resolve provider before serving")
@@ -472,7 +484,9 @@ func (n *Navi) resolveFor(pt *thought.Thought) (modelSelection, error) {
 		if modelName == "" {
 			modelName = n.selection.Model
 		}
-		return modelSelection{provider: n.fallback, model: modelName}, nil
+		return modelSelection{provider: n.fallback, model: modelName,
+			options: n.modelOptions(n.selection.Provider, modelName),
+			window:  n.contextWindowFor(n.selection.Provider, modelName)}, nil
 	}
 	name := pt.Provider
 	if name == "" {
@@ -489,17 +503,42 @@ func (n *Navi) resolveFor(pt *thought.Thought) (modelSelection, error) {
 	if modelName == "" {
 		modelName = n.selection.Model
 	}
-	return modelSelection{provider: p, model: modelName, options: n.modelOptions(name, modelName)}, nil
+	return modelSelection{provider: p, model: modelName, options: n.modelOptions(name, modelName),
+		window: n.contextWindowFor(name, modelName)}, nil
 }
 
 // modelSelection is one thought's provider selection (ADR 0009) together with the
 // per-model request options that selection carries (ADR 0034). They travel
 // together because the options belong to the model actually selected, and
 // resolving them separately is how they would drift.
+//
+// window is the context window resolved for the selected model (NAVI-721):
+// the budget derived for that model's thought, or the navi's explicit budget
+// when one is set. The runner uses it when an explicit budget is unset so a
+// thought that overrides the model gets a proportional budget, not the
+// default model's.
 type modelSelection struct {
 	provider llm.Provider
 	model    string
 	options  model.ModelOptions
+	window   int
+}
+
+// thoughtContextBudget is the context budget for one thought: the explicit
+// WithThoughtBudget when set (0 = disabled stays disabled), else the window
+// derived for the selected model at a usable fraction, else the
+// DefaultThoughtBudget fallback. The fallback is DefaultThoughtBudget — not
+// n.thoughtBudget, which holds the DEFAULT model's derived budget: a thought
+// that overrides to a model whose window is unknown must not silently inherit
+// the default model's 520K.
+func (n *Navi) thoughtContextBudget(sel modelSelection) int {
+	if n.thoughtBudgetSet {
+		return n.thoughtBudget
+	}
+	if sel.window >= MinUsableContextWindow {
+		return int(float64(sel.window) * ThoughtBudgetFraction)
+	}
+	return DefaultThoughtBudget
 }
 
 // modelOptions returns the declared request options for a provider/model
@@ -514,7 +553,18 @@ func (n *Navi) modelOptions(providerName, modelName string) model.ModelOptions {
 	if !ok {
 		return model.ModelOptions{}
 	}
-	return d.OptionsFor(modelName)
+	// A provider that does not declare the model itself may still be one of
+	// several declaring options for the same model id (e.g. a second endpoint
+	// for the same upstream model); fall back to a descriptor that does.
+	if opts := d.OptionsFor(modelName); opts.Routing != nil || opts.Reasoning != nil {
+		return opts
+	}
+	for _, other := range n.providers.Descriptors() {
+		if opts := other.OptionsFor(modelName); opts.Routing != nil || opts.Reasoning != nil {
+			return opts
+		}
+	}
+	return model.ModelOptions{}
 }
 
 // withEndpoint returns a copy of the provider descriptors with the named

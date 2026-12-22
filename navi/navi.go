@@ -110,6 +110,11 @@ type Navi struct {
 	// thoughtBudget is the assembled-context budget in tokens
 	// (WithThoughtBudget); <= 0 disables truncation and the deferral notice.
 	thoughtBudget int
+	// thoughtBudgetSet records that WithThoughtBudget was called. The zero
+	// value is "unset — derive from the model's context window" (NAVI-721),
+	// while an explicit zero (or negative) is "disabled"; the two must stay
+	// distinct.
+	thoughtBudgetSet bool
 
 	// maxTurns caps provider round-trips per thought (WithMaxTurns); <= 0 means
 	// the agent default. A running thought is told how many round trips are left
@@ -296,9 +301,17 @@ func WithShortTermMemory() Option {
 // WithThoughtBudget sets the per-thought context budget in tokens. Assembly
 // truncates past it with a reported marker, and a running thought is told as
 // it approaches it so it can defer (ADR 0013). Zero or negative disables
-// both; the default is DefaultThoughtBudget.
+// both; an explicit budget is final and wins over everything else (NAVI-721).
+//
+// Unset, the budget is derived from the model the thought runs on: the
+// provider's MaxContextWindow (or an explicit per-model override declared
+// with model.WithContextWindow) scaled by a usable fraction, falling back to
+// DefaultThoughtBudget when the window cannot be resolved.
 func WithThoughtBudget(tokens int) Option {
-	return func(n *Navi) { n.thoughtBudget = tokens }
+	return func(n *Navi) {
+		n.thoughtBudget = tokens
+		n.thoughtBudgetSet = true
+	}
 }
 
 // WithMaxTurns caps the provider round trips one thought may spend
@@ -478,8 +491,10 @@ func New(name string, opts ...Option) *Navi {
 		peerList: newCollection("peer",
 			func(p *Peer) string { return p.Ref().String() }, validatePeer),
 		Datastores: newDatastoreCollection(),
-		// The assembled-context budget defaults on; WithThoughtBudget
-		// overrides or disables it.
+		// The assembled-context budget is derived from the model's context
+		// window at assembly (NAVI-721); WithThoughtBudget overrides or
+		// disables it. The fallback is installed here so a navi that never
+		// assembles still reports DefaultThoughtBudget, not 0 ("disabled").
 		thoughtBudget: DefaultThoughtBudget,
 		// A plan closes with a verification thought unless the author turns
 		// it off (ADR 0016; WithPlanCloseCheck).
@@ -1102,6 +1117,23 @@ func validateProvider(p model.Provider) error {
 		}
 		if !supportsModelOptions(p.Name) {
 			return fmt.Errorf("%w: provider %q: does not support per-model request options (model %q)",
+				ErrInvalid, p.Name, modelName)
+		}
+	}
+	// Declared context windows (NAVI-721) are keyed by model id the same way:
+	// a window for a model the provider does not serve is a typo that would
+	// silently never apply.
+	for modelName, window := range p.ContextWindows {
+		if strings.TrimSpace(modelName) == "" {
+			return fmt.Errorf("%w: provider %q: context window override requires a model id",
+				ErrInvalid, p.Name)
+		}
+		if window <= 0 {
+			return fmt.Errorf("%w: provider %q: context window override for model %q must be positive",
+				ErrInvalid, p.Name, modelName)
+		}
+		if !providerServesModel(p, modelName) {
+			return fmt.Errorf("%w: provider %q: context window override names model %q, which it does not serve",
 				ErrInvalid, p.Name, modelName)
 		}
 	}
