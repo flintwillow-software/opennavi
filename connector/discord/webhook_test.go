@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -202,11 +203,72 @@ func TestDiscordWebhookStartSucceedsWithAnUnresolvableKey(t *testing.T) {
 }
 
 func TestDiscordWebhookRefusesAMalformedKeyAtStart(t *testing.T) {
-	cfg := Config{Webhooks: []WebhookBinding{{Name: "app", PublicKey: "not base64!!"}}}
-	c := New(cfg)
-	deps := connector.Deps{Log: discardLogger(), Webhooks: connector.NewRouter()}
-	if err := c.Start(context.Background(), deps); err == nil {
-		t.Fatal("Start: want an error for a public key that is not base64 Ed25519")
+	const warnText = "discord webhook binding has no usable public key; every delivery will be refused"
+
+	// An undecodable key — inline or behind a reference — is the same
+	// fail-closed outcome as an absent one: the navi starts, the route is
+	// mounted, every delivery is refused, and the warning names the binding
+	// and the reference but never a value (ADR 0020 d7, ADR 0054 d2).
+	for _, tc := range []struct {
+		name    string
+		decl    WebhookBinding
+		wantRef string
+	}{
+		{
+			name: "inline public key",
+			decl: WebhookBinding{Name: "app", PublicKey: "not base64!!"},
+		},
+		{
+			name: "key reference",
+			decl: WebhookBinding{
+				Name:   "app",
+				KeyRef: "DISCORD_PUBLIC_KEY_BAD",
+				Env:    func(string) string { return "not base64!!" },
+			},
+			wantRef: "DISCORD_PUBLIC_KEY_BAD",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The log is captured here rather than through webhookConnector,
+			// which discards it: this test is about the warning.
+			var buf bytes.Buffer
+			log := slog.New(slog.NewTextHandler(&buf, nil))
+			c := New(Config{Webhooks: []WebhookBinding{tc.decl}})
+			router := connector.NewRouter()
+			deps := connector.Deps{Log: log, Webhooks: router}
+			if err := c.Start(context.Background(), deps); err != nil {
+				t.Fatalf("Start: %v, want nil — an undecodable key refuses deliveries, it does not fail the navi", err)
+			}
+			t.Cleanup(func() {
+				if err := c.Stop(); err != nil {
+					t.Errorf("Stop: %v", err)
+				}
+			})
+
+			// The route IS registered: the delivery is refused 401, not the 404
+			// an unregistered route answers.
+			req := httptest.NewRequest(http.MethodPost, DefaultWebhookRoute, bytes.NewReader([]byte(`{"type":1}`)))
+			req.RemoteAddr = "203.0.113.7:54321"
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, req)
+			if w.Code != http.StatusUnauthorized {
+				t.Fatalf("status = %d, want 401 (the route is mounted and refuses the delivery)", w.Code)
+			}
+
+			out := buf.String()
+			if got := strings.Count(out, warnText); got != 1 {
+				t.Fatalf("warning occurrences = %d, want exactly 1; log:\n%s", got, out)
+			}
+			if !strings.Contains(out, tc.decl.Name) {
+				t.Errorf("warning does not name the binding %q; log:\n%s", tc.decl.Name, out)
+			}
+			if tc.wantRef != "" && !strings.Contains(out, tc.wantRef) {
+				t.Errorf("warning does not name the key reference %q; log:\n%s", tc.wantRef, out)
+			}
+			if strings.Contains(out, "not base64!!") {
+				t.Errorf("warning carries key material; log:\n%s", out)
+			}
+		})
 	}
 }
 

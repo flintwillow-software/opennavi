@@ -422,7 +422,12 @@ func (c *Connector) dispatch(deps connector.Deps, seen *seenStore, botID string,
 		// answering a bot is a loop.
 		return
 	}
-	mentioned := m.MentionEveryone
+	// A real mention of the bot is the ONLY thing that satisfies MentionOnly:
+	// @everyone/@here widens the audience rather than addressing the bot, so it
+	// must not qualify (ADR 0054 d5). When botID is "" — IDENTIFY has not yet
+	// reported the bot's id — no message can be a bot mention, so a MentionOnly
+	// subscription deliberately sees nothing until the id is known.
+	mentioned := false
 	for _, u := range m.Mentions {
 		if botID != "" && u.ID == botID {
 			mentioned = true

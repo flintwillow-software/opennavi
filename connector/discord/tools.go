@@ -15,14 +15,17 @@ func sendDef() tool.Def {
   "properties": {
     "content": {
       "type": "string",
+      "minLength": 1,
       "description": "The message text to post."
     },
     "channel": {
       "type": "string",
+      "minLength": 1,
       "description": "Target channel id. Omit to use the connector's default channel."
     }
   },
-  "required": ["content"]
+  "required": ["content"],
+  "additionalProperties": false
 }`))
 	if err != nil {
 		panic(fmt.Sprintf("discord: send schema: %v", err))
@@ -54,18 +57,22 @@ func replyDef() tool.Def {
   "properties": {
     "content": {
       "type": "string",
+      "minLength": 1,
       "description": "The reply text to post."
     },
     "message_id": {
       "type": "string",
+      "minLength": 1,
       "description": "The id of the message being replied to, in the same channel."
     },
     "channel": {
       "type": "string",
+      "minLength": 1,
       "description": "Channel id holding the referenced message. Omit to use the connector's default channel."
     }
   },
-  "required": ["content", "message_id"]
+  "required": ["content", "message_id"],
+  "additionalProperties": false
 }`))
 	if err != nil {
 		panic(fmt.Sprintf("discord: reply schema: %v", err))
@@ -97,6 +104,7 @@ func reactDef() tool.Def {
   "properties": {
     "message_id": {
       "type": "string",
+      "minLength": 1,
       "description": "The id of the message to react to."
     },
     "emoji": {
@@ -105,10 +113,12 @@ func reactDef() tool.Def {
     },
     "channel": {
       "type": "string",
+      "minLength": 1,
       "description": "Channel id holding the message. Omit to use the connector's default channel."
     }
   },
-  "required": ["message_id", "emoji"]
+  "required": ["message_id", "emoji"],
+  "additionalProperties": false
 }`))
 	if err != nil {
 		panic(fmt.Sprintf("discord: react schema: %v", err))

@@ -161,19 +161,29 @@ func messagesPath(channel string) string {
 	return "/channels/" + url.PathEscape(channel) + "/messages"
 }
 
-// channelArg returns the call's channel, falling back to the configured
-// default. A call with neither is an error: guessing a channel would post a
-// message somewhere nobody meant to write.
+// channelArg returns the call's channel. Only an ABSENT "channel" argument
+// falls back to the configured default: a present-but-unusable one (not a
+// string, or empty) is an error rather than a silent fallback, so a caller
+// that meant to name a channel never has its message posted to the default
+// instead. A call with no channel at all is likewise an error, because
+// guessing would post a message somewhere nobody meant to write.
 func (c *client) channelArg(args map[string]any) (string, error) {
-	if v, ok := args["channel"]; ok {
-		if s, _ := v.(string); strings.TrimSpace(s) != "" {
-			return strings.TrimSpace(s), nil
+	v, ok := args["channel"]
+	if !ok {
+		if c.channel != "" {
+			return c.channel, nil
 		}
+		return "", fmt.Errorf("channel is required (no default channel is configured)")
 	}
-	if c.channel != "" {
-		return c.channel, nil
+	s, ok := v.(string)
+	if !ok {
+		return "", fmt.Errorf("channel must be a string")
 	}
-	return "", fmt.Errorf("channel is required (no default channel is configured)")
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "", fmt.Errorf("channel must not be empty")
+	}
+	return s, nil
 }
 
 // stringArg reads a non-empty string argument.

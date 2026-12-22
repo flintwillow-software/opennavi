@@ -176,9 +176,9 @@ func newWebhookBinding(decl WebhookBinding, cfg Config) (*webhookBinding, error)
 //
 // A missing router while bindings are declared is a composition error (ADR 0029
 // decision 2): the navi was told to serve an endpoint it composed no listener
-// for. Everything else fails soft — an unresolvable public key refuses
-// deliveries and warns, and Start still succeeds, exactly as a missing egress
-// credential does.
+// for. Everything else fails soft — an unresolvable or undecodable public key
+// refuses deliveries and warns, and Start still succeeds, exactly as a missing
+// egress credential does.
 func (c *Connector) startWebhooks(ctx context.Context, deps connector.Deps) (func(), error) {
 	if len(c.cfg.Webhooks) == 0 {
 		return func() {}, nil
@@ -195,15 +195,15 @@ func (c *Connector) startWebhooks(ctx context.Context, deps connector.Deps) (fun
 		}
 		key, keyErr := resolvePublicKey(decl)
 		switch {
-		case keyErr != nil:
-			c.unregisterWebhooks(deps, registered)
-			return nil, fmt.Errorf("discord: webhook binding %q: public key is not valid base64 Ed25519: %w", decl.Name, keyErr)
-		case key == nil:
-			// The reference named nothing usable. Fail closed: refuse every
-			// delivery, and say so once, naming the reference and never a value.
+		case key == nil, keyErr != nil:
+			// No usable key: absent, unset, or present but undecodable. All
+			// three are the same fail-closed outcome — refuse every delivery,
+			// warn once naming the reference and never a value, and let Start
+			// succeed, exactly as a missing egress credential does
+			// (ADR 0020 decision 7, ADR 0054 decision 2).
 			b.refused = true
 			if deps.Log != nil {
-				deps.Log.Warn("discord webhook binding has no resolvable public key; every delivery will be refused",
+				deps.Log.Warn("discord webhook binding has no usable public key; every delivery will be refused",
 					"binding", decl.Name, "route", b.route, "key_ref", strings.TrimSpace(decl.KeyRef))
 			}
 		default:
@@ -231,8 +231,9 @@ func (c *Connector) unregisterWebhooks(deps connector.Deps, routes []string) {
 }
 
 // resolvePublicKey parses the binding's key. It returns (nil, nil) when the key
-// is named but does not resolve — a refusal, not an error — and an error when
-// the value is present but not a valid Ed25519 public key.
+// is named but does not resolve, and an error when the value is present but is
+// not a valid Ed25519 public key. The caller treats that error as the very same
+// refusal as (nil, nil): a bad key never fails Start (ADR 0020 decision 7).
 func resolvePublicKey(b WebhookBinding) (ed25519.PublicKey, error) {
 	if inline := strings.TrimSpace(b.PublicKey); inline != "" {
 		return decodePublicKey(inline)
