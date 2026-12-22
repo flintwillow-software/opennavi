@@ -628,19 +628,25 @@ func (c *Connector) dispatch(ctx context.Context, deps connector.Deps, seen *see
 		if !covered {
 			continue
 		}
-		// /end is the conversation's own terminator, recognised as MESSAGE
-		// CONTENT rather than as an application command: the webhook's decoded
-		// envelope carries no `data`, so a slash command would need a second
-		// decode. It is tested AFTER coverage and BEFORE MentionOnly, so a
-		// declared channel can end its conversation without addressing the bot.
-		if strings.TrimSpace(ev.Content) == "/end" {
-			c.handleEnd(deps, ev, now)
-			continue
-		}
 		if sub.MentionOnly && !ev.Mentioned {
 			continue
 		}
 		if seen != nil && seen.has(sub.Name, ev.ID) {
+			continue
+		}
+		// /end is the conversation's own terminator, recognised as MESSAGE
+		// CONTENT rather than as an application command: the webhook's decoded
+		// envelope carries no `data`, so a slash command would need a second
+		// decode (ADR 0054 decision 6). It is tested AFTER coverage and AFTER
+		// MentionOnly, so a MentionOnly subscription requires the ending message
+		// to address the bot like any other message — the subscription's
+		// declared reach is the whole authorisation. The event is marked seen so
+		// a redelivery is not re-handled.
+		if strings.TrimSpace(ev.Content) == "/end" {
+			c.handleEnd(deps, ev, now)
+			if seen != nil {
+				seen.mark(sub.Name, ev.ID, now)
+			}
 			continue
 		}
 		err := c.enqueueEvent(deps, sub, EventMessageCreate, ev, now)
@@ -707,23 +713,44 @@ func (c *Connector) gatewayBackoff() (time.Duration, time.Duration) {
 	return min, max
 }
 
+// terminalThoughtStatus reports whether a thought lifecycle status means the
+// thought is over. pending, running, paused and awaiting_input are all LIVE:
+// treating any of them as terminal is exactly the bug blocker 5 names.
+func terminalThoughtStatus(s thought.ThoughtStatus) bool {
+	switch s {
+	case thought.ThoughtComplete, thought.ThoughtFailed, thought.ThoughtCancelled:
+		return true
+	}
+	return false
+}
+
 // handleEnd terminates the conversation a thread was carrying. The thought is
 // closed through CloseAwaiting — the queue's own door, the same one a human's
 // /end reaches — and the thread row is marked closed only once the close has
-// been attempted: marking it first would forget the conversation if the close
+// succeeded: marking it first would forget the conversation if the close
 // failed, and the next message would open a second one beside a live thought.
 //
 // A thread with no open conversation, or a second /end in the same thread, is
 // refused and logged. dispatch is void, so there is nowhere to return it to.
-// Closing a thought that has already left awaiting_input (ErrInvalidTransition)
-// still closes the row: the conversation is over either way, and the row is what
-// makes the NEXT message start a fresh one.
+// Only a TERMINAL thought counts as already over. A row naming a live thought
+// that is merely not awaiting input — pending, running, paused — is NOT closed:
+// CloseAwaiting then fails with ErrInvalidTransition, the row stays OPEN, and
+// the conversation is still reachable by the next message.
 func (c *Connector) handleEnd(deps connector.Deps, ev inboundEvent, now time.Time) {
 	row, ok := c.threads.threadThought(ev.Guild, ev.ParentChannel, ev.ThreadID)
 	if !ok || row.Status != threadOpen || row.ThoughtID == "" {
 		if deps.Log != nil {
 			deps.Log.Warn("discord: /end in a thread with no open conversation", "guild", ev.Guild, "channel", ev.Channel, "thread", ev.ThreadID)
 		}
+		return
+	}
+	if t, err := deps.ThoughtSystem.GetThought(row.ThoughtID); err == nil && t != nil && terminalThoughtStatus(t.Status) {
+		// The conversation already ended elsewhere and the row is stale: close
+		// it so the next message in this thread opens a fresh conversation.
+		if deps.Log != nil {
+			deps.Log.Warn("discord: /end on a conversation that already ended", "thought_id", row.ThoughtID)
+		}
+		c.threads.closeThreadThought(ev.Guild, ev.ParentChannel, ev.ThreadID, now)
 		return
 	}
 	closer, ok := deps.ThoughtSystem.(awaitingCloser)
@@ -733,7 +760,7 @@ func (c *Connector) handleEnd(deps connector.Deps, ev inboundEvent, now time.Tim
 		}
 		return
 	}
-	if err := closer.CloseAwaiting(row.ThoughtID, "discord"); err != nil && !errors.Is(err, thought.ErrInvalidTransition) {
+	if err := closer.CloseAwaiting(row.ThoughtID, "discord"); err != nil {
 		if deps.Log != nil {
 			deps.Log.Warn("discord: /end could not close the conversation", "thought_id", row.ThoughtID, "err", err)
 		}

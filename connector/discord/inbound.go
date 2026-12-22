@@ -326,10 +326,24 @@ func (c *Connector) enqueueEvent(deps connector.Deps, sub Subscription, kind Eve
 	base := threadThoughtID(sub.Name, ev.Guild, ev.ParentChannel, ev.ThreadID)
 	row, known := c.threads.threadThought(ev.Guild, ev.ParentChannel, ev.ThreadID)
 	if known && row.Status == threadOpen && row.ThoughtID != "" {
-		return c.continueThread(deps, row.ThoughtID, prompt)
+		switch err := c.continueThread(deps, row.ThoughtID, prompt); {
+		case err == nil:
+			return nil
+		case errors.Is(err, errStaleThread):
+			// The row names a thought that is terminal or gone: the
+			// conversation is over, but the row was never closed, so close it
+			// and fall through to a FRESH conversation below. Delivering into
+			// the dead thought could only fail, and a failure here would leave
+			// the event unmarked and every later message retrying the same
+			// grave.
+			c.threads.closeThreadThought(ev.Guild, ev.ParentChannel, ev.ThreadID, now)
+		default:
+			return err
+		}
 	}
 	// A thread the store has never seen OPENS a conversation; a thread whose row
-	// was closed by /end REOPENS one. The reopened id is derived from the
+	// was closed — by /end, or because the thought it named is no longer live —
+	// REOPENS one. The reopened id is derived from the
 	// opening message, so it is deterministic per message: a redelivery of that
 	// same message collides, while a genuinely second conversation in the same
 	// thread does not collide with the first.
@@ -371,14 +385,30 @@ func (c *Connector) enqueueEvent(deps connector.Deps, sub Subscription, kind Eve
 	return nil
 }
 
+// errStaleThread reports that the thought a thread row names is terminal or
+// gone, so the row no longer describes a live conversation. enqueueEvent
+// catches it, closes the row, and opens a fresh conversation.
+var errStaleThread = errors.New("discord: thread names a thought that is no longer live")
+
 // continueThread delivers a later message of a thread into the thought that
 // carries it: an ANSWER when that thought is awaiting input (Respond), a ROUTED
 // message in any other live state (RouteMessage, which delivers by lifecycle).
 // A system that implements neither is not something to panic on — the message
 // is routed, which is the pre-NAVI-726 behaviour, and the degradation is logged.
+//
+// A mapped thought that is terminal (complete, failed, cancelled) or gone is
+// NOT continued: no delivery into it can succeed, and the message would be
+// stranded. errStaleThread says so, and the caller opens a fresh conversation.
 func (c *Connector) continueThread(deps connector.Deps, thoughtID, prompt string) error {
+	t, err := deps.ThoughtSystem.GetThought(thoughtID)
+	if err != nil || t == nil || terminalThoughtStatus(t.Status) {
+		if deps.Log != nil {
+			deps.Log.Warn("discord: thread names a thought that is no longer live; opening a fresh conversation", "thought_id", thoughtID)
+		}
+		return errStaleThread
+	}
 	if responder, ok := deps.ThoughtSystem.(messageResponder); ok {
-		if t, err := deps.ThoughtSystem.GetThought(thoughtID); err == nil && t != nil && t.Status == thought.ThoughtAwaitingInput {
+		if t.Status == thought.ThoughtAwaitingInput {
 			return responder.Respond(thoughtID, prompt)
 		}
 		return deps.ThoughtSystem.RouteMessage(thoughtID, prompt)
