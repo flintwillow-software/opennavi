@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -132,5 +133,123 @@ func TestDiscordGorillaConnReadTimeoutIsNotRetried(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("second ReadMessage did not return within 2s: the read timeout is being retried")
+	}
+}
+
+// gwCounts records what the loop did against a silent in-process gateway.
+type gwCounts struct {
+	mu         sync.Mutex
+	dials      int
+	identifies int
+	beats      int
+}
+
+func (g *gwCounts) add(f func(*gwCounts)) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	f(g)
+}
+
+func (g *gwCounts) snapshot() (dials, identifies, beats int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.dials, g.identifies, g.beats
+}
+
+// TestDiscordGatewayIdleSocketDoesNotRedial is the loop-level guard for the
+// idle-teardown blocker (the isolated gorillaConn test above cannot see it).
+//
+// The gateway is silent the way a real one is: it sends HELLO and then only
+// reads, answering nothing unsolicited. The client's heartbeat interval is 250ms
+// and the poll override is 100ms, so on the pre-fix code the read hit the 5s poll
+// as a session error roughly ten times a second, the loop redialled, and because
+// the session reached READY the backoff reset to min each time — one IDENTIFY per
+// redial, which is the real deployment's IDENTIFY-budget burn. After the fix the
+// liveness deadline is two heartbeat intervals with a gatewayReadPoll floor, so
+// an idle-but-healthy socket stays up: one dial, one IDENTIFY.
+func TestDiscordGatewayIdleSocketDoesNotRedial(t *testing.T) {
+	const hello = `{"op":10,"d":{"heartbeat_interval":250}}`
+
+	counts := &gwCounts{}
+	upgrader := websocket.Upgrader{}
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		if err := c.WriteMessage(websocket.TextMessage, []byte(hello)); err != nil {
+			return
+		}
+		// Silent from here: read whatever the client sends and answer nothing.
+		for {
+			_, data, err := c.ReadMessage()
+			if err != nil {
+				return
+			}
+			var p gatewayPayload
+			if json.Unmarshal(data, &p) != nil {
+				continue
+			}
+			switch p.Op {
+			case opIdentify:
+				counts.add(func(g *gwCounts) { g.identifies++ })
+			case opHeartbeat:
+				counts.add(func(g *gwCounts) { g.beats++ })
+			}
+		}
+	}))
+	defer ts.Close()
+
+	url := "ws" + strings.TrimPrefix(ts.URL, "http")
+	dial := func(ctx context.Context, u string) (gatewayConn, error) {
+		counts.add(func(g *gwCounts) { g.dials++ })
+		d := websocket.Dialer{HandshakeTimeout: 5 * time.Second}
+		conn, _, err := d.DialContext(ctx, u, nil)
+		if err != nil {
+			return nil, err
+		}
+		// The REAL gorilla transport stays in the path; readPoll only shortens
+		// the fallback so the pre-fix teardown would show up inside the test.
+		return &gorillaConn{conn: conn, readPoll: 100 * time.Millisecond}, nil
+	}
+
+	cfg := discordCredConfig()
+	cfg.Subscriptions = []Subscription{roomSubscription()}
+	cfg.Gateway = GatewayConfig{URL: url, Dial: dial, BackoffMin: time.Millisecond, BackoffMax: 5 * time.Millisecond}
+	c := New(cfg)
+	if err := c.Start(context.Background(), connector.Deps{Log: discardLogger(), ThoughtSystem: &fakeTS{}}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	waitFor(t, "one IDENTIFY", func() bool {
+		_, identifies, _ := counts.snapshot()
+		return identifies == 1
+	})
+	// About twenty heartbeat intervals: long enough for several pre-fix teardowns.
+	time.Sleep(1200 * time.Millisecond)
+
+	dials, identifies, beats := counts.snapshot()
+	if dials != 1 {
+		t.Errorf("dials = %d, want 1: an idle healthy socket must not be torn down and redialled", dials)
+	}
+	if identifies != 1 {
+		t.Errorf("IDENTIFY frames = %d, want 1: each redial spends IDENTIFY budget", identifies)
+	}
+	if beats < 1 {
+		t.Errorf("heartbeats sent = %d, want >= 1: liveness is carried by the heartbeat", beats)
+	}
+
+	// And the shutdown path must not wait out the (now longer) liveness deadline:
+	// cancelling the context closes the socket, which unblocks the read.
+	done := make(chan struct{})
+	go func() {
+		_ = c.Stop()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Stop did not return promptly: a blocked read is not interrupted on cancel")
 	}
 }

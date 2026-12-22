@@ -109,6 +109,10 @@ type fakeGateway struct {
 	closes   int
 	closed   chan struct{}
 	closeOne sync.Once
+
+	// readDeadline records the liveness the session negotiated. The scripted fake
+	// has no real socket, so nothing enforces it.
+	readDeadline time.Duration
 }
 
 func newFakeGateway(frames ...string) *fakeGateway {
@@ -144,6 +148,14 @@ func (f *fakeGateway) WriteMessage(ctx context.Context, data []byte) error {
 	f.mu.Lock()
 	f.sent = append(f.sent, v)
 	f.mu.Unlock()
+	return nil
+}
+
+// SetReadDeadline records the session's negotiated liveness deadline.
+func (f *fakeGateway) SetReadDeadline(d time.Duration) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.readDeadline = d
 	return nil
 }
 

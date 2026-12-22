@@ -74,12 +74,28 @@ const (
 	DefaultGatewayIntents = IntentGuilds | IntentGuildMessages | IntentDirectMessages | IntentMessageContent
 )
 
-// gatewayReadPoll is how long a single read blocks before the loop re-checks
-// its context. It bounds how long a shutdown waits on an idle socket; it is
-// not a liveness deadline. A timeout ends the session and the redial path
-// reconnects, because gorilla marks a connection corrupt after any read error
-// — a timeout cannot simply be retried.
+// gatewayReadPoll is the fallback read deadline: it bounds a single read before
+// the heartbeat interval is known (the HELLO handshake) and is the floor for an
+// established session's liveness (gatewayLiveness). It is NOT itself a liveness
+// deadline — a real gateway is silent between heartbeats, so treating it as one
+// tore down every healthy idle connection every five seconds and burned the
+// IDENTIFY budget on redials. A timeout still ends the session and the redial
+// path reconnects, because gorilla marks a connection corrupt after any read
+// error — a timeout cannot simply be retried.
 const gatewayReadPoll = 5 * time.Second
+
+// gatewayLiveness sizes the read deadline of an ESTABLISHED session from the
+// heartbeat interval HELLO negotiated: Discord answers op 1 with an op 11 ACK
+// inside that interval, so a healthy gateway is never silent for two of them and
+// a read that does time out has genuinely missed a beat — a dead session. The
+// gatewayReadPoll floor keeps a small scripted interval (tests) from turning one
+// scheduling hiccup into a teardown.
+func gatewayLiveness(interval time.Duration) time.Duration {
+	if d := 2 * interval; d > gatewayReadPoll {
+		return d
+	}
+	return gatewayReadPoll
+}
 
 // gatewayWriteTimeout bounds how long a single write blocks. The heartbeat
 // writer and the read loop share the socket, and a peer that has stopped
@@ -123,6 +139,11 @@ type GatewayConfig struct {
 type gatewayConn interface {
 	ReadMessage(ctx context.Context) ([]byte, error)
 	WriteMessage(ctx context.Context, data []byte) error
+	// SetReadDeadline sizes the deadline a subsequent ReadMessage blocks for. The
+	// session sets it once HELLO has named the heartbeat interval, so liveness
+	// follows the negotiated protocol rather than the poll fallback. A scripted
+	// fake transport may record it and ignore it.
+	SetReadDeadline(d time.Duration) error
 	Close() error
 }
 
@@ -137,22 +158,31 @@ type gorillaConn struct {
 	// exists so a test can exercise the timeout path in milliseconds rather
 	// than waiting out the production five seconds.
 	readPoll time.Duration
+
+	// liveness is the deadline an established session blocks for, sized from the
+	// negotiated heartbeat interval by SetReadDeadline; zero means the fallback
+	// poll.
+	liveness time.Duration
 }
 
 // ReadMessage reads one text frame, setting a read deadline so a silent
-// connection still notices a cancelled context within the poll interval.
+// connection still notices a cancelled context.
 //
-// It is a single read and deliberately not a retry loop: gorilla/websocket
-// marks the connection corrupt after ANY read error, so re-reading after a
-// deadline timeout would spin with no wait and panic ("repeated read on failed
-// websocket connection"). A deadline timeout is therefore returned as a
-// session error, which the redial path re-observes as a reconnect; a cancelled
-// context returns ctx.Err() instead, so a clean shutdown is not a fault.
+// The deadline is the session's negotiated liveness once SetReadDeadline has set
+// one — two heartbeat intervals (gatewayLiveness) — and the readPoll fallback
+// before that, which is what bounds the HELLO handshake. It is a single read and
+// deliberately not a retry loop: gorilla/websocket marks the connection corrupt
+// after ANY read error, so re-reading after a deadline timeout would spin with no
+// wait and panic ("repeated read on failed websocket connection"). A deadline
+// timeout is therefore returned as a session error, which the redial path
+// re-observes as a reconnect; a cancelled context returns ctx.Err() instead, so a
+// clean shutdown is not a fault.
 func (g *gorillaConn) ReadMessage(ctx context.Context) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if err := g.conn.SetReadDeadline(time.Now().Add(g.poll())); err != nil {
+	deadline := g.deadline()
+	if err := g.conn.SetReadDeadline(time.Now().Add(deadline)); err != nil {
 		return nil, err
 	}
 	_, data, err := g.conn.ReadMessage()
@@ -162,14 +192,32 @@ func (g *gorillaConn) ReadMessage(ctx context.Context) ([]byte, error) {
 		}
 		var netErr net.Error
 		if errors.As(err, &netErr) && netErr.Timeout() {
-			return nil, fmt.Errorf("discord gateway: read timeout after %s: %w", g.poll(), err)
+			return nil, fmt.Errorf("discord gateway: read timeout after %s: %w", deadline, err)
 		}
 		return nil, err
 	}
 	return data, nil
 }
 
-// poll is the read deadline for a single read.
+// SetReadDeadline records the liveness deadline that subsequent reads block for.
+// The session calls it once HELLO has named the heartbeat interval.
+func (g *gorillaConn) SetReadDeadline(d time.Duration) error {
+	g.liveness = d
+	return nil
+}
+
+// deadline is the read deadline for a single read: the negotiated liveness once
+// the session has set one, else the fallback poll.
+func (g *gorillaConn) deadline() time.Duration {
+	if g.liveness > 0 {
+		return g.liveness
+	}
+	return g.poll()
+}
+
+// poll is the fallback read deadline for a single read. It bounds the handshake
+// (before an interval is known) and is the floor for an established session's
+// liveness (gatewayLiveness); it is not itself a liveness deadline.
 func (g *gorillaConn) poll() time.Duration {
 	if g.readPoll > 0 {
 		return g.readPoll
@@ -361,6 +409,27 @@ func (c *Connector) gatewaySession(ctx context.Context, deps connector.Deps, see
 	if interval <= 0 {
 		interval = 45 * time.Second
 	}
+
+	// The heartbeat interval is the protocol's own liveness signal, so it — not
+	// the read poll — sizes how long a read may block once the handshake is
+	// done. A real gateway is silent between beats, so the deadline must span
+	// intervals; sizing it from the negotiated interval is the whole point.
+	_ = conn.SetReadDeadline(gatewayLiveness(interval))
+
+	// Close the socket when the context is done. Liveness is now tens of seconds
+	// rather than gatewayReadPoll, so a blocked read would otherwise hold Stop
+	// for up to two heartbeat intervals; closing unblocks it immediately, and
+	// gorillaConn.ReadMessage maps that to ctx.Err(), so a clean shutdown is not
+	// reported as a fault.
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = conn.Close()
+		case <-stop:
+		}
+	}()
 
 	hbCtx, hbCancel := context.WithCancel(ctx)
 	var hbWG sync.WaitGroup
