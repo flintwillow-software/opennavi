@@ -96,7 +96,7 @@ type Queue struct {
 	// call site has to know about it. Deliberately not a field on Thought:
 	// never persisted, never editable, not clone or serializer state.
 	// Guarded by q.mu.
-	ranks map[string]Rank
+	ranks map[string]rank
 
 	// unconsumedInput marks running conversations that received input during
 	// their turn (ADR 0050 decision 5). It is deliberately in-memory only: the
@@ -216,7 +216,7 @@ func NewQueue(cfg Config, store Store) (*Queue, error) {
 		dirtyIDs:        make(map[string]*Thought),
 		unconsumedInput: make(map[string]bool),
 		preemptClaims:   make(map[string]string),
-		ranks:           make(map[string]Rank),
+		ranks:           make(map[string]rank),
 	}
 	if err := q.recover(); err != nil {
 		return nil, err
@@ -278,7 +278,7 @@ func (q *Queue) Recover() {
 	q.reconcileOnce()
 }
 
-// Rank is a thought's derived scheduling rank (NAVI-708, ADR 0055). It is
+// rank is a thought's derived scheduling rank (NAVI-708, ADR 0055). It is
 // computed by the queue from the locked snapshot and is deliberately NOT a
 // field on Thought: a rank is never persisted and never editable, and keeping
 // it off the struct makes that structural rather than a discipline (Thought
@@ -287,7 +287,7 @@ func (q *Queue) Recover() {
 // The order is urgency, then the chain bonus, then arrival, then id. id is
 // last and is unique, so the order is total and sort.Slice's outcome does not
 // depend on the input permutation.
-type Rank struct {
+type rank struct {
 	urgency    int       // the thought's declared urgency (EffectivePriority)
 	chainBonus int       // 0 = half-done chain, 1 = fresh peer (ADR 0055 decision 2)
 	arrival    time.Time // the thought's already-stamped CreatedAt
@@ -295,7 +295,7 @@ type Rank struct {
 }
 
 // less reports whether r sorts before o.
-func (r Rank) less(o Rank) bool {
+func (r rank) less(o rank) bool {
 	if r.urgency != o.urgency {
 		return r.urgency < o.urgency
 	}
@@ -350,13 +350,13 @@ func (q *Queue) rebalanceLocked() {
 	}
 
 	// A fresh map each time, so ids that left pending do not accumulate.
-	ranks := make(map[string]Rank, len(q.pending))
+	ranks := make(map[string]rank, len(q.pending))
 	for _, t := range q.pending {
 		bonus := 1
 		if live[lineageRoot(t)] > 0 {
 			bonus = 0
 		}
-		ranks[t.ID] = Rank{
+		ranks[t.ID] = rank{
 			urgency:    t.EffectivePriority(),
 			chainBonus: bonus,
 			arrival:    t.CreatedAt,
@@ -385,19 +385,7 @@ func (q *Queue) sortPending() {
 	q.rebalanceLocked()
 	sort.Slice(q.pending, func(i, j int) bool {
 		a, b := q.pending[i], q.pending[j]
-		ra, oka := q.ranks[a.ID]
-		rb, okb := q.ranks[b.ID]
-		if !oka || !okb {
-			// An id the rank map does not know: fall back to the
-			// pre-0055 order so a missing rank degrades instead of
-			// panicking. rebalanceLocked above makes this unreachable
-			// in practice.
-			if pa, pb := a.EffectivePriority(), b.EffectivePriority(); pa != pb {
-				return pa < pb
-			}
-			return a.CreatedAt.Before(b.CreatedAt)
-		}
-		return ra.less(rb)
+		return q.ranks[a.ID].less(q.ranks[b.ID])
 	})
 }
 

@@ -150,12 +150,12 @@ func TestRebalanceLockedIsIdempotent(t *testing.T) {
 
 	q.mu.Lock()
 	q.rebalanceLocked()
-	first := make(map[string]Rank, len(q.ranks))
+	first := make(map[string]rank, len(q.ranks))
 	for k, v := range q.ranks {
 		first[k] = v
 	}
 	q.rebalanceLocked()
-	second := make(map[string]Rank, len(q.ranks))
+	second := make(map[string]rank, len(q.ranks))
 	for k, v := range q.ranks {
 		second[k] = v
 	}
@@ -330,13 +330,13 @@ func TestRebalanceUnderConcurrentEnqueues(t *testing.T) {
 		pendingIDs = append(pendingIDs, tk.ID)
 		prios[tk.ID] = tk.Priority
 	}
-	live := make(map[string]Rank, len(q.ranks))
+	live := make(map[string]rank, len(q.ranks))
 	for k, v := range q.ranks {
 		live[k] = v
 	}
 	got := len(q.ranks)
 	q.rebalanceLocked()
-	want := make(map[string]Rank, len(q.ranks))
+	want := make(map[string]rank, len(q.ranks))
 	for k, v := range q.ranks {
 		want[k] = v
 	}
