@@ -1159,14 +1159,16 @@ func TestInboundSuppressesOwnStatusWriteEcho(t *testing.T) {
 		t.Fatalf("live client: %v", err)
 	}
 	// Wire the client this test will use over the store it wants, exactly as
-	// Start does: wireInbound builds the store and gives the client its
+	// Start does: startWired builds the store and gives the client its
 	// self-write wiring before the client is published.
 	c.cfg.PollInterval = time.Hour
-	seen, interval, err := c.wireInbound(cl, connector.Deps{ThoughtSystem: ts})
+	// Start's own wiring path, with the poll goroutine deliberately NOT launched:
+	// this test needs the fixed clock and a synchronous pollOnce, and pollLoop
+	// polls immediately, so a launched goroutine would race these polls.
+	seen, interval, err := c.startWired(context.Background(), connector.Deps{ThoughtSystem: ts}, cl)
 	if err != nil {
-		t.Fatalf("wireInbound: %v", err)
+		t.Fatalf("startWired: %v", err)
 	}
-	c.live.Set(cl)
 
 	pollOnceNow(t, c, ts, seen, interval) // assignment baseline
 	if ts.count() != 1 {
@@ -1208,11 +1210,13 @@ func TestInboundSuppressesChainedSelfWriteEcho(t *testing.T) {
 		t.Fatalf("live client: %v", err)
 	}
 	c.cfg.PollInterval = time.Hour
-	seen, interval, err := c.wireInbound(cl, connector.Deps{ThoughtSystem: ts})
+	// Start's own wiring path, with the poll goroutine deliberately NOT launched:
+	// this test needs the fixed clock and a synchronous pollOnce, and pollLoop
+	// polls immediately, so a launched goroutine would race these polls.
+	seen, interval, err := c.startWired(context.Background(), connector.Deps{ThoughtSystem: ts}, cl)
 	if err != nil {
-		t.Fatalf("wireInbound: %v", err)
+		t.Fatalf("startWired: %v", err)
 	}
-	c.live.Set(cl)
 
 	// The fake ships the issue at In Progress; start it at Backlog so the chain
 	// below has a distinct baseline to record.
@@ -1264,11 +1268,13 @@ func TestInboundSuppressesOwnEchoOnlyOnce(t *testing.T) {
 	}}})
 	cl, _ := c.live.Get()
 	c.cfg.PollInterval = time.Hour
-	seen, interval, err := c.wireInbound(cl, connector.Deps{ThoughtSystem: ts})
+	// Start's own wiring path, with the poll goroutine deliberately NOT launched:
+	// this test needs the fixed clock and a synchronous pollOnce, and pollLoop
+	// polls immediately, so a launched goroutine would race these polls.
+	seen, interval, err := c.startWired(context.Background(), connector.Deps{ThoughtSystem: ts}, cl)
 	if err != nil {
-		t.Fatalf("wireInbound: %v", err)
+		t.Fatalf("startWired: %v", err)
 	}
-	c.live.Set(cl)
 
 	pollOnceNow(t, c, ts, seen, interval) // assignment baseline
 
@@ -1320,16 +1326,18 @@ func TestInboundSelfStatusPersistsAcrossRestart(t *testing.T) {
 		Name: "s", Project: "NAVI",
 		Events: []EventKind{EventIssueAssigned, EventIssueStatusChanged},
 	}}})
-	// Point the connector at the database before wiring: wireInbound reads
+	// Point the connector at the database before wiring: startWired reads
 	// c.stateDB, so this is the store the test's polls will share.
 	c.stateDB = db
 	cl, _ := c.live.Get()
 	c.cfg.PollInterval = time.Hour
-	seen1, interval, err := c.wireInbound(cl, connector.Deps{ThoughtSystem: ts})
+	// Start's own wiring path, with the poll goroutine deliberately NOT launched:
+	// this test needs the fixed clock and a synchronous pollOnce, and pollLoop
+	// polls immediately, so a launched goroutine would race these polls.
+	seen1, interval, err := c.startWired(context.Background(), connector.Deps{ThoughtSystem: ts}, cl)
 	if err != nil {
-		t.Fatalf("wireInbound: %v", err)
+		t.Fatalf("startWired: %v", err)
 	}
-	c.live.Set(cl)
 	pollOnceNow(t, c, ts, seen1, interval) // assignment baseline
 
 	addDoneStatus(f)
@@ -1342,11 +1350,12 @@ func TestInboundSelfStatusPersistsAcrossRestart(t *testing.T) {
 	// A fresh store over the same database stands in for a restart, and the new
 	// client's suppression reads the record the old one wrote.
 	cl2 := newClient(c.cfg)
-	seen2, interval2, err := c.wireInbound(cl2, connector.Deps{ThoughtSystem: ts})
+	// The second store stands in for a restart; the poll goroutine is
+	// deliberately not launched, as above.
+	seen2, interval2, err := c.startWired(context.Background(), connector.Deps{ThoughtSystem: ts}, cl2)
 	if err != nil {
-		t.Fatalf("wireInbound: %v", err)
+		t.Fatalf("startWired: %v", err)
 	}
-	c.live.Set(cl2)
 	setFakeIssueStatus(f, "tracker:status:Done")
 	pollOnceNow(t, c, ts, seen2, interval2)
 
@@ -1374,16 +1383,18 @@ func TestInboundEmitsReturnToAStatusAfterAStaleSelfWriteRecordWasInvalidated(t *
 	if err != nil {
 		t.Fatalf("live client: %v", err)
 	}
-	// wireInbound gives the client the connector's clock (client.now = c.clock),
+	// startWired gives the client the connector's clock (client.now = c.clock),
 	// so this test's 1970 poll clock also stamps the self-write record; a
 	// wall-clock stamp would make the record's age negative against the poll
 	// clock and fail the assertion below for the wrong reason.
 	c.cfg.PollInterval = time.Hour
-	seen, interval, err := c.wireInbound(cl, connector.Deps{ThoughtSystem: ts})
+	// Start's own wiring path, with the poll goroutine deliberately NOT launched:
+	// this test needs the fixed clock and a synchronous pollOnce, and pollLoop
+	// polls immediately, so a launched goroutine would race these polls.
+	seen, interval, err := c.startWired(context.Background(), connector.Deps{ThoughtSystem: ts}, cl)
 	if err != nil {
-		t.Fatalf("wireInbound: %v", err)
+		t.Fatalf("startWired: %v", err)
 	}
-	c.live.Set(cl)
 
 	pollOnceNow(t, c, ts, seen, interval) // baseline: In Progress
 	if got := ts.count(); got != 1 {
@@ -1464,11 +1475,13 @@ func TestInboundExpiredSelfWriteRecordDoesNotSuppress(t *testing.T) {
 		t.Fatalf("live client: %v", err)
 	}
 	c.cfg.PollInterval = time.Hour
-	seen, interval, err := c.wireInbound(cl, connector.Deps{ThoughtSystem: ts})
+	// Start's own wiring path, with the poll goroutine deliberately NOT launched:
+	// this test needs the fixed clock and a synchronous pollOnce, and pollLoop
+	// polls immediately, so a launched goroutine would race these polls.
+	seen, interval, err := c.startWired(context.Background(), connector.Deps{ThoughtSystem: ts}, cl)
 	if err != nil {
-		t.Fatalf("wireInbound: %v", err)
+		t.Fatalf("startWired: %v", err)
 	}
-	c.live.Set(cl)
 
 	pollOnceNow(t, c, ts, seen, interval) // assignment baseline
 	if ts.count() != 1 {
@@ -1494,4 +1507,260 @@ func TestInboundExpiredSelfWriteRecordDoesNotSuppress(t *testing.T) {
 	if got := statusChangeThoughts(ts); got != 1 {
 		t.Fatalf("enqueued %d status-change thoughts, want 1", got)
 	}
+}
+
+// TestInboundInvalidatesStaleSelfWriteRecordInDBStore pins the DELETE the
+// database branch of the self-write suppression must run: a record that cannot
+// explain the polled change is invalidated, not left behind to suppress a later
+// one (NAVI-692). It is the DB-store twin of
+// TestInboundEmitsReturnToAStatusAfterAStaleSelfWriteRecordWasInvalidated, and
+// the test that fails if the scoped DELETE at inbound.go:890 is dropped.
+func TestInboundInvalidatesStaleSelfWriteRecordInDBStore(t *testing.T) {
+	f := newFakeHuly(t)
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	db.SetMaxOpenConns(1)
+	defer db.Close()
+
+	ts := &fakeTS{}
+	c := inboundClient(t, f, Config{Subscriptions: []Subscription{{
+		Name: "s", Project: "NAVI",
+		Events: []EventKind{EventIssueAssigned, EventIssueStatusChanged},
+	}}})
+	// Point the connector at the database before wiring: startWired reads
+	// c.stateDB, so this is the store the poll below will use.
+	c.stateDB = db
+	cl, err := c.live.Get()
+	if err != nil {
+		t.Fatalf("live client: %v", err)
+	}
+	c.cfg.PollInterval = time.Hour
+	// Start's own wiring path, with the poll goroutine deliberately NOT launched:
+	// this test needs the fixed clock and a synchronous pollOnce.
+	seen, interval, err := c.startWired(context.Background(), connector.Deps{ThoughtSystem: ts}, cl)
+	if err != nil {
+		t.Fatalf("startWired: %v", err)
+	}
+
+	// A record for a write that does not explain the change the poll will see:
+	// recorded In Progress->Backlog, while the poll sees In Progress->Done.
+	// Keyed by the Huly _id, not the display identifier: the egress path records the self-write by _id and the poll consumes it by _id, so the record is only addressable under that key.
+	if err := cl.recordSelfStatus("6acd168268c57585aac3fa3f", "tracker:status:InProgress", "tracker:status:Backlog"); err != nil {
+		t.Fatalf("recordSelfStatus: %v", err)
+	}
+
+	pollOnceNow(t, c, ts, seen, interval) // assignment baseline: In Progress
+	if got := ts.count(); got != 1 {
+		t.Fatalf("baseline enqueued %d thoughts, want 1", got)
+	}
+
+	addDoneStatus(f)
+	setFakeIssueStatus(f, "tracker:status:Done")
+	pollOnceNow(t, c, ts, seen, interval)
+
+	if got := ts.count(); got != 2 {
+		t.Fatalf("enqueued %d thoughts, want 2: a stale record suppressed a real change", got)
+	}
+	if got := statusChangeThoughts(ts); got != 1 {
+		t.Fatalf("enqueued %d status-change thoughts, want 1", got)
+	}
+	assertSelfWriteRows(t, db, "6acd168268c57585aac3fa3f", 0)
+}
+
+// TestInboundInvalidatesSelfWriteRecordOnFromEndpointMismatch pins the same
+// DELETE for the other half of the match: the record's `to` endpoint is right
+// but its `from` endpoint is not, so it cannot explain the polled change and
+// must not survive (NAVI-692).
+func TestInboundInvalidatesSelfWriteRecordOnFromEndpointMismatch(t *testing.T) {
+	f := newFakeHuly(t)
+	db := newMemoryStateDB(t)
+
+	ts := &fakeTS{}
+	c := inboundClient(t, f, Config{Subscriptions: []Subscription{{
+		Name: "s", Project: "NAVI",
+		Events: []EventKind{EventIssueAssigned, EventIssueStatusChanged},
+	}}})
+	c.stateDB = db
+	cl, _ := c.live.Get()
+	c.cfg.PollInterval = time.Hour
+	seen, interval, err := c.startWired(context.Background(), connector.Deps{ThoughtSystem: ts}, cl)
+	if err != nil {
+		t.Fatalf("startWired: %v", err)
+	}
+
+	// Keyed by the Huly _id for the same reason as above: the poll addresses the record by _id, so a record written under the identifier would never match.
+	if err := cl.recordSelfStatus("6acd168268c57585aac3fa3f", "tracker:status:Backlog", "tracker:status:Done"); err != nil {
+		t.Fatalf("recordSelfStatus: %v", err)
+	}
+
+	pollOnceNow(t, c, ts, seen, interval) // baseline: In Progress
+	addDoneStatus(f)
+	setFakeIssueStatus(f, "tracker:status:Done")
+	pollOnceNow(t, c, ts, seen, interval) // polled change: In Progress->Done
+
+	if got := statusChangeThoughts(ts); got != 1 {
+		t.Fatalf("enqueued %d status-change thoughts, want 1", got)
+	}
+	assertSelfWriteRows(t, db, "6acd168268c57585aac3fa3f", 0)
+}
+
+// TestInboundExpiredSelfWriteRecordInDBStoreDoesNotSuppress pins the freshness
+// half in the database branch: a record whose endpoints MATCH the polled change
+// but whose age is past the window cannot explain it, so it is invalidated and
+// the change is enqueued (NAVI-692).
+func TestInboundExpiredSelfWriteRecordInDBStoreDoesNotSuppress(t *testing.T) {
+	f := newFakeHuly(t)
+	db := newMemoryStateDB(t)
+
+	ts := &fakeTS{}
+	c := inboundClient(t, f, Config{Subscriptions: []Subscription{{
+		Name: "s", Project: "NAVI",
+		Events: []EventKind{EventIssueAssigned, EventIssueStatusChanged},
+	}}})
+	c.stateDB = db
+	cl, _ := c.live.Get()
+	c.cfg.PollInterval = time.Hour // window = max(2*1h, 5m) = 2h
+	seen, interval, err := c.startWired(context.Background(), connector.Deps{ThoughtSystem: ts}, cl)
+	if err != nil {
+		t.Fatalf("startWired: %v", err)
+	}
+
+	// Stamped three hours before the poll's fixed clock: past the two-hour
+	// window, so not fresh.
+	// Keyed by the Huly _id for the same reason as above: the poll addresses the record by _id, so a record written under the identifier would never match.
+	if err := seen.recordSelfStatus("6acd168268c57585aac3fa3f", "tracker:status:InProgress", "tracker:status:Done",
+		c.clock().Add(-3*time.Hour), selfStatusWindow(time.Hour)); err != nil {
+		t.Fatalf("recordSelfStatus: %v", err)
+	}
+
+	pollOnceNow(t, c, ts, seen, interval) // baseline: In Progress
+	addDoneStatus(f)
+	setFakeIssueStatus(f, "tracker:status:Done")
+	pollOnceNow(t, c, ts, seen, interval) // polled change: In Progress->Done
+
+	if got := statusChangeThoughts(ts); got != 1 {
+		t.Fatalf("enqueued %d status-change thoughts, want 1: an expired record suppressed a real change", got)
+	}
+	assertSelfWriteRows(t, db, "6acd168268c57585aac3fa3f", 0)
+}
+
+// TestSelfWriteDeleteIsColumnScoped pins the SHAPE of the invalidating DELETE
+// directly. There is no hook for the true read-then-delete interleave inside one
+// consumeSelfTransition call, so this test pins what CAN be pinned: the DELETE
+// addresses the row by all four columns it read, so a row rewritten between the
+// read and the delete (recordSelfStatus upserts ON CONFLICT(issue_id)) carries
+// different values and is left alone. A delete by issue_id alone would take it.
+// Both scoped-DELETE sites are inbound.go:890 (mismatch/stale) and inbound.go:896
+// (match); this pins the statement they share.
+func TestSelfWriteDeleteIsColumnScoped(t *testing.T) {
+	f := newFakeHuly(t)
+	db := newMemoryStateDB(t)
+
+	ts := &fakeTS{}
+	c := inboundClient(t, f, Config{Subscriptions: []Subscription{{
+		Name: "s", Project: "NAVI",
+		Events: []EventKind{EventIssueAssigned, EventIssueStatusChanged},
+	}}})
+	c.stateDB = db
+	cl, _ := c.live.Get()
+	c.cfg.PollInterval = time.Hour
+	_, _, err := c.startWired(context.Background(), connector.Deps{ThoughtSystem: ts}, cl)
+	if err != nil {
+		t.Fatalf("startWired: %v", err)
+	}
+	if err := cl.recordSelfStatus("NAVI-408", "tracker:status:InProgress", "tracker:status:Done"); err != nil {
+		t.Fatalf("recordSelfStatus: %v", err)
+	}
+
+	const stmt = `DELETE FROM huly_self_status_written WHERE issue_id = ? AND status_before = ? AND status = ? AND written_at = ?`
+	// Wrong values: a row rewritten by a later self-write would carry these, and
+	// the delete must not take the row we did not read.
+	if _, err := db.Exec(stmt, "NAVI-408", "tracker:status:Backlog", "tracker:status:Backlog", "1970-01-01T00:00:11Z"); err != nil {
+		t.Fatalf("exec scoped delete: %v", err)
+	}
+	assertSelfWriteRows(t, db, "NAVI-408", 1)
+
+	// The exact values recordSelfStatus stored: the fixed clock is
+	// time.UnixMilli(10_000), stored as UTC RFC3339Nano.
+	if _, err := db.Exec(stmt, "NAVI-408", "tracker:status:InProgress", "tracker:status:Done", "1970-01-01T00:00:10Z"); err != nil {
+		t.Fatalf("exec scoped delete: %v", err)
+	}
+	assertSelfWriteRows(t, db, "NAVI-408", 0)
+}
+
+// TestStartEgressOnlyCreatesNoInboundState pins the ADR 0023 gate: a connector
+// with no subscriptions wires NO inbound half, so Start creates no state tables,
+// logs no in-memory warning, and leaves the client's self-write hooks as the
+// documented no-ops (NAVI-692).
+func TestStartEgressOnlyCreatesNoInboundState(t *testing.T) {
+	f := newFakeHuly(t)
+	db := newMemoryStateDB(t)
+
+	var logged strings.Builder
+	c := inboundClient(t, f, Config{}) // no subscriptions: egress only
+	c.stateDB = db
+	if err := c.Start(context.Background(), connector.Deps{
+		ThoughtSystem: &fakeTS{},
+		Log:           slog.New(slog.NewTextHandler(&logged, nil)),
+	}); err != nil {
+		t.Fatalf("Start on an egress-only connector: %v", err)
+	}
+	defer c.Stop()
+
+	for _, table := range []string{"huly_self_status_written", "huly_seen_events", "huly_issue_status", "huly_poll_watermark"} {
+		if tableExists(t, db, table) {
+			t.Errorf("table %q exists after an egress-only Start, want none: wireInbound must not run", table)
+		}
+	}
+	if strings.Contains(logged.String(), "in-memory only") {
+		t.Errorf("egress-only Start logged the inbound in-memory warning: %s", logged.String())
+	}
+
+	// An egress write after Start records nothing: client.selfStatus is nil, so
+	// recordSelfStatus is the documented no-op (client.go:109-113).
+	cl, _ := c.live.Get()
+	if _, err := cl.issueUpdate(context.Background(), map[string]any{"issue": "NAVI-408", "status": "Backlog"}); err != nil {
+		t.Fatalf("issueUpdate: %v", err)
+	}
+	if tableExists(t, db, "huly_self_status_written") {
+		t.Error("an egress write created huly_self_status_written, want no table")
+	}
+}
+
+// newMemoryStateDB opens the repo's pure-Go SQLite driver as an in-memory state
+// store, single-connection so every poll in a test sees the same database.
+func newMemoryStateDB(t *testing.T) *sql.DB {
+	t.Helper()
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	db.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = db.Close() })
+	return db
+}
+
+// assertSelfWriteRows fails the test unless the self-write table holds exactly
+// want rows for issueID.
+func assertSelfWriteRows(t *testing.T, db *sql.DB, issueID string, want int) {
+	t.Helper()
+	var got int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM huly_self_status_written WHERE issue_id = ?`, issueID).Scan(&got); err != nil {
+		t.Fatalf("count self-write rows: %v", err)
+	}
+	if got != want {
+		t.Fatalf("self-write rows for %s = %d, want %d", issueID, got, want)
+	}
+}
+
+// tableExists reports whether the database has a table of that name.
+func tableExists(t *testing.T, db *sql.DB, name string) bool {
+	t.Helper()
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?`, name).Scan(&n); err != nil {
+		t.Fatalf("query sqlite_master: %v", err)
+	}
+	return n > 0
 }

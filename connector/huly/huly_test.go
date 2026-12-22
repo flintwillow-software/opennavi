@@ -869,3 +869,25 @@ func TestIssueCreateRefusesAnUnknownProject(t *testing.T) {
 		t.Errorf("posted %d transactions for an unknown project, want 0", len(f.txs))
 	}
 }
+
+// TestIssueUpdateRefusesNoOpStatusUpdate pins the guard's status half: naming
+// the issue's current status changes nothing, so the update is refused rather
+// than posted as a transaction with an empty operations set (NAVI-692). The
+// pre-existing guard already refuses the arg-less case; refusing the
+// status-no-op is the same rule applied consistently.
+func TestIssueUpdateRefusesNoOpStatusUpdate(t *testing.T) {
+	f := newFakeHuly(t)
+	_, live := connectFake(t, f, map[string]string{"HULY_TOKEN": "t"})
+	client, _ := live.Get()
+	// The fake's seeded status is tracker:status:InProgress, whose NAME is
+	// "In Progress", so this resolves to curStatus and falls through to the
+	// len(set) == 0 guard. (If a name lookup is refused, use the raw id.)
+	if _, err := client.issueUpdate(context.Background(), map[string]any{"issue": "NAVI-408", "status": "In Progress"}); err == nil {
+		t.Fatal("a status-only update naming the current status succeeded, want a refusal")
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.txs) != 0 {
+		t.Errorf("posted %d transactions for a no-op, want 0", len(f.txs))
+	}
+}

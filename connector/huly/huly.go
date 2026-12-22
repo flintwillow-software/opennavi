@@ -133,23 +133,39 @@ func (c *Connector) Start(ctx context.Context, deps connector.Deps) error {
 	if err := client.connect(ctx); err != nil && deps.Log != nil {
 		deps.Log.Warn("huly connector could not connect; its egress tools will retry", "err", err)
 	}
-	// The inbound half is wired only when a subscription declares one (ADR
-	// 0023). An egress-only connector creates no state tables, emits no
-	// in-memory-dedupe warning, cannot fail Start on wiring, and leaves
-	// client.selfStatus nil so recordSelfStatus/observedStatus/
-	// consumeSelfTransition are the documented no-ops — no self-write rows
-	// accumulate for a poll that does not exist (NAVI-692).
+	// startWired is the wiring path Start itself runs, so a test can drive the
+	// real wiring without launching the poll goroutine.
+	seen, interval, err := c.startWired(ctx, deps, client)
+	if err != nil {
+		return err
+	}
+	return c.startInbound(ctx, deps, seen, interval)
+}
+
+// startWired builds the inbound seen store and wires it, and the self-write
+// suppression window and clocks, onto the client, then publishes the client. It
+// runs BEFORE the publish, so the published client is never mutated and a
+// wiring failure publishes nothing. The inbound half is wired only when a
+// subscription declares one (ADR 0023): an egress-only connector wires nothing
+// — no state tables, no in-memory-dedupe warning, no failure on wiring — and
+// leaves client.selfStatus nil, so recordSelfStatus/observedStatus/
+// consumeSelfTransition are the documented no-ops and no self-write rows
+// accumulate for a poll that does not exist (NAVI-692). Start calls this and
+// then starts the poll loop; the split exists so a test can run the connector's
+// own wiring (the six self-write tests need a fixed clock and a synchronous
+// pollOnce, which a launched pollLoop would race).
+func (c *Connector) startWired(ctx context.Context, deps connector.Deps, client *Client) (*seenStore, time.Duration, error) {
 	var seen *seenStore
 	var interval time.Duration
 	if len(c.cfg.Subscriptions) > 0 {
 		var err error
 		seen, interval, err = c.wireInbound(client, deps)
 		if err != nil {
-			return err
+			return nil, 0, err
 		}
 	}
 	c.live.Set(client)
-	return c.startInbound(ctx, deps, seen, interval)
+	return seen, interval, nil
 }
 
 // Stop releases the client, so a call after Stop fails the same way a call
