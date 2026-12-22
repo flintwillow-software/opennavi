@@ -1,0 +1,903 @@
+package discord
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	_ "modernc.org/sqlite" // the repo's pure-Go SQLite driver, for the persisted seen-set test
+
+	"github.com/flintwillow-software/opennavi/connector"
+	"github.com/flintwillow-software/opennavi/thought"
+)
+
+// ── fakes ───────────────────────────────────────────────────────────────
+// fakeTS is a thought.ThoughtSystem that records what is enqueued. It is
+// mutex-guarded because the gateway loop runs in a goroutine.
+type fakeTS struct {
+	mu       sync.Mutex
+	queued   []*thought.Thought
+	attempts map[string]int // enqueue attempts per thought id
+	failFor  map[string]int // outstanding forced failures per thought id
+}
+
+// errFakeEnqueue is the error a forced enqueue failure returns. It is not a
+// duplicate, so the caller must treat the event as unhandled.
+var errFakeEnqueue = errors.New("fake thought system: enqueue refused")
+
+func (f *fakeTS) Enqueue(t *thought.Thought) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.attempts == nil {
+		f.attempts = make(map[string]int)
+	}
+	f.attempts[t.ID]++
+	if n := f.failFor[t.ID]; n > 0 {
+		f.failFor[t.ID] = n - 1
+		return errFakeEnqueue
+	}
+	f.queued = append(f.queued, t)
+	return nil
+}
+
+// failNextEnqueue makes the next n enqueues of id fail.
+func (f *fakeTS) failNextEnqueue(id string, n int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failFor == nil {
+		f.failFor = make(map[string]int)
+	}
+	f.failFor[id] = n
+}
+
+// enqueueAttempts reports how many times id has been offered to Enqueue,
+// whether or not the enqueue succeeded.
+func (f *fakeTS) enqueueAttempts(id string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.attempts[id]
+}
+func (f *fakeTS) RouteMessage(id, text string) error     { return nil }
+func (f *fakeTS) Pause(id string) error                  { return nil }
+func (f *fakeTS) Resume(id string) error                 { return nil }
+func (f *fakeTS) Cancel(id string) error                 { return nil }
+func (f *fakeTS) BumpPriority(id string, prio int) error { return nil }
+func (f *fakeTS) Retry(id string) error                  { return nil }
+func (f *fakeTS) Complete(id, result string) error       { return nil }
+func (f *fakeTS) Fail(id, detail string) error           { return nil }
+func (f *fakeTS) GetThought(id string) (*thought.Thought, error) {
+	return nil, thought.ErrThoughtNotFound
+}
+func (f *fakeTS) GetThoughts() []*thought.Thought {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]*thought.Thought(nil), f.queued...)
+}
+func (f *fakeTS) OnEvent(fn func(thought.Event)) {}
+
+func (f *fakeTS) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.queued)
+}
+
+func (f *fakeTS) first() *thought.Thought {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.queued) == 0 {
+		return nil
+	}
+	return f.queued[0]
+}
+
+// fakeGateway is a scripted gatewayConn behind gateway.go's socket seam. It
+// yields the frames of a gateway handshake and then blocks in ReadMessage
+// until the context is done or Close is called, which is the contract the
+// seam documents (and what makes stopGateway interrupt a blocked read).
+type fakeGateway struct {
+	mu       sync.Mutex
+	frames   [][]byte
+	sent     []map[string]any
+	closes   int
+	closed   chan struct{}
+	closeOne sync.Once
+
+	// readDeadline records the liveness the session negotiated. The scripted fake
+	// has no real socket, so nothing enforces it.
+	readDeadline time.Duration
+	// deliveredAt records the hand-out time of each scripted frame, keyed by
+	// its exact bytes, so a test can measure the client's reaction from the
+	// moment a frame actually reached the session — not from the moment the
+	// test happened to look.
+	deliveredAt []deliveredFrame
+}
+
+func newFakeGateway(frames ...string) *fakeGateway {
+	f := &fakeGateway{closed: make(chan struct{})}
+	for _, s := range frames {
+		f.frames = append(f.frames, []byte(s))
+	}
+	return f
+}
+
+func (f *fakeGateway) ReadMessage(ctx context.Context) ([]byte, error) {
+	f.mu.Lock()
+	if len(f.frames) > 0 {
+		next := f.frames[0]
+		f.frames = f.frames[1:]
+		// Record under the SAME lock as the hand-out, so the timestamp is the
+		// delivery, not a later observation of it.
+		f.deliveredAt = append(f.deliveredAt, deliveredFrame{frame: next, at: time.Now()})
+		f.mu.Unlock()
+		return next, nil
+	}
+	f.mu.Unlock()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-f.closed:
+		return nil, io.EOF
+	}
+}
+
+func (f *fakeGateway) WriteMessage(ctx context.Context, data []byte) error {
+	var v map[string]any
+	if err := json.Unmarshal(data, &v); err != nil {
+		return fmt.Errorf("fake gateway: undecodable frame %q: %w", data, err)
+	}
+	f.mu.Lock()
+	f.sent = append(f.sent, v)
+	f.mu.Unlock()
+	return nil
+}
+
+// SetReadDeadline records the session's negotiated liveness deadline.
+func (f *fakeGateway) SetReadDeadline(d time.Duration) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.readDeadline = d
+	return nil
+}
+
+func (f *fakeGateway) Close() error {
+	f.mu.Lock()
+	f.closes++
+	f.mu.Unlock()
+	f.closeOne.Do(func() { close(f.closed) })
+	return nil
+}
+
+// closedOnce reports whether Close has been called.
+func (f *fakeGateway) closedOnce() bool {
+	select {
+	case <-f.closed:
+		return true
+	default:
+		return false
+	}
+}
+
+// dialer returns the seam's dialer, handing out this fake.
+func (f *fakeGateway) dialer() gatewayDialer {
+	return func(ctx context.Context, url string) (gatewayConn, error) {
+		return f, nil
+	}
+}
+
+// ── fixtures ────────────────────────────────────────────────────────────
+
+// discordCredConfig is a Config whose credential resolves to a token, so the
+// gateway loop is not inert (a missing credential warns and starts nothing).
+func discordCredConfig() Config {
+	return Config{
+		Credential: "DISCORD_BOT_TOKEN",
+		Env:        func(string) string { return "bot-token" },
+	}
+}
+
+const (
+	frameHello  = `{"op":10,"d":{"heartbeat_interval":250}}`
+	frameReady  = `{"op":0,"t":"READY","d":{"user":{"id":"bot-1"}}}`
+	frameMesg1  = `{"op":0,"t":"MESSAGE_CREATE","d":{"id":"msg-1","channel_id":"c1","guild_id":"g1","content":"hi","author":{"id":"u1","username":"alice","bot":false}}}`
+	frameBotMsg = `{"op":0,"t":"MESSAGE_CREATE","d":{"id":"msg-bot","channel_id":"c1","guild_id":"g1","content":"beep","author":{"id":"b2","username":"helper","bot":true}}}`
+	frameOther  = `{"op":0,"t":"MESSAGE_CREATE","d":{"id":"msg-other","channel_id":"c9","guild_id":"g9","content":"elsewhere","author":{"id":"u2","username":"bob","bot":false}}}`
+)
+
+// frameHelloLong is HELLO with a six-minute heartbeat interval, used ONLY by
+// the server-beat subtest. At the shared frameHello's 250ms the client's own
+// jittered timer fires inside any window a test can measure, which is what
+// made that subtest vacuously pass; at six minutes the only op-1 frame it can
+// see is the answer to the server's beat.
+const frameHelloLong = `{"op":10,"d":{"heartbeat_interval":600000}}`
+
+// roomSubscription declares guild g1 with the message-create kind.
+func roomSubscription() Subscription {
+	return Subscription{Name: "room", Guilds: []string{"g1"}, Events: []EventKind{EventMessageCreate}}
+}
+
+// gatewayTestConnector starts a connector over a scripted gateway with the
+// given subscriptions, and returns the recording thought system.
+func gatewayTestConnector(t *testing.T, gw *fakeGateway, subs ...Subscription) (*Connector, *fakeTS) {
+	t.Helper()
+	cfg := discordCredConfig()
+	cfg.Subscriptions = subs
+	cfg.Gateway = GatewayConfig{Dial: gw.dialer(), BackoffMin: time.Millisecond, BackoffMax: 5 * time.Millisecond}
+	ts := &fakeTS{}
+	c := New(cfg)
+	deps := connector.Deps{Log: discardLogger(), ThoughtSystem: ts}
+	if err := c.Start(context.Background(), deps); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Stop() })
+	return c, ts
+}
+
+// waitFor polls a condition, so the test never depends on a sleep being long
+// enough.
+func waitFor(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if ok() {
+			return
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+// ── the dispatch path ───────────────────────────────────────────────────
+
+func TestDiscordGatewayEnqueuesADeclaredMessage(t *testing.T) {
+	gw := newFakeGateway(frameHello, frameReady, frameMesg1)
+	_, ts := gatewayTestConnector(t, gw, roomSubscription())
+
+	waitFor(t, "one enqueued thought", func() bool { return ts.count() == 1 })
+
+	got := ts.first()
+	if got.ID != "discord-room-msg-1" {
+		t.Errorf("thought id = %q, want %q", got.ID, "discord-room-msg-1")
+	}
+	if got.Status != thought.ThoughtPending {
+		t.Errorf("status = %q, want pending", got.Status)
+	}
+	if got.Priority != connector.DefaultPriority {
+		t.Errorf("priority = %d, want the default %d", got.Priority, connector.DefaultPriority)
+	}
+	if got.Prompt == "" {
+		t.Error("prompt is empty; a spawned thought needs one")
+	}
+	want := map[string]string{
+		"connector":    "discord",
+		"subscription": "room",
+		"event":        "message_create",
+		"guild":        "g1",
+		"channel":      "c1",
+		"event_id":     "msg-1",
+		"author":       "alice",
+	}
+	for k, v := range want {
+		if got.Metadata[k] != v {
+			t.Errorf("metadata[%q] = %q, want %q", k, got.Metadata[k], v)
+		}
+	}
+	// The zero principal selects the connector's own service principal, so
+	// inbound work is attributed to the connector and not laundered into the
+	// navi's service principal (ADR 0021 decision 10).
+	p := got.Metadata["principal"]
+	if !strings.Contains(p, "discord") || !strings.Contains(p, "connector") {
+		t.Errorf("metadata[principal] = %q, want the connector's own principal", p)
+	}
+	if got.Context == "" {
+		t.Error("context is empty; the event's where belongs in it")
+	}
+}
+
+func TestDiscordGatewaySuppressesAReplayedMessage(t *testing.T) {
+	// The same message id twice: the second dispatch is suppressed by the
+	// seen-set, so the queue sees exactly one thought.
+	gw := newFakeGateway(frameHello, frameReady, frameMesg1, frameMesg1)
+	_, ts := gatewayTestConnector(t, gw, roomSubscription())
+
+	waitFor(t, "one enqueued thought", func() bool { return ts.count() == 1 })
+	waitFor(t, "the replay to be read", func() bool { return len(gw.sentFrames()) >= 2 })
+	// Give the loop a moment to have handled the second frame.
+	time.Sleep(50 * time.Millisecond)
+	if n := ts.count(); n != 1 {
+		t.Fatalf("enqueued %d thoughts, want 1 (a replayed id must be suppressed)", n)
+	}
+}
+
+func TestDiscordGatewaySuppressesAReplayedMessageAcrossAStateStore(t *testing.T) {
+	// A REAL restart: the first connector handles msg-1 over a state-store
+	// PATH, is stopped, and a FRESH connector is built over the SAME path. The
+	// redelivered msg-1 must still be suppressed — that is the whole point of
+	// persisting the seen-set (ADR 0023 decision 5), and an in-memory-only
+	// store would fail this test.
+	path := filepath.Join(t.TempDir(), "state.db")
+
+	open := func(what string) *sql.DB {
+		t.Helper()
+		db, err := sql.Open("sqlite", path)
+		if err != nil {
+			t.Fatalf("sql.Open (%s): %v", what, err)
+		}
+		return db
+	}
+	gwConfig := func(gw *fakeGateway) GatewayConfig {
+		return GatewayConfig{Dial: gw.dialer(), BackoffMin: time.Millisecond, BackoffMax: 5 * time.Millisecond}
+	}
+
+	// ── first run: handle msg-1, so the mark is persisted ───────────────
+	db1 := open("first run")
+	gw1 := newFakeGateway(frameHello, frameReady, frameMesg1)
+	cfg1 := discordCredConfig()
+	cfg1.Subscriptions = []Subscription{roomSubscription()}
+	cfg1.Gateway = gwConfig(gw1)
+	c1 := New(cfg1, WithStateStore(db1))
+	ts1 := &fakeTS{}
+	if err := c1.Start(context.Background(), connector.Deps{Log: discardLogger(), ThoughtSystem: ts1}); err != nil {
+		t.Fatalf("Start (first run): %v", err)
+	}
+	waitFor(t, "the first run to enqueue msg-1", func() bool { return ts1.count() == 1 })
+	// The mark is written after the enqueue returns, so poll the store itself
+	// rather than assume the ordering.
+	waitFor(t, "the mark to reach the state store", func() bool {
+		var one int
+		err := db1.QueryRow(`SELECT 1 FROM discord_seen_events WHERE subscription = ? AND event_id = ?`, "room", "msg-1").Scan(&one)
+		return err == nil
+	})
+	if err := c1.Stop(); err != nil {
+		t.Fatalf("Stop (first run): %v", err)
+	}
+	if err := db1.Close(); err != nil {
+		t.Fatalf("Close (first run): %v", err)
+	}
+
+	// ── second run: a FRESH connector over the same path ────────────────
+	db2 := open("second run")
+	defer func() { _ = db2.Close() }()
+	seen2, err := newSeenStore(db2)
+	if err != nil {
+		t.Fatalf("newSeenStore (second run): %v", err)
+	}
+	if !seen2.has("room", "msg-1") {
+		t.Fatal("the fresh store lost the mark; the restart forgot what it had handled")
+	}
+	// The scope is per subscription, so another subscription is unaffected.
+	if seen2.has("other", "msg-1") {
+		t.Fatal("the seen-set is not scoped per subscription")
+	}
+
+	gw2 := newFakeGateway(frameHello, frameReady, frameMesg1)
+	cfg2 := discordCredConfig()
+	cfg2.Subscriptions = []Subscription{roomSubscription()}
+	cfg2.Gateway = gwConfig(gw2)
+	c2 := New(cfg2, WithStateStore(db2))
+	ts2 := &fakeTS{}
+	if err := c2.Start(context.Background(), connector.Deps{Log: discardLogger(), ThoughtSystem: ts2}); err != nil {
+		t.Fatalf("Start (second run): %v", err)
+	}
+	defer func() { _ = c2.Stop() }()
+
+	// The session is established and the redelivery read; the persisted mark
+	// must keep the queue empty.
+	waitFor(t, "the session to be established", func() bool { return len(gw2.sentFrames()) >= 2 })
+	waitFor(t, "the redelivery to be read", func() bool { return len(gw2.sentFrames()) >= 3 })
+	time.Sleep(50 * time.Millisecond)
+	if n := ts2.count(); n != 0 {
+		t.Fatalf("the restarted connector enqueued %d thoughts, want 0 (a persisted mark must survive a restart)", n)
+	}
+}
+func TestDiscordGatewayIgnoresAnUndeclaredMessage(t *testing.T) {
+	// msg-other arrives in a guild/channel the declaration does not reach.
+	gw := newFakeGateway(frameHello, frameReady, frameOther)
+	_, ts := gatewayTestConnector(t, gw, roomSubscription())
+
+	waitFor(t, "the undeclared dispatch to be read", func() bool { return len(gw.sentFrames()) >= 2 })
+	time.Sleep(50 * time.Millisecond)
+	if n := ts.count(); n != 0 {
+		t.Fatalf("enqueued %d thoughts, want 0 (the subscription does not declare g9/c9)", n)
+	}
+}
+
+func TestDiscordGatewayIgnoresBotAuthoredMessages(t *testing.T) {
+	// A bot answering a bot is a loop, so another bot's message is not inbound
+	// work even in a declared channel.
+	gw := newFakeGateway(frameHello, frameReady, frameBotMsg)
+	_, ts := gatewayTestConnector(t, gw, roomSubscription())
+
+	waitFor(t, "the bot message to be read", func() bool { return len(gw.sentFrames()) >= 2 })
+	time.Sleep(50 * time.Millisecond)
+	if n := ts.count(); n != 0 {
+		t.Fatalf("enqueued %d thoughts, want 0 (a bot-authored message is dropped)", n)
+	}
+}
+
+func TestDiscordGatewayStopClosesTheSocket(t *testing.T) {
+	gw := newFakeGateway(frameHello, frameReady)
+	cfg := discordCredConfig()
+	cfg.Subscriptions = []Subscription{roomSubscription()}
+	cfg.Gateway = GatewayConfig{Dial: gw.dialer()}
+	c := New(cfg)
+	deps := connector.Deps{Log: discardLogger(), ThoughtSystem: &fakeTS{}}
+	if err := c.Start(context.Background(), deps); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	// Wait until the session is established, so the loop is blocked in a read
+	// rather than still dialing.
+	waitFor(t, "the session to be established", func() bool { return len(gw.sentFrames()) >= 2 })
+
+	// Stop cancels the loop's context and WAITS for the goroutine (gwWG), so
+	// returning from Stop at all is the assertion that the goroutine returned.
+	c.Stop()
+
+	if !gw.closedOnce() {
+		t.Fatal("Close was never called; cancelling the context must close the socket")
+	}
+	if err := c.Stop(); err != nil {
+		t.Fatalf("a second Stop must be harmless: %v", err)
+	}
+}
+
+// ── composition ─────────────────────────────────────────────────────────
+
+func TestDiscordGatewaySubscriptionsNeedAThoughtSystem(t *testing.T) {
+	cfg := discordCredConfig()
+	cfg.Subscriptions = []Subscription{roomSubscription()}
+	c := New(cfg)
+	err := c.Start(context.Background(), connector.Deps{Log: discardLogger()})
+	if err != errNoThoughtSystem {
+		t.Fatalf("Start error = %v, want errNoThoughtSystem", err)
+	}
+}
+
+func TestDiscordGatewayWithoutASubscriptionStartsNoLoop(t *testing.T) {
+	gw := newFakeGateway(frameHello, frameReady)
+	cfg := discordCredConfig()
+	cfg.Gateway = GatewayConfig{Dial: gw.dialer()}
+	c := New(cfg)
+	if err := c.Start(context.Background(), connector.Deps{Log: discardLogger(), ThoughtSystem: &fakeTS{}}); err != nil {
+		t.Fatalf("Start with no subscriptions: %v", err)
+	}
+	defer func() { _ = c.Stop() }()
+	time.Sleep(20 * time.Millisecond)
+	if n := len(gw.sentFrames()); n != 0 {
+		t.Fatalf("the gateway was dialed (%d frames) with no subscription declared", n)
+	}
+}
+
+// ── validateSubscription ────────────────────────────────────────────────
+
+func TestDiscordValidateSubscriptionAcceptsADeclaration(t *testing.T) {
+	valid := []Subscription{
+		{Name: "room", Guilds: []string{"g1"}, Events: []EventKind{EventMessageCreate}},
+		{Name: "dm", Channels: []string{"c1"}, Events: []EventKind{EventMessageCreate}, Intent: IntentSpawn},
+		{Name: "loud", Channels: []string{"c1"}, Events: []EventKind{EventMessageCreate}, MentionOnly: true},
+	}
+	for _, s := range valid {
+		if err := validateSubscription(s); err != nil {
+			t.Errorf("validateSubscription(%q) = %v, want nil", s.Name, err)
+		}
+	}
+	// A declared priority inside the scale is served verbatim.
+	hint := 0
+	s := Subscription{Name: "urgent", Guilds: []string{"g1"}, Events: []EventKind{EventMessageCreate}, Priority: &hint}
+	if err := validateSubscription(s); err != nil {
+		t.Errorf("validateSubscription with priority 0 = %v, want nil", err)
+	}
+}
+
+func TestDiscordValidateSubscriptionRejectsBadDeclarations(t *testing.T) {
+	bad := 42
+	cases := []struct {
+		name string
+		sub  Subscription
+	}{
+		{"empty name", Subscription{Name: "  ", Guilds: []string{"g1"}, Events: []EventKind{EventMessageCreate}}},
+		{"priority outside the scale", Subscription{Name: "room", Guilds: []string{"g1"}, Events: []EventKind{EventMessageCreate}, Priority: &bad}},
+		{"neither guild nor channel", Subscription{Name: "room", Events: []EventKind{EventMessageCreate}}},
+		{"intent not served here", Subscription{Name: "room", Guilds: []string{"g1"}, Events: []EventKind{EventMessageCreate}, Intent: IntentSteer}},
+		{"unknown event kind", Subscription{Name: "room", Guilds: []string{"g1"}, Events: []EventKind{"message_delete"}}},
+	}
+	for _, tc := range cases {
+		if err := validateSubscription(tc.sub); err == nil {
+			t.Errorf("%s: validateSubscription = nil, want an error", tc.name)
+		}
+	}
+}
+
+// TestDiscordValidateSubscriptionRejectsBlankScope pins the second half of ADR
+// 0054 d5: a scope ENTRY is the declaration, so a blank one must be refused at
+// composition time.
+//
+// Guilds: []string{""} is exactly what an unset env var yields, and validateSubscription
+// used to accept it — the len==0 check only caught the empty LIST. covers() then
+// compared ids exactly, so that blank entry matched every message with an empty
+// guild_id: every direct message, i.e. reach the author never declared. The
+// whitespace cases are refused for the same reason (a " " id matches nothing
+// real, so it is a declaration that does not declare anything).
+//
+// The control case is the shape the declaration is supposed to have.
+func TestDiscordValidateSubscriptionRejectsBlankScope(t *testing.T) {
+	cases := []struct {
+		name string
+		sub  Subscription
+		want string // "" means the declaration must be accepted
+	}{
+		{"blank guild id", Subscription{Name: "room", Guilds: []string{""}, Events: []EventKind{EventMessageCreate}}, "blank"},
+		{"whitespace guild id", Subscription{Name: "room", Guilds: []string{"  "}, Events: []EventKind{EventMessageCreate}}, "blank"},
+		{"blank channel id", Subscription{Name: "room", Channels: []string{""}, Events: []EventKind{EventMessageCreate}}, "blank"},
+		{"whitespace channel id", Subscription{Name: "room", Channels: []string{"\t"}, Events: []EventKind{EventMessageCreate}}, "blank"},
+		{"a real guild id", Subscription{Name: "room", Guilds: []string{"g1"}, Events: []EventKind{EventMessageCreate}}, ""},
+	}
+	for _, tc := range cases {
+		err := validateSubscription(tc.sub)
+		if tc.want == "" {
+			if err != nil {
+				t.Errorf("%s: validateSubscription = %v, want nil", tc.name, err)
+			}
+			continue
+		}
+		if err == nil {
+			t.Errorf("%s: validateSubscription = nil, want an error", tc.name)
+			continue
+		}
+		// The message must name the offending subscription: the author has to be
+		// able to find it among the declared bindings.
+		if !strings.Contains(err.Error(), tc.sub.Name) {
+			t.Errorf("%s: error %q does not name the subscription %q", tc.name, err, tc.sub.Name)
+		}
+	}
+
+	// The hazard this refusal closes, stated directly: a blank guild entry DOES
+	// match the empty guild_id every direct message carries, so a subscription
+	// left with one would route all of them. That is why composition must refuse
+	// the entry rather than let it reach covers().
+	blank := Subscription{Name: "room", Guilds: []string{""}, Events: []EventKind{EventMessageCreate}}
+	if !blank.covers("", "c1") {
+		t.Error("covers(\"\", \"c1\") = false for a blank-guild subscription: the blank entry does match an empty guild id, which is exactly why validateSubscription must refuse it")
+	}
+}
+
+// TestDiscordValidateSubscriptionsRejectsADuplicateName pins the slice-level
+// rule: the name is the subscription's identity (the seen-set keys on it and the
+// thought id derives from it), so the same name declared twice is refused at
+// composition time rather than colliding at runtime. A nameless declaration is
+// left to validateSubscription's own message.
+func TestDiscordValidateSubscriptionsRejectsADuplicateName(t *testing.T) {
+	ok := []Subscription{
+		{Name: "room", Guilds: []string{"g1"}, Events: []EventKind{EventMessageCreate}},
+		{Name: "dm", Channels: []string{"c1"}, Events: []EventKind{EventMessageCreate}},
+	}
+	if err := validateSubscriptions(ok); err != nil {
+		t.Fatalf("validateSubscriptions(distinct names) = %v, want nil", err)
+	}
+	dupe := append(append([]Subscription{}, ok...),
+		Subscription{Name: " room ", Guilds: []string{"g1"}, Events: []EventKind{EventMessageCreate}})
+	err := validateSubscriptions(dupe)
+	if err == nil || !strings.Contains(err.Error(), "names must be unique") {
+		t.Fatalf("validateSubscriptions(duplicate name) = %v, want the uniqueness error", err)
+	}
+}
+
+func TestDiscordValidateSubscriptionIsEnforcedAtStart(t *testing.T) {
+	cfg := discordCredConfig()
+	// No scope at all: refused at composition rather than listening everywhere.
+	cfg.Subscriptions = []Subscription{{Name: "everywhere", Events: []EventKind{EventMessageCreate}}}
+	c := New(cfg)
+	err := c.Start(context.Background(), connector.Deps{Log: discardLogger(), ThoughtSystem: &fakeTS{}})
+	if err == nil {
+		t.Fatal("Start accepted a subscription with no guild or channel declared")
+	}
+	if err == errNoThoughtSystem {
+		t.Fatalf("Start reported %v, want the declaration error", errNoThoughtSystem)
+	}
+}
+
+// ── the enqueue path itself ─────────────────────────────────────────────
+
+func TestDiscordEnqueueEventUsesTheDeclaredPromptAndPrincipal(t *testing.T) {
+	c := New(discordCredConfig())
+	ts := &fakeTS{}
+	deps := connector.Deps{Log: discardLogger(), ThoughtSystem: ts}
+	sub := Subscription{Name: "room", Guilds: []string{"g1"}, Events: []EventKind{EventMessageCreate}, Prompt: "handle it"}
+	ev := inboundEvent{ID: "msg-7", Guild: "g1", Channel: "c1", Author: "alice", Content: "hi"}
+	if err := c.enqueueEvent(deps, sub, EventMessageCreate, ev, time.Now()); err != nil {
+		t.Fatalf("enqueueEvent: %v", err)
+	}
+	got := ts.first()
+	if got.Prompt != "handle it" {
+		t.Errorf("prompt = %q, want the declared prompt", got.Prompt)
+	}
+	if got.ID != "discord-room-msg-7" {
+		t.Errorf("id = %q, want discord-room-msg-7", got.ID)
+	}
+}
+
+// sentFrames returns the frames the loop has written so far (a copy).
+func (f *fakeGateway) sentFrames() []map[string]any {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]map[string]any(nil), f.sent...)
+}
+
+// deliveredFrame is one scripted frame and the moment ReadMessage handed it to
+// the session.
+type deliveredFrame struct {
+	frame []byte
+	at    time.Time
+}
+
+// deliveredCount reports how many times the given frame has been handed out.
+func (f *fakeGateway) deliveredCount(want string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, d := range f.deliveredAt {
+		if string(d.frame) == want {
+			n++
+		}
+	}
+	return n
+}
+
+// deliveredAtOf returns the hand-out time of the LAST occurrence of the given
+// frame, which is the delivery the test measures the reply against.
+func (f *fakeGateway) deliveredAtOf(want string) time.Time {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var at time.Time
+	for _, d := range f.deliveredAt {
+		if string(d.frame) == want {
+			at = d.at
+		}
+	}
+	return at
+}
+
+// ── the gateway handshake, over the injected transport ──────────────────
+
+// dialSequence returns a dialer that hands out one scripted fake per dial, so
+// a test can say what a redial connects to. The fixed dialer() cannot express
+// this: it returns the same fake on every call, and the reconnect path only
+// becomes observable when the second dial yields a different socket.
+func dialSequence(fakes ...*fakeGateway) gatewayDialer {
+	var mu sync.Mutex
+	i := 0
+	return func(ctx context.Context, url string) (gatewayConn, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if i >= len(fakes) {
+			return nil, errors.New("fake gateway: no further dial is scripted")
+		}
+		f := fakes[i]
+		i++
+		return f, nil
+	}
+}
+
+// startGatewayConnector starts a connector over the given dialer and recording
+// thought system. It backs the tests that must prepare the thought system (a
+// forced enqueue failure) or the dialer (a redial) before Start.
+func startGatewayConnector(t *testing.T, dial gatewayDialer, ts *fakeTS, subs ...Subscription) *Connector {
+	t.Helper()
+	cfg := discordCredConfig()
+	cfg.Subscriptions = subs
+	cfg.Gateway = GatewayConfig{Dial: dial, BackoffMin: time.Millisecond, BackoffMax: 5 * time.Millisecond}
+	c := New(cfg)
+	if err := c.Start(context.Background(), connector.Deps{Log: discardLogger(), ThoughtSystem: ts}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Stop() })
+	return c
+}
+
+// TestDiscordGatewayIdentifiesWithTheRawToken asserts IDENTIFY carries the
+// credential's own value — Discord's gateway takes the bare token, unlike the
+// REST API's "Bot " scheme — and the configured intents.
+func TestDiscordGatewayIdentifiesWithTheRawToken(t *testing.T) {
+	gw := newFakeGateway(frameHello, frameReady)
+	_, ts := gatewayTestConnector(t, gw, roomSubscription())
+
+	waitFor(t, "an IDENTIFY frame", func() bool { return len(gw.sentFrames()) >= 1 })
+	sent := gw.sentFrames()
+	if got := sent[0]["op"]; got != float64(opIdentify) {
+		t.Fatalf("first frame op = %v, want IDENTIFY (%d)", got, opIdentify)
+	}
+	d, ok := sent[0]["d"].(map[string]any)
+	if !ok {
+		t.Fatalf("IDENTIFY frame carries no d object: %v", sent[0])
+	}
+	token, _ := d["token"].(string)
+	if token != "bot-token" {
+		t.Errorf("identify token = %q, want the raw credential value %q", token, "bot-token")
+	}
+	if strings.HasPrefix(token, "Bot ") {
+		t.Errorf("identify token = %q, must not carry the REST \"Bot \" prefix", token)
+	}
+	if got := d["intents"]; got != float64(DefaultGatewayIntents) {
+		t.Errorf("identify intents = %v, want the default %d", got, DefaultGatewayIntents)
+	}
+	if ts.count() != 0 {
+		t.Errorf("a handshake enqueued %d thoughts, want 0", ts.count())
+	}
+}
+
+// TestDiscordGatewayResolversFallBackToTheDefaults covers the three pure
+// resolvers: an unset field takes the declared default, an explicit one wins,
+// and a backoff ceiling below the floor is clamped up so the loop can never
+// tighten instead of widen.
+func TestDiscordGatewayResolversFallBackToTheDefaults(t *testing.T) {
+	bare := New(discordCredConfig())
+
+	if got := bare.gatewayURL(); got != DefaultGatewayURL {
+		t.Errorf("gatewayURL() = %q, want the default %q", got, DefaultGatewayURL)
+	}
+	if got := New(Config{Gateway: GatewayConfig{URL: "wss://example.invalid/?v=10"}}).gatewayURL(); got != "wss://example.invalid/?v=10" {
+		t.Errorf("gatewayURL() = %q, want the configured URL", got)
+	}
+	if got := bare.gatewayIntents(); got != DefaultGatewayIntents {
+		t.Errorf("gatewayIntents() = %d, want the default %d", got, DefaultGatewayIntents)
+	}
+	if got := New(Config{Gateway: GatewayConfig{Intents: IntentGuilds}}).gatewayIntents(); got != IntentGuilds {
+		t.Errorf("gatewayIntents() = %d, want the configured %d", got, IntentGuilds)
+	}
+
+	for _, tc := range []struct {
+		name             string
+		min, max         time.Duration
+		wantMin, wantMax time.Duration
+	}{
+		{"unset takes both defaults", 0, 0, DefaultGatewayBackoffMin, DefaultGatewayBackoffMax},
+		{"negative takes both defaults", -1, -1, DefaultGatewayBackoffMin, DefaultGatewayBackoffMax},
+		{"a ceiling below the floor is clamped up", 5 * time.Millisecond, time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond},
+		{"explicit values win", 2 * time.Second, 30 * time.Second, 2 * time.Second, 30 * time.Second},
+	} {
+		t.Run("backoff/"+tc.name, func(t *testing.T) {
+			c := New(Config{Gateway: GatewayConfig{BackoffMin: tc.min, BackoffMax: tc.max}})
+			min, max := c.gatewayBackoff()
+			if min != tc.wantMin || max != tc.wantMax {
+				t.Errorf("gatewayBackoff(%s, %s) = (%s, %s), want (%s, %s)", tc.min, tc.max, min, max, tc.wantMin, tc.wantMax)
+			}
+		})
+	}
+}
+
+// TestDiscordGatewayHeartbeats covers the heartbeat from both ends. The
+// interval is deliberately short in the fixtures, so the counts here are
+// loose on purpose: a beat may fire on the jittered timer while the test is
+// still looking.
+func TestDiscordGatewayHeartbeats(t *testing.T) {
+	hasHeartbeat := func(sent []map[string]any) bool {
+		for _, f := range sent {
+			if f["op"] == float64(opHeartbeat) {
+				return true
+			}
+		}
+		return false
+	}
+
+	t.Run("the client beats on its own timer", func(t *testing.T) {
+		gw := newFakeGateway(frameHello, frameReady)
+		gatewayTestConnector(t, gw, roomSubscription())
+		waitFor(t, "an op-1 heartbeat frame", func() bool { return hasHeartbeat(gw.sentFrames()) })
+	})
+
+	t.Run("a server beat is answered", func(t *testing.T) {
+		// The large interval is the whole point of the fixture: at 250ms the
+		// client's own jittered timer satisfies any positive assertion, so the
+		// previous version passed whether or not the server's beat was ever
+		// answered. At six minutes the only op-1 frame in the window is the
+		// reply to the beat.
+		//
+		// Falsification: delete the `case opHeartbeat:` reply in gateway.go
+		// (~:501-505) and this test MUST FAIL ("no op-1 frame within 500ms of
+		// the server beat"); the previous version still passed, because the
+		// jittered timer fired on its own.
+		const serverBeat = `{"op":1}`
+		gw := newFakeGateway(frameHelloLong, frameReady, serverBeat)
+		gatewayTestConnector(t, gw, roomSubscription())
+
+		// Measure from the hand-out of the beat, NOT from waitFor's bare 3s
+		// deadline: a deadline only says the frame showed up eventually, which
+		// a jittered timer can also do.
+		waitFor(t, "the scripted server beat to be delivered", func() bool { return gw.deliveredCount(serverBeat) >= 1 })
+		delivered := gw.deliveredAtOf(serverBeat)
+
+		deadline := delivered.Add(500 * time.Millisecond)
+		var beat map[string]any
+		for beat == nil && time.Now().Before(deadline) {
+			for _, f := range gw.sentFrames() {
+				if f["op"] == float64(opHeartbeat) {
+					beat = f
+					break
+				}
+			}
+			if beat == nil {
+				time.Sleep(2 * time.Millisecond)
+			}
+		}
+		if beat == nil {
+			t.Fatalf("no op-1 frame within 500ms of the server beat delivered at %s: the beat was not answered", delivered.Format(time.RFC3339Nano))
+		}
+		// Discord requires the payload be JSON null, so the reply carries no d.
+		if beat["d"] != nil {
+			t.Errorf("heartbeat d = %v, want null", beat["d"])
+		}
+		beats := 0
+		for _, f := range gw.sentFrames() {
+			if f["op"] == float64(opHeartbeat) {
+				beats++
+			}
+		}
+		// Exactly one: a six-minute interval means the jittered timer cannot
+		// have contributed, so more than one would be a real finding.
+		if beats != 1 {
+			t.Errorf("wrote %d heartbeats after the server beat, want exactly 1 (the reply)", beats)
+		}
+	})
+}
+
+// TestDiscordGatewayRedialsAfterTheServerDropsTheSession asserts a session
+// ending on op 7 (reconnect) or op 9 (invalid session) produces a fresh dial
+// and a fresh IDENTIFY: there is no RESUME in this cut, so the second socket
+// must identify itself from scratch.
+func TestDiscordGatewayRedialsAfterTheServerDropsTheSession(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		last string
+	}{
+		{"op 7 asks for a new session", `{"op":7}`},
+		{"op 9 invalidates the session", `{"op":9}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first := newFakeGateway(frameHello, frameReady, tc.last)
+			second := newFakeGateway(frameHello, frameReady, frameMesg1)
+			ts := &fakeTS{}
+			startGatewayConnector(t, dialSequence(first, second), ts, roomSubscription())
+
+			waitFor(t, "the second connection to IDENTIFY", func() bool {
+				sent := second.sentFrames()
+				return len(sent) >= 1 && sent[0]["op"] == float64(opIdentify)
+			})
+			waitFor(t, "the frame delivered after the redial to enqueue", func() bool { return ts.count() == 1 })
+			if got := ts.first().ID; got != "discord-room-msg-1" {
+				t.Errorf("thought id = %q, want discord-room-msg-1", got)
+			}
+			if !first.closedOnce() {
+				t.Errorf("the dropped session's socket was never closed")
+			}
+		})
+	}
+}
+
+// TestDiscordGatewayRetriesAnEventWhoseEnqueueFailed pins the retry path: a
+// refusal that is neither nil nor a duplicate leaves the event unmarked, so
+// the next delivery of the same id is attempted again and succeeds. If the
+// failure had marked the event seen, the replay would be suppressed and the
+// thought would be lost.
+func TestDiscordGatewayRetriesAnEventWhoseEnqueueFailed(t *testing.T) {
+	gw := newFakeGateway(frameHello, frameReady, frameMesg1, frameMesg1)
+	ts := &fakeTS{}
+	ts.failNextEnqueue("discord-room-msg-1", 1)
+	startGatewayConnector(t, gw.dialer(), ts, roomSubscription())
+
+	waitFor(t, "a second enqueue attempt for the refused event", func() bool {
+		return ts.enqueueAttempts("discord-room-msg-1") == 2
+	})
+	if got := ts.count(); got != 1 {
+		t.Errorf("queued %d thoughts, want exactly 1", got)
+	}
+	if got := ts.first().ID; got != "discord-room-msg-1" {
+		t.Errorf("thought id = %q, want discord-room-msg-1", got)
+	}
+}
