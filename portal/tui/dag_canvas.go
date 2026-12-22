@@ -176,6 +176,25 @@ func (m *tuiModel) renderDAG(cv *chainView, w, h int) []string {
 	}
 	// A gutter of three columns carries the edge and its arrow.
 	const gutter = 3
+	// Fold a chain deeper than the terminal is wide into the last column it
+	// can afford (NAVI-741). A long chain — fifteen continuation stages is a
+	// normal day — needed more columns than the screen had (15 levels need
+	// 207 columns at dagBoxMin), so renderDAG returned nil and the whole tile
+	// fell back to the legacy `├─`/`└─` text tree. Folding keeps the diagram:
+	// levels past maxCols are clamped onto the last column, and the existing
+	// long-edge lanes draw the connection into them.
+	maxCols := (w + gutter) / (dagBoxMin + gutter)
+	// Fold only when at least two columns still fit: a terminal too narrow for
+	// two boxes is genuinely too narrow for a diagram, and the compact row
+	// fallback is the honest answer there (TestBlockDiagramFallsBackWhenTooNarrow).
+	if maxCols >= 2 && cols > maxCols {
+		for i := range depth {
+			if depth[i] >= maxCols {
+				depth[i] = maxCols - 1
+			}
+		}
+		cols = maxCols
+	}
 	boxW := (w - gutter*(cols-1)) / cols
 	if boxW > dagBoxMax {
 		boxW = dagBoxMax
