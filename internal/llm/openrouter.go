@@ -30,7 +30,7 @@ type OpenRouterProvider struct {
 // clients).
 func NewOpenRouterProviderWithClient(baseURL, apiKey string, client *http.Client) *OpenRouterProvider {
 	if client == nil {
-		client = http.DefaultClient
+		client = NewHTTPClient()
 	}
 	return &OpenRouterProvider{BaseURL: baseURL, APIKey: apiKey, client: client}
 }
@@ -44,7 +44,7 @@ const DefaultOpenRouterURL = "https://openrouter.ai/api/v1"
 func NewOpenRouterProvider() *OpenRouterProvider {
 	return &OpenRouterProvider{
 		BaseURL: DefaultOpenRouterURL,
-		client:  &http.Client{},
+		client:  NewHTTPClient(),
 	}
 }
 
@@ -181,8 +181,11 @@ func (p *OpenRouterProvider) Stream(ctx context.Context, messages []Message, too
 		return nil, NewProviderError("openrouter", resp.StatusCode, strings.TrimSpace(string(snippet)))
 	}
 
+	// Bound the stream: a stalled socket used to hold the worker slot until
+	// the OS gave up (NAVI-728). The watchdog reports a read timeout, which
+	// consume surfaces as a stream error.
 	out := make(chan StreamEvent, 32)
-	go p.consume(ctx, resp.Body, out)
+	go p.consume(ctx, newIdleTimeoutReader(resp.Body, StreamIdleTimeout), out)
 	return out, nil
 }
 
@@ -206,6 +209,18 @@ func (p *OpenRouterProvider) consume(ctx context.Context, body io.ReadCloser, ou
 		if done {
 			return
 		}
+	}
+	if err := scanner.Err(); err != nil {
+		// A read failure mid-stream (a stalled body the idle watchdog
+		// closed, a reset connection) is not a clean end of stream:
+		// surface it as a stream error so the run fails and names it,
+		// rather than returning a truncated message + stop as a success
+		// (NAVI-728).
+		if ctx.Err() != nil {
+			return
+		}
+		p.send(ctx, out, StreamEvent{Type: StreamEventError, Error: fmt.Errorf("openrouter: stream read: %w", err)})
+		return
 	}
 	// Body ended without [DONE]: still emit the terminal pair so
 	// consumers see a well-formed stream.
@@ -252,10 +267,11 @@ func (p *OpenRouterProvider) Complete(ctx context.Context, messages []Message, t
 	if err != nil {
 		return nil, fmt.Errorf("openrouter: request failed: %w", err)
 	}
-	defer resp.Body.Close()
+	body := newIdleTimeoutReader(resp.Body, StreamIdleTimeout)
+	defer body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		snippet, _ := io.ReadAll(io.LimitReader(body, 512))
 		return nil, NewProviderError("openrouter", resp.StatusCode, strings.TrimSpace(string(snippet)))
 	}
 
@@ -282,7 +298,7 @@ func (p *OpenRouterProvider) Complete(ctx context.Context, messages []Message, t
 			Message string `json:"message"`
 		} `json:"error"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&doc); err != nil {
+	if err := json.NewDecoder(body).Decode(&doc); err != nil {
 		return nil, fmt.Errorf("openrouter: decode response: %w", err)
 	}
 	if doc.Error != nil {

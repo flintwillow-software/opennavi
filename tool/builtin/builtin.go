@@ -239,6 +239,10 @@ func makeShellExec(workDir string) (registry.ToolDefinition, func(map[string]any
 
 		cmd := exec.CommandContext(ctx, "/bin/sh", "-c", command)
 		cmd.Dir = dir
+		// A timeout must kill the whole process group: the shell's children
+		// keep the output pipe open otherwise and CombinedOutput blocks past
+		// the deadline (NAVI-728).
+		configureProcessGroup(cmd)
 		out, err := cmd.CombinedOutput()
 
 		var sb strings.Builder

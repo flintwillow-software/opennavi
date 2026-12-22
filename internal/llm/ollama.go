@@ -35,7 +35,7 @@ type OllamaProvider struct {
 func NewOllamaProvider() *OllamaProvider {
 	return &OllamaProvider{
 		BaseURL: OllamaHostFromEnv(),
-		client:  &http.Client{},
+		client:  NewHTTPClient(),
 	}
 }
 
@@ -43,7 +43,7 @@ func NewOllamaProvider() *OllamaProvider {
 func NewOllamaProviderAt(baseURL string) *OllamaProvider {
 	return &OllamaProvider{
 		BaseURL: strings.TrimSuffix(baseURL, "/"),
-		client:  &http.Client{},
+		client:  NewHTTPClient(),
 	}
 }
 
@@ -167,8 +167,11 @@ func (p *OllamaProvider) Stream(ctx context.Context, messages []Message, tools [
 		return nil, fmt.Errorf("ollama provider: unexpected status %d: %s", resp.StatusCode, strings.TrimSpace(string(snippet)))
 	}
 
+	// Bound the stream: a stalled socket used to hold the worker slot until
+	// the OS gave up (NAVI-728). The watchdog reports a read timeout, which
+	// consume surfaces as a stream error.
 	out := make(chan StreamEvent, 32)
-	go p.consume(ctx, resp.Body, out, callSeq)
+	go p.consume(ctx, newIdleTimeoutReader(resp.Body, StreamIdleTimeout), out, callSeq)
 	return out, nil
 }
 
@@ -289,15 +292,16 @@ func (p *OllamaProvider) Complete(ctx context.Context, messages []Message, tools
 	if err != nil {
 		return nil, fmt.Errorf("ollama provider: request failed: %w", err)
 	}
-	defer resp.Body.Close()
+	respBody := newIdleTimeoutReader(resp.Body, StreamIdleTimeout)
+	defer respBody.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		snippet, _ := io.ReadAll(io.LimitReader(respBody, 512))
 		return nil, fmt.Errorf("ollama provider: unexpected status %d: %s", resp.StatusCode, strings.TrimSpace(string(snippet)))
 	}
 
 	var final ollamaChatResponse
-	if err := json.NewDecoder(resp.Body).Decode(&final); err != nil {
+	if err := json.NewDecoder(respBody).Decode(&final); err != nil {
 		return nil, fmt.Errorf("ollama provider: decode response: %w", err)
 	}
 	if final.Error != "" {

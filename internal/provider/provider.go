@@ -11,7 +11,6 @@ package provider
 
 import (
 	"fmt"
-	"net/http"
 	"os"
 	"strings"
 	"sync"
@@ -136,7 +135,10 @@ func (s *Set) build(p model.Provider) (llm.Provider, error) {
 		if endpoint == "" {
 			endpoint = llm.DefaultOpenRouterURL
 		}
-		op := llm.NewOpenRouterProviderWithClient(endpoint, secret, http.DefaultClient)
+		// The client carries the provider timeouts (response-header and
+		// dial/TLS bounds, NAVI-728): http.DefaultClient has none, so a
+		// half-dead socket would hold a worker slot until the OS gave up.
+		op := llm.NewOpenRouterProviderWithClient(endpoint, secret, llm.NewHTTPClient())
 		op.Model = p.Model
 		return op, nil
 
