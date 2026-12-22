@@ -227,11 +227,29 @@ func (q *Queue) recover() error {
 	}
 	for _, t := range all {
 		switch t.Status {
-		case ThoughtRunning, ThoughtPaused:
+		case ThoughtRunning:
 			t.Status = ThoughtPending
 			t.SlotID = ""
 			t.WorkerID = ""
 			q.pending = append(q.pending, t)
+		case ThoughtPaused:
+			// A park the runtime made when shutting down (ParkInterrupted)
+			// is resumed: the process that stamped it is gone. A deliberate
+			// park survives a restart — the queue must not resurrect work
+			// someone stopped (ADR 0035 decision 8, NAVI-727).
+			if t.ParkReason == ParkInterrupted {
+				t.Status = ThoughtPending
+				t.SlotID = ""
+				t.WorkerID = ""
+				t.ParkReason = ""
+				t.PreemptedBy = ""
+				t.ParkNote = ""
+				q.pending = append(q.pending, t)
+				break
+			}
+			t.SlotID = ""
+			t.WorkerID = ""
+			q.paused = append(q.paused, t)
 		case ThoughtPending, ThoughtFailed:
 			q.pending = append(q.pending, t)
 		case ThoughtAwaitingInput:
@@ -804,12 +822,19 @@ func (q *Queue) parkLocked(id string, checkpoint []byte, reason ParkReason, with
 	t.Checkpoint = checkpoint
 	if reason != "" {
 		t.ParkReason = reason
+		// A shutdown park supersedes a pending preemption: the victim is
+		// resumed by recovery on the next start, so the preemptor's release
+		// edge is stale and must not linger (and the handoff floor must not
+		// name a preemptor for a shutdown).
+		if reason == ParkInterrupted {
+			t.PreemptedBy = ""
+		}
 	} else if t.ParkReason == "" {
 		// No reason supplied and none carried: this is a deliberate park.
 		t.ParkReason = ParkDeliberate
 	}
 	if withNote {
-		q.applyHandoffFloor(t)
+		q.applyHandoffFloor(t, reason)
 	}
 	if note != "" {
 		t.ParkNote = note
@@ -881,13 +906,18 @@ func (q *Queue) pendingDependentsLocked(id string) []string {
 // applyHandoffFloor writes the mechanical handoff note when the thought has
 // not written one of its own. Caller holds q.mu. No model call: this is the
 // whole point of the floor — it must land even when the victim was mid-step
-// and could not respond.
-func (q *Queue) applyHandoffFloor(t *Thought) {
+// and could not respond. reason names the cause in the note, so a shutdown
+// park does not tell the resumed thought it was preempted by urgent work.
+func (q *Queue) applyHandoffFloor(t *Thought, reason ParkReason) {
 	if t.HandoffNote != "" {
 		return // the thought's own handoff is the ceiling; do not clobber it
 	}
 	var b strings.Builder
-	b.WriteString("Handoff (synthesised at park time): this thought was interrupted by more urgent work.\n")
+	if reason == ParkInterrupted {
+		b.WriteString("Handoff (synthesised at park time): the navi shut down while this thought was running; it resumes from its checkpoint.\n")
+	} else {
+		b.WriteString("Handoff (synthesised at park time): this thought was interrupted by more urgent work.\n")
+	}
 	if t.PreemptedBy != "" {
 		fmt.Fprintf(&b, "Interrupted by thought %s.\n", t.PreemptedBy)
 	}
@@ -929,9 +959,16 @@ func (q *Queue) resumeLocked(id string, evts *[]Event) error {
 	}
 	q.paused = append(q.paused[:idx], q.paused[idx+1:]...)
 	q.pending = append(q.pending, t)
-	// The stated reason belonged to the park that just ended; a resumed
-	// thought that parks again states a fresh one.
+	// The park is over: its reason (which now gates restart recovery for
+	// ParkInterrupted), release edge and stated note all belonged to it, so
+	// a thought that parks again records a fresh one. Leaving a stale
+	// ParkInterrupted here would let a later deliberate pause be resurrected
+	// on restart; a stale PreemptedBy would keep a dead release edge.
+	t.ParkReason = ""
+	t.PreemptedBy = ""
 	t.ParkNote = ""
+	t.PreemptRequested = false
+	t.SteerRequested = false
 	q.sortPending()
 	// NAVI-338: dirty mark.
 	q.markDirty(t)
