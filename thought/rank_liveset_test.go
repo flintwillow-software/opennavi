@@ -171,3 +171,79 @@ func TestClaimKeepsSiblingOrderWithALiveRoot(t *testing.T) {
 		t.Fatalf("claimed %v after b; the next sibling must stay ahead of the older fresh peer", got)
 	}
 }
+
+// TestTerminalPathReranksTheSurvivingSiblings is the sibling of
+// TestCancelledRootDoesNotConferAChainBonus: the same live-set question, but
+// asked of the paths that END a chain rather than start one. root reaches a
+// TERMINAL state, so its lineage has no live member any more and its pending
+// siblings are fresh peers, not a half-done chain.
+//
+// Complete and Fail do not call sortPending themselves — but both end in
+// resumeVictimsOf, whose LAST statement is an unconditional q.sortPending()
+// (option (a) of the PR #554 review, and no code change at all). That re-rank
+// is what moves b and c from bonus 1 to bonus 0, letting the older fresh peer
+// d win and putting b ahead of c.
+//
+// The siblings are Lineage-only and carry NO DependsOn: Fail fails a
+// dependent, which would strand it instead of leaving it pending to be
+// re-ranked.
+func TestTerminalPathReranksTheSurvivingSiblings(t *testing.T) {
+	cases := []struct {
+		name   string
+		finish func(q *Queue) error
+	}{
+		{"Complete", func(q *Queue) error { return q.Complete("root", "done") }},
+		{"Fail", func(q *Queue) error { return q.Fail("root", "boom") }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			q, err := NewQueue(Config{MaxConcurrent: 3, SlotExhaustion: PolicyQueue}, NewMemoryStore())
+			if err != nil {
+				t.Fatal(err)
+			}
+			base := time.Now().UTC()
+
+			root := newThought("root", 1)
+			root.CreatedAt = base
+			if err := q.Enqueue(root); err != nil {
+				t.Fatal(err)
+			}
+			if got, ok := q.Dequeue(); !ok || got.ID != "root" {
+				t.Fatalf("root not claimed: %v %v", got, ok)
+			}
+
+			// d arrives first and is OLDER, so only a stale chain bonus keeps
+			// b and c — the survivors of a chain that is now dead — ahead of it.
+			d := newThought("d", 1)
+			d.CreatedAt = base.Add(time.Second)
+			if err := q.Enqueue(d); err != nil {
+				t.Fatal(err)
+			}
+			b := chainNext("b", "root", 1, base.Add(2*time.Second))
+			if err := q.Enqueue(b); err != nil {
+				t.Fatal(err)
+			}
+			c := chainNext("c", "root", 1, base.Add(3*time.Second))
+			if err := q.Enqueue(c); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := tc.finish(q); err != nil {
+				t.Fatal(err)
+			}
+
+			got, ok := q.Dequeue()
+			if !ok || got.ID != "d" {
+				t.Fatalf("first claim after root %s = %v, %v; a terminal root must not keep conferring a chain bonus (want d)", tc.name, got, ok)
+			}
+			second, ok := q.Dequeue()
+			if !ok || second.ID != "b" {
+				t.Fatalf("second claim = %v, %v; want b", second, ok)
+			}
+			third, ok := q.Dequeue()
+			if !ok || third.ID != "c" {
+				t.Fatalf("third claim = %v, %v; want c", third, ok)
+			}
+		})
+	}
+}
