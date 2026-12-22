@@ -1355,3 +1355,81 @@ func TestInboundEmitsReturnToAStatusAfterAStaleSelfWriteRecordWasInvalidated(t *
 		t.Fatalf("enqueued %d status-change thoughts, want 2", got)
 	}
 }
+
+// TestSelfWriteFreshBoundsTheWindow pins the freshness rule a self-write record
+// is trusted under: 0 <= age < window. A negative age means the two clocks
+// disagree (a record stamped ahead of the connector clock is a mis-wired clock,
+// never a match), and a record at or past the window must not suppress a change
+// it cannot explain (NAVI-692).
+func TestSelfWriteFreshBoundsTheWindow(t *testing.T) {
+	now := time.UnixMilli(10_000)
+	window := time.Hour
+	cases := []struct {
+		name string
+		age  time.Duration
+		want bool
+	}{
+		{"written ahead of the clock is never fresh", -time.Second, false},
+		{"written at the same instant", 0, true},
+		{"just inside the window", window - time.Second, true},
+		{"exactly at the window", window, false},
+		{"past the window", window + time.Second, false},
+	}
+	for _, tc := range cases {
+		at := now.Add(-tc.age)
+		if got := selfWriteFresh(at, now, window); got != tc.want {
+			t.Errorf("%s (age %v): selfWriteFresh = %v, want %v", tc.name, tc.age, got, tc.want)
+		}
+	}
+}
+
+// TestInboundExpiredSelfWriteRecordDoesNotSuppress is the store-level half of
+// the freshness rule: a record whose `at` is already outside the window cannot
+// explain a polled change, so the change IS enqueued rather than swallowed. It
+// relies on the in-memory branch of consumeSelfTransition, which DELETES the
+// entry before it tests freshness — so the record is gone even when it is not
+// fresh, and the fail direction is toward EMITTING (a duplicate thought, never
+// a lost event) (NAVI-692).
+func TestInboundExpiredSelfWriteRecordDoesNotSuppress(t *testing.T) {
+	f := newFakeHuly(t)
+	ts := &fakeTS{}
+	c := inboundClient(t, f, Config{Subscriptions: []Subscription{{
+		Name: "s", Project: "NAVI",
+		Events: []EventKind{EventIssueAssigned, EventIssueStatusChanged},
+	}}})
+	cl, err := c.live.Get()
+	if err != nil {
+		t.Fatalf("live client: %v", err)
+	}
+	c.cfg.PollInterval = time.Hour
+	seen, interval, err := c.wireInbound(cl, connector.Deps{ThoughtSystem: ts})
+	if err != nil {
+		t.Fatalf("wireInbound: %v", err)
+	}
+	c.live.Set(cl)
+
+	pollOnceNow(t, c, ts, seen, interval) // assignment baseline
+	if ts.count() != 1 {
+		t.Fatalf("baseline enqueued %d thoughts, want 1", ts.count())
+	}
+
+	// A record left behind by a write the poll never saw, already outside the
+	// window. It cannot explain the change below, so it must not suppress it.
+	// The MEM branch of consumeSelfTransition deletes the entry BEFORE it tests
+	// freshness, so the stale record is gone whether or not it looked fresh.
+	at := c.clock().Add(-3 * time.Hour)
+	if err := seen.recordSelfStatus("NAVI-408", "tracker:status:InProgress", "tracker:status:Done", at, selfStatusWindow(interval)); err != nil {
+		t.Fatalf("recordSelfStatus: %v", err)
+	}
+
+	addDoneStatus(f)
+	setFakeIssueStatus(f, "tracker:status:Done")
+	pollOnceNow(t, c, ts, seen, interval)
+
+	if got := ts.count(); got != 2 {
+		t.Fatalf("enqueued %d thoughts, want 2: an expired self-write record suppressed a change it could not explain", got)
+	}
+	if got := statusChangeThoughts(ts); got != 1 {
+		t.Fatalf("enqueued %d status-change thoughts, want 1", got)
+	}
+}

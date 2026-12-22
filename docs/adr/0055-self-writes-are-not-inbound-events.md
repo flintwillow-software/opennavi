@@ -40,17 +40,20 @@ rather than deduped after the fact.
 
 1. When an egress tool moves an issue's status, the connector records a self-write job
    (`recordSelfStatus`) for that exact issue and status.
-2. The next poll consumes that job once (`takeSelfStatus`) instead of appending an
-   `issue_status_changed` event: exact issue and status match, within a window of
-   `max(2*pollInterval, 5m)`.
-3. Consumption is once. A later real change to the same status is still delivered, because
-   the record is deleted on consumption rather than merely age-expired.
+2. The next poll matches an observed change against the recorded job by transition
+   (`status_before` -> the status written) instead of appending an `issue_status_changed`
+   event for it, and only while the record is fresh (`0 <= age < window`, the window
+   `max(2*pollInterval, 5m)`).
+3. A record explains one transition and is spent on it: the first observed change that does
+   not match the recorded transition invalidates the record, so a stale record never
+   swallows a change someone else made. A no-op status write records nothing.
 4. The record is persisted in the `huly_self_status_written` table, created in
    `newSeenStore` beside `huly_seen_events` and `huly_poll_watermark`, so a restart does not
    replay the echo.
-5. The connector holds the store (`Connector.seen`, `Connector.pollInterval`) so the egress
-   tools and the poll goroutine share one instance; `connector.Live[C]` is given
-   `selfStatus` and `selfWindow` inside the existing `Get()` guard in `startInbound`.
+5. The connector builds the store and wires the client (`selfStatus`, `selfWindow`, `now`,
+   `warn`) in `wireInbound`, before `c.live.Set(client)` in `Start`, so the egress tools and
+   the poll goroutine share one instance and the published client is never mutated; a
+   wiring error returns before publish and leaves no live client with a nil self status.
 
 This **amends ADR 0023 decision 5**. Decision 5's rule stands for provider redelivery; it
 is extended here with the case decision 5 does not cover, the navi's own action observed by
@@ -60,11 +63,14 @@ itself, which no event-identity dedupe can see.
 
 - The navi's own status write no longer produces a thought. The `Ready for Review` write
   that a delivery stage makes stops arriving back on the queue as work.
-- The connector gains one small table and a bounded time window. A status change nobody
-  suppressed still becomes an event, so a third party moving the issue is unaffected.
-- Because consumption is once, a status flip and flip-back inside the window is delivered
-  only once. That is the intended reading: the navi acted, and it does not need to hear
-  about its own action twice.
+- The connector gains one small table and a bounded time window. The suppression is bounded
+  in time and specific to the transition it recorded, but it is not a full guarantee:
+  ADR 0023 decision 5's permanent `status:<issue>:<status>` event identity still gates a
+  return to a status the connector has already emitted.
+- A status flip and flip-back inside the window is delivered at most once for the matching
+  transition, and any non-matching observation in between invalidates the record. That is
+  the intended reading: the navi acted, and it does not need to hear about its own action
+  twice.
 - The window is derived from the poll interval (`max(2*pollInterval, 5m)`), so a slow poll
   does not leave the echo outside the window it is meant to cover.
 
