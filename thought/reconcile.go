@@ -227,6 +227,12 @@ func (q *Queue) reconcileOnce() {
 	// dependents, so the settled graph fails them here rather than leaving
 	// them blocked on a dead dependency.
 	q.settlePendingDependents(&evts)
+	// Adopting a paused (or failed) thought changes the live set the chain
+	// bonus is derived from, so the adoption pass re-ranks the pending queue
+	// once at the end — the same shape recover() uses (queue.go:260), and one
+	// call rather than an edit in each branch, because the whole pass runs
+	// under q.mu.
+	q.sortPending()
 	q.mu.Unlock()
 
 	if len(evts) > 0 {

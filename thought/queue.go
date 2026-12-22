@@ -42,8 +42,9 @@ type Slot struct {
 // a statement about urgency ordering — ADR 0035 removed the fixed
 // preemption threshold in favour of strictly-higher-wins, and the two must
 // not be re-linked. Reserved slots are a scarce-capacity reservation; the
-// scheduler orders work by (priority, created_at) and preempts by the
-// strictly-lower rule regardless of this band.
+// scheduler orders work by derived rank (urgency asc, then chain bonus asc,
+// then arrival asc, then id asc; ADR 0055) and preempts by the strictly-lower
+// rule regardless of this band.
 const reservedSlotBand = 3
 
 // Config configures a Queue.
@@ -89,6 +90,14 @@ type Queue struct {
 	awaiting []*Thought // conversations waiting for input: dormant, no slot (ADR 0050)
 	terminal []*Thought // complete/cancelled: kept for inspection, not scheduled
 	slots    []Slot
+
+	// ranks holds each pending thought's DERIVED scheduling rank (NAVI-708,
+	// ADR 0055). It is recomputed from the locked snapshot at the top of
+	// every sortPending and consumed only by the pending comparator, so no
+	// call site has to know about it. Deliberately not a field on Thought:
+	// never persisted, never editable, not clone or serializer state.
+	// Guarded by q.mu.
+	ranks map[string]rank
 
 	// unconsumedInput marks running conversations that received input during
 	// their turn (ADR 0050 decision 5). It is deliberately in-memory only: the
@@ -208,6 +217,7 @@ func NewQueue(cfg Config, store Store) (*Queue, error) {
 		dirtyIDs:        make(map[string]*Thought),
 		unconsumedInput: make(map[string]bool),
 		preemptClaims:   make(map[string]string),
+		ranks:           make(map[string]rank),
 	}
 	if err := q.recover(); err != nil {
 		return nil, err
@@ -287,27 +297,115 @@ func (q *Queue) Recover() {
 	q.reconcileOnce()
 }
 
-// sortPending orders the pending queue by (priority, created_at) — urgency
-// first, arrival second (ADR 0035 decision 4). The tiebreak is EXPLICIT
-// rather than an accident of sort.SliceStable preserving insertion order:
-// the guarantee has to hold in every path, and insertion order does not
-// survive a restart or a resume. A thought's position among equals is its
-// arrival time, so a thought touched recently (a status change, a retry, a
-// metadata write) is not promoted over one queued earlier and never
-// touched, and a resumed thought keeps its original arrival position within
-// its band rather than re-appending behind newer work.
+// rank is a thought's derived scheduling rank (NAVI-708, ADR 0055). It is
+// computed by the queue from the locked snapshot and is deliberately NOT a
+// field on Thought: a rank is never persisted and never editable, and keeping
+// it off the struct makes that structural rather than a discipline (Thought
+// has Clone and a store serializer, either of which could drift).
 //
-// sort.Slice (not SliceStable) is correct here: the comparator is a total
-// order on the fields that matter, and equal (priority, created_at) is a
-// genuine tie with no stated preference — pinning it with stability would
-// reintroduce the implicit rule this replaces.
+// The order is urgency, then the chain bonus, then arrival, then id. id is
+// last and is unique, so the order is total and sort.Slice's outcome does not
+// depend on the input permutation.
+type rank struct {
+	urgency    int       // the thought's declared urgency (EffectivePriority)
+	chainBonus int       // 0 = half-done chain, 1 = fresh peer (ADR 0055 decision 2)
+	arrival    time.Time // the thought's already-stamped CreatedAt
+	id         string    // total-order tiebreak
+}
+
+// less reports whether r sorts before o.
+func (r rank) less(o rank) bool {
+	if r.urgency != o.urgency {
+		return r.urgency < o.urgency
+	}
+	if r.chainBonus != o.chainBonus {
+		return r.chainBonus < o.chainBonus
+	}
+	if !r.arrival.Equal(o.arrival) {
+		return r.arrival.Before(o.arrival)
+	}
+	return r.id < o.id
+}
+
+// lineageRoot names the thought a chain belongs to: the first entry of the
+// lineage, or the thought itself when it heads its own chain.
+func lineageRoot(t *Thought) string {
+	if len(t.Lineage) > 0 {
+		return t.Lineage[0]
+	}
+	return t.ID
+}
+
+// rebalanceLocked recomputes q.ranks from the locked snapshot (NAVI-708,
+// ADR 0055). It is PURE over that snapshot: it reads pending/running/paused,
+// writes only q.ranks, and performs no I/O, no clock read and no Priority
+// write. Being a deterministic function of the snapshot is what makes it
+// idempotent under concurrent enqueues: the enqueue path holds q.mu, so each
+// recompute starts from a settled snapshot and there is no incremental delta
+// that can be lost.
+//
+// The chain bonus is the whole rebalance: a pending thought whose lineage root
+// has any live member — the running or paused root itself counts (`live` is
+// keyed by root), as does a sibling — is ranked ahead of a fresh peer at the
+// same urgency. Everything else is ADR 0035's ordering
+// (urgency, then arrival).
+func (q *Queue) rebalanceLocked() {
+	// live counts members in a live state per lineage root. A pending thought
+	// is never counted, so a non-zero count for its root means a live member of
+	// that lineage — the root itself or a sibling — is running or paused.
+	live := make(map[string]int, len(q.running)+len(q.paused))
+	for _, t := range q.running {
+		// A cancelled thought is kept in q.running (terminal, for inspection) but
+		// is not live: counting it would keep its lineage bonus at 0 forever.
+		if t.Status != ThoughtRunning && t.Status != ThoughtPaused {
+			continue
+		}
+		live[lineageRoot(t)]++
+	}
+	for _, t := range q.paused {
+		if t.Status != ThoughtRunning && t.Status != ThoughtPaused {
+			continue
+		}
+		live[lineageRoot(t)]++
+	}
+
+	// A fresh map each time, so ids that left pending do not accumulate.
+	ranks := make(map[string]rank, len(q.pending))
+	for _, t := range q.pending {
+		bonus := 1
+		if live[lineageRoot(t)] > 0 {
+			bonus = 0
+		}
+		ranks[t.ID] = rank{
+			urgency:    t.EffectivePriority(),
+			chainBonus: bonus,
+			arrival:    t.CreatedAt,
+			id:         t.ID,
+		}
+	}
+	q.ranks = ranks
+}
+
+// sortPending orders the pending queue by the derived rank (urgency, then the
+// chain bonus, then arrival; ADR 0055, extending ADR 0035 decision 4). The
+// arrival tiebreak is EXPLICIT rather than an accident of sort.SliceStable
+// preserving insertion order: the guarantee has to hold in every path, and
+// insertion order does not survive a restart or a resume. A thought's position
+// among equals is its arrival time, so a thought touched recently (a status
+// change, a retry, a metadata write) is not promoted over one queued earlier
+// and never touched, and a resumed thought keeps its original arrival position
+// within its band rather than re-appending behind newer work.
+//
+// rebalanceLocked runs here rather than at each call site, so every ordering
+// path — enqueue, bump, resume, respond, retry, adoption — gets the derived
+// ranking for free and none of them can forget it. sort.Slice (not
+// SliceStable) is correct: the comparator is a total order on the rank, so
+// there is no implicit insertion-order rule left to pin.
 func (q *Queue) sortPending() {
+	q.rebalanceLocked()
 	sort.Slice(q.pending, func(i, j int) bool {
 		a, b := q.pending[i], q.pending[j]
-		if pa, pb := a.EffectivePriority(), b.EffectivePriority(); pa != pb {
-			return pa < pb
-		}
-		return a.CreatedAt.Before(b.CreatedAt)
+		return q.ranks[a.ID].less(q.ranks[b.ID])
 	})
 }
 
@@ -699,6 +797,10 @@ func (q *Queue) Dequeue() (*Thought, bool) {
 		q.claimSlot(t, slotID)
 		q.pending = append(q.pending[:i], q.pending[i+1:]...)
 		q.running = append(q.running, t)
+		// A claim moved this thought out of pending and into the live set: the
+		// remaining members of its lineage must be re-ranked now, or a sibling
+		// keeps a stale bonus until some unrelated ordering path runs.
+		q.sortPending()
 		collect(&evts, EventStarted, t.ID, fmt.Sprintf("slot %s", slotID))
 		// NAVI-338 memory-first: claim state change marks dirty (the
 		// flusher persists outside the lock).
@@ -1222,8 +1324,9 @@ func (q *Queue) EndTurn(id string, result string) error {
 // It validates that the thought is in awaiting_input (a lifecycle error naming
 // the state otherwise), appends msg to Context on the existing newline
 // boundary, transitions the thought to pending at its own priority — ordered by
-// the existing (priority, created_at) comparator, so the conversation keeps its
-// arrival position within its band — dirty-marks it, and emits the wake
+// the derived-rank comparator (urgency asc, then chain bonus asc, then arrival
+// asc, then id asc; ADR 0055), so the conversation keeps its arrival position
+// within its band — dirty-marks it, and emits the wake
 // (EventResumed) plus the delivery ack (EventMessageRouted) so observers wake
 // a worker and portals see the delivery. There is no priority parameter in v1.
 func (q *Queue) Respond(id, msg string) error {

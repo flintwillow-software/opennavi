@@ -1,6 +1,7 @@
 package thought
 
 import (
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -427,5 +428,141 @@ func TestReconcileDoesNotReassembleAdoptedThoughts(t *testing.T) {
 	}
 	if calls != 0 {
 		t.Fatalf("assembler ran %d times for an already-assembled thought, want 0", calls)
+	}
+}
+
+// ── NAVI-708 rework round 2: the paused-adoption re-rank ────────────────
+
+// sliceStore is extStore with a DETERMINISTIC LoadThoughts: rows come back in
+// insertion order rather than in Go map order, so a test can choose the exact
+// order reconcileOnce's adoption switch walks. extStore's map range is not a
+// defect there — nothing it pins depends on that order — but adoption order
+// is exactly what the test below pins, so it needs this.
+type sliceStore struct {
+	mu       sync.Mutex
+	thoughts []*Thought
+}
+
+func newSliceStore() *sliceStore { return &sliceStore{} }
+
+func (s *sliceStore) SaveThought(t *Thought) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, row := range s.thoughts {
+		if row.ID == t.ID {
+			s.thoughts[i] = t.Clone()
+			return nil
+		}
+	}
+	s.thoughts = append(s.thoughts, t.Clone())
+	return nil
+}
+
+func (s *sliceStore) LoadThoughts() ([]*Thought, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]*Thought, 0, len(s.thoughts))
+	for _, t := range s.thoughts {
+		out = append(out, t.Clone())
+	}
+	return out, nil
+}
+
+func (s *sliceStore) LoadThought(id string) (*Thought, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, t := range s.thoughts {
+		if t.ID == id {
+			return t.Clone(), nil
+		}
+	}
+	return nil, ErrThoughtNotFound
+}
+
+func (s *sliceStore) DeleteThought(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, t := range s.thoughts {
+		if t.ID == id {
+			s.thoughts = append(s.thoughts[:i], s.thoughts[i+1:]...)
+			return nil
+		}
+	}
+	return nil
+}
+
+// pendingOrder reads the pending slice's ids under the queue lock.
+func pendingOrder(q *Queue) []string {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	out := make([]string, 0, len(q.pending))
+	for _, t := range q.pending {
+		out = append(out, t.ID)
+	}
+	return out
+}
+
+// TestPausedAdoptionReranksThePendingSiblings pins ITEM A: adopting a PAUSED
+// thought must re-rank the pending queue, exactly as adopting a pending one
+// does.
+//
+// A paused thought is LIVE for the chain bonus (rebalanceLocked counts
+// len(q.running)+len(q.paused) and loops q.paused): its pending siblings go
+// from "fresh peer" (bonus 1) to "half-done chain" (bonus 0) the moment the
+// row is adopted. reconcileOnce's ThoughtPaused branch only appended to
+// q.paused, so every already-ranked pending thought kept its stale rank and
+// the stale ORDER — reachable whenever the store hands rows over in an order
+// that puts a pending sibling before its paused head.
+//
+// The paused head cannot simply be seeded before NewQueue: NewQueue's recover
+// rewrites ThoughtRunning|ThoughtPaused rows to PENDING (queue.go, the
+// `case ThoughtRunning, ThoughtPaused:` arm), so a pre-seeded paused row is
+// adopted as pending and never reaches the adoption switch at all. The head
+// therefore arrives AFTER construction, through the public Recover →
+// reconcileOnce path, with the pending siblings already in the slice.
+//
+// b (the sibling, bonus 0 once the head is live) is OLDER than d (the fresh
+// peer, bonus 1 either way), so the two orders are distinguishable: the
+// re-rank must put b first. Dequeue is deliberately not used — it re-ranks
+// before claiming and would mask the defect.
+func TestPausedAdoptionReranksThePendingSiblings(t *testing.T) {
+	store := newSliceStore()
+	base := time.Now().UTC()
+
+	// Seeded before NewQueue: recover adopts both as pending. b is the head's
+	// next stage, d a fresh peer created EARLIER than b.
+	b := chainNext("b", "head", 1, base.Add(2*time.Second))
+	if err := store.SaveThought(b); err != nil {
+		t.Fatal(err)
+	}
+	d := newThought("d", 1)
+	d.CreatedAt = base.Add(time.Second)
+	if err := store.SaveThought(d); err != nil {
+		t.Fatal(err)
+	}
+
+	q, err := NewQueue(Config{MaxConcurrent: 3, SlotExhaustion: PolicyQueue, ReconcileInterval: -1}, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// No live member for either lineage: both are fresh peers, so arrival
+	// decides and the older d leads.
+	if got := pendingOrder(q); !reflect.DeepEqual(got, []string{"d", "b"}) {
+		t.Fatalf("precondition: pending = %v, want [d b] before the paused head is adopted", got)
+	}
+
+	// head arrives out-of-process, already PAUSED, through the public Recover.
+	head := newThought("head", 1)
+	head.Status = ThoughtPaused
+	head.CreatedAt = base
+	if err := store.SaveThought(head); err != nil {
+		t.Fatal(err)
+	}
+	q.Recover()
+
+	// The adopted head is live, so b is now the next stage of a half-done
+	// chain (bonus 0) and must lead, outranking the older fresh peer d.
+	if got := pendingOrder(q); !reflect.DeepEqual(got, []string{"b", "d"}) {
+		t.Fatalf("pending = %v after a paused thought was adopted; adopting it makes b's chain half-done, so the pending queue must be re-ranked to [b d]", got)
 	}
 }
