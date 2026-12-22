@@ -85,14 +85,6 @@ type Connector struct {
 	// now overrides the poll clock (tests). Nil = time.Now.
 	now func() time.Time
 
-	// seen is the inbound seen store, held here so the egress tools can record
-	// what they wrote and the poll can drop the echo (NAVI-692). Nil before
-	// Start.
-	seen *seenStore
-	// pollInterval is the effective poll interval, used to size the self-write
-	// suppression window.
-	pollInterval time.Duration
-
 	// pollCancel / pollWG control the inbound poll loop.
 	pollCancel context.CancelFunc
 	pollWG     sync.WaitGroup
@@ -141,10 +133,16 @@ func (c *Connector) Start(ctx context.Context, deps connector.Deps) error {
 	if err := client.connect(ctx); err != nil && deps.Log != nil {
 		deps.Log.Warn("huly connector could not connect; its egress tools will retry", "err", err)
 	}
+	// Wire the inbound half (ADR 0023) onto this same client before publishing
+	// it: the client starts no second connection and resolves no second
+	// credential, and a wiring failure publishes nothing rather than leaving a
+	// live client with a nil self status.
+	seen, interval, err := c.wireInbound(client, deps)
+	if err != nil {
+		return err
+	}
 	c.live.Set(client)
-	// The inbound half (ADR 0023) reuses this same client; it starts no second
-	// connection and resolves no second credential.
-	return c.startInbound(ctx, deps)
+	return c.startInbound(ctx, deps, seen, interval)
 }
 
 // Stop releases the client, so a call after Stop fails the same way a call

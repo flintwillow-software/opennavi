@@ -1154,21 +1154,21 @@ func TestInboundSuppressesOwnStatusWriteEcho(t *testing.T) {
 		Name: "s", Project: "NAVI",
 		Events: []EventKind{EventIssueAssigned, EventIssueStatusChanged},
 	}}})
-	seen, err := newSeenStore(nil)
-	if err != nil {
-		t.Fatalf("newSeenStore: %v", err)
-	}
-	// The tools and the poll must share the store, which is what Start does.
-	c.seen = seen
-	c.pollInterval = time.Hour
 	cl, err := c.live.Get()
 	if err != nil {
 		t.Fatalf("live client: %v", err)
 	}
-	cl.selfStatus = seen
-	cl.selfWindow = selfStatusWindow(time.Hour)
+	// Wire the client this test will use over the store it wants, exactly as
+	// Start does: wireInbound builds the store and gives the client its
+	// self-write wiring before the client is published.
+	c.cfg.PollInterval = time.Hour
+	seen, interval, err := c.wireInbound(cl, connector.Deps{ThoughtSystem: ts})
+	if err != nil {
+		t.Fatalf("wireInbound: %v", err)
+	}
+	c.live.Set(cl)
 
-	pollOnceNow(t, c, ts, seen, time.Hour) // assignment baseline
+	pollOnceNow(t, c, ts, seen, interval) // assignment baseline
 	if ts.count() != 1 {
 		t.Fatalf("baseline enqueued %d thoughts, want 1", ts.count())
 	}
@@ -1180,7 +1180,7 @@ func TestInboundSuppressesOwnStatusWriteEcho(t *testing.T) {
 		t.Fatalf("issueUpdate: %v", err)
 	}
 	setFakeIssueStatus(f, "tracker:status:Done")
-	pollOnceNow(t, c, ts, seen, time.Hour)
+	pollOnceNow(t, c, ts, seen, interval)
 
 	if got := ts.count(); got != 1 {
 		t.Fatalf("enqueued %d thoughts, want 1: the navi's own status write came back as a thought", got)
@@ -1200,14 +1200,15 @@ func TestInboundSuppressesOwnEchoOnlyOnce(t *testing.T) {
 		Name: "s", Project: "NAVI",
 		Events: []EventKind{EventIssueAssigned, EventIssueStatusChanged},
 	}}})
-	seen, _ := newSeenStore(nil)
-	c.seen = seen
-	c.pollInterval = time.Hour
 	cl, _ := c.live.Get()
-	cl.selfStatus = seen
-	cl.selfWindow = selfStatusWindow(time.Hour)
+	c.cfg.PollInterval = time.Hour
+	seen, interval, err := c.wireInbound(cl, connector.Deps{ThoughtSystem: ts})
+	if err != nil {
+		t.Fatalf("wireInbound: %v", err)
+	}
+	c.live.Set(cl)
 
-	pollOnceNow(t, c, ts, seen, time.Hour) // assignment baseline
+	pollOnceNow(t, c, ts, seen, interval) // assignment baseline
 
 	addDoneStatus(f)
 	if _, err := cl.issueUpdate(context.Background(), map[string]any{
@@ -1216,14 +1217,14 @@ func TestInboundSuppressesOwnEchoOnlyOnce(t *testing.T) {
 		t.Fatalf("issueUpdate: %v", err)
 	}
 	setFakeIssueStatus(f, "tracker:status:Done")
-	pollOnceNow(t, c, ts, seen, time.Hour) // the echo: suppressed
+	pollOnceNow(t, c, ts, seen, interval) // the echo: suppressed
 	if got := ts.count(); got != 1 {
 		t.Fatalf("the own-write poll enqueued %d thoughts, want 1", got)
 	}
 
 	// A real change on the same issue afterwards is someone else's and must emit.
 	setFakeIssueStatus(f, "tracker:status:InProgress")
-	pollOnceNow(t, c, ts, seen, time.Hour)
+	pollOnceNow(t, c, ts, seen, interval)
 	if got := ts.count(); got != 2 {
 		t.Fatalf("enqueued %d thoughts, want 2: a real change after a suppressed echo was dropped", got)
 	}
@@ -1231,7 +1232,7 @@ func TestInboundSuppressesOwnEchoOnlyOnce(t *testing.T) {
 	// And back to the status the navi wrote: the record was consumed, so this is
 	// a new change, not a second echo.
 	setFakeIssueStatus(f, "tracker:status:Done")
-	pollOnceNow(t, c, ts, seen, time.Hour)
+	pollOnceNow(t, c, ts, seen, interval)
 	if got := ts.count(); got != 3 {
 		t.Fatalf("enqueued %d thoughts, want 3: the consumed self-write suppressed a later real change", got)
 	}
@@ -1257,14 +1258,17 @@ func TestInboundSelfStatusPersistsAcrossRestart(t *testing.T) {
 		Name: "s", Project: "NAVI",
 		Events: []EventKind{EventIssueAssigned, EventIssueStatusChanged},
 	}}})
-	seen1, err := newSeenStore(db)
-	if err != nil {
-		t.Fatalf("newSeenStore: %v", err)
-	}
+	// Point the connector at the database before wiring: wireInbound reads
+	// c.stateDB, so this is the store the test's polls will share.
+	c.stateDB = db
 	cl, _ := c.live.Get()
-	cl.selfStatus = seen1
-	cl.selfWindow = selfStatusWindow(time.Hour)
-	pollOnceNow(t, c, ts, seen1, time.Hour) // assignment baseline
+	c.cfg.PollInterval = time.Hour
+	seen1, interval, err := c.wireInbound(cl, connector.Deps{ThoughtSystem: ts})
+	if err != nil {
+		t.Fatalf("wireInbound: %v", err)
+	}
+	c.live.Set(cl)
+	pollOnceNow(t, c, ts, seen1, interval) // assignment baseline
 
 	addDoneStatus(f)
 	if _, err := cl.issueUpdate(context.Background(), map[string]any{
@@ -1275,13 +1279,14 @@ func TestInboundSelfStatusPersistsAcrossRestart(t *testing.T) {
 
 	// A fresh store over the same database stands in for a restart, and the new
 	// client's suppression reads the record the old one wrote.
-	seen2, _ := newSeenStore(db)
 	cl2 := newClient(c.cfg)
-	cl2.selfStatus = seen2
-	cl2.selfWindow = selfStatusWindow(time.Hour)
+	seen2, interval2, err := c.wireInbound(cl2, connector.Deps{ThoughtSystem: ts})
+	if err != nil {
+		t.Fatalf("wireInbound: %v", err)
+	}
 	c.live.Set(cl2)
 	setFakeIssueStatus(f, "tracker:status:Done")
-	pollOnceNow(t, c, ts, seen2, time.Hour)
+	pollOnceNow(t, c, ts, seen2, interval2)
 
 	if got := statusChangeThoughts(ts); got != 0 {
 		t.Fatalf("after a restart the recorded write came back as %d thoughts, want 0", got)
@@ -1303,25 +1308,22 @@ func TestInboundEmitsReturnToAStatusAfterAStaleSelfWriteRecordWasInvalidated(t *
 		Name: "s", Project: "NAVI",
 		Events: []EventKind{EventIssueAssigned, EventIssueStatusChanged},
 	}}})
-	seen, err := newSeenStore(nil)
-	if err != nil {
-		t.Fatalf("newSeenStore: %v", err)
-	}
-	c.seen = seen
-	c.pollInterval = time.Hour
 	cl, err := c.live.Get()
 	if err != nil {
 		t.Fatalf("live client: %v", err)
 	}
-	cl.selfStatus = seen
-	cl.selfWindow = selfStatusWindow(time.Hour)
-	// The client stamps the self-write record from its own clock, so the test
-	// must drive that clock too: with the wall clock the record's age is
-	// negative against this test's 1970 poll clock and the assertion below
-	// would fail for the wrong reason.
-	cl.now = func() time.Time { return time.UnixMilli(10_000) }
+	// wireInbound gives the client the connector's clock (client.now = c.clock),
+	// so this test's 1970 poll clock also stamps the self-write record; a
+	// wall-clock stamp would make the record's age negative against the poll
+	// clock and fail the assertion below for the wrong reason.
+	c.cfg.PollInterval = time.Hour
+	seen, interval, err := c.wireInbound(cl, connector.Deps{ThoughtSystem: ts})
+	if err != nil {
+		t.Fatalf("wireInbound: %v", err)
+	}
+	c.live.Set(cl)
 
-	pollOnceNow(t, c, ts, seen, time.Hour) // baseline: In Progress
+	pollOnceNow(t, c, ts, seen, interval) // baseline: In Progress
 	if got := ts.count(); got != 1 {
 		t.Fatalf("baseline enqueued %d thoughts, want 1", got)
 	}
@@ -1337,7 +1339,7 @@ func TestInboundEmitsReturnToAStatusAfterAStaleSelfWriteRecordWasInvalidated(t *
 	// is ever polled. That observation invalidates the (In Progress->Done)
 	// record: whatever it explained, it was not this change.
 	setFakeIssueStatus(f, "tracker:status:Backlog")
-	pollOnceNow(t, c, ts, seen, time.Hour)
+	pollOnceNow(t, c, ts, seen, interval)
 	if got := ts.count(); got != 2 {
 		t.Fatalf("the human change left %d thoughts in total, want 2", got)
 	}
@@ -1345,7 +1347,7 @@ func TestInboundEmitsReturnToAStatusAfterAStaleSelfWriteRecordWasInvalidated(t *
 	// Back to the status the navi had written, inside the window. The record is
 	// gone, so this is a real change and must be enqueued.
 	setFakeIssueStatus(f, "tracker:status:Done")
-	pollOnceNow(t, c, ts, seen, time.Hour)
+	pollOnceNow(t, c, ts, seen, interval)
 	if got := ts.count(); got != 3 {
 		t.Fatalf("enqueued %d thoughts, want 3: a stale self-write record suppressed a later real change", got)
 	}

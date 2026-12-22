@@ -204,7 +204,7 @@ func validateSubscription(s Subscription) error {
 // launches the poll loop bound to the navi's thought system. A declaration the
 // binding cannot serve fails Start (and thus the navi's run), so a
 // misconfiguration is visible at composition rather than as missing work.
-func (c *Connector) startInbound(ctx context.Context, deps connector.Deps) error {
+func (c *Connector) startInbound(ctx context.Context, deps connector.Deps, seen *seenStore, interval time.Duration) error {
 	if len(c.cfg.Subscriptions) == 0 {
 		return nil
 	}
@@ -221,33 +221,12 @@ func (c *Connector) startInbound(ctx context.Context, deps connector.Deps) error
 			return fmt.Errorf("huly: %w", err)
 		}
 	}
-	seen, err := newSeenStore(c.stateDB)
-	if err != nil {
-		return err
-	}
-	if c.stateDB == nil && deps.Log != nil {
-		deps.Log.Warn("huly: inbound dedupe and poll watermark are in-memory only; a restart may replay a redelivery (wire WithStateStore)")
-	}
 	// An account with no Person record has no "my issues" to poll; surface it
 	// once rather than as a silent no-op every cycle.
 	if cl, err := c.live.Get(); err == nil {
 		if pid, _ := cl.myPersonID(ctx); pid == "" && deps.Log != nil {
 			deps.Log.Warn("huly: the account has no Person record; inbound has no \"my issues\" to poll")
 		}
-	}
-	interval := c.cfg.PollInterval
-	if interval <= 0 {
-		interval = DefaultPollInterval
-	}
-	// The inbound half and the egress tools must share one seen store: the
-	// tools record what they wrote, the poll reads it back to drop the echo of
-	// the navi's own write (NAVI-692). The store lives on the connector so both
-	// halves reach it, not only the poll goroutine.
-	c.seen = seen
-	c.pollInterval = interval
-	if cl, err := c.live.Get(); err == nil {
-		cl.selfStatus = seen
-		cl.selfWindow = selfStatusWindow(interval)
 	}
 	pollCtx, cancel := context.WithCancel(ctx)
 	c.pollCancel = cancel
@@ -257,6 +236,34 @@ func (c *Connector) startInbound(ctx context.Context, deps connector.Deps) error
 		c.pollLoop(pollCtx, deps, seen, interval)
 	}()
 	return nil
+}
+
+// wireInbound builds the inbound seen store and wires it, and the self-write
+// suppression window and clocks, onto the client the egress tools will use. It
+// runs BEFORE the client is published, so the published client is never mutated
+// and a wiring failure publishes nothing.
+func (c *Connector) wireInbound(client *Client, deps connector.Deps) (*seenStore, time.Duration, error) {
+	seen, err := newSeenStore(c.stateDB)
+	if err != nil {
+		return nil, 0, err
+	}
+	if c.stateDB == nil && deps.Log != nil {
+		deps.Log.Warn("huly: inbound dedupe and poll watermark are in-memory only; a restart may replay a redelivery (wire WithStateStore)")
+	}
+	interval := c.cfg.PollInterval
+	if interval <= 0 {
+		interval = DefaultPollInterval
+	}
+	// The inbound half and the egress tools share one seen store: the tools
+	// record what they wrote, the poll reads it back to drop the echo of the
+	// navi's own write (NAVI-692).
+	client.selfStatus = seen
+	client.selfWindow = selfStatusWindow(interval)
+	client.now = c.clock
+	if deps.Log != nil {
+		client.warn = deps.Log.Warn
+	}
+	return seen, interval, nil
 }
 
 // pollLoop polls immediately, then on the interval, until ctx is cancelled.

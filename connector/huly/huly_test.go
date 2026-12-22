@@ -618,7 +618,7 @@ func TestIssueUpdateSetsStatusAssigneeAndPriority(t *testing.T) {
 	client, _ := live.Get()
 
 	out, err := client.issueUpdate(context.Background(), map[string]any{
-		"issue": "NAVI-408", "status": "In Progress", "assignee": "bastilli", "priority": "high",
+		"issue": "NAVI-408", "status": "Backlog", "assignee": "bastilli", "priority": "high",
 	})
 	if err != nil {
 		t.Fatalf("issueUpdate: %v", err)
@@ -641,7 +641,7 @@ func TestIssueUpdateSetsStatusAssigneeAndPriority(t *testing.T) {
 		t.Errorf("author = %v, want the account's primary social id", tx["modifiedBy"])
 	}
 	set, _ := tx["operations"].(map[string]any)
-	if set["status"] != "tracker:status:InProgress" {
+	if set["status"] != "tracker:status:Backlog" {
 		t.Errorf("status = %v, want the resolved reference", set["status"])
 	}
 	if set["assignee"] != "6aa2a3038376b1c099c0403d" {
