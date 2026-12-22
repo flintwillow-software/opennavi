@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"testing"
@@ -82,6 +83,16 @@ func inboundClient(t *testing.T, f *fakeHuly, cfg Config) *Connector {
 func pollOnceNow(t *testing.T, c *Connector, ts *fakeTS, seen *seenStore, interval time.Duration) {
 	t.Helper()
 	c.pollOnce(context.Background(), connector.Deps{ThoughtSystem: ts}, seen, interval)
+}
+
+// pollOnceNowLog drives one poll with a captured logger, so a test can assert
+// what the connector logged as well as what it enqueued.
+func pollOnceNowLog(t *testing.T, c *Connector, ts *fakeTS, seen *seenStore, interval time.Duration, logged *strings.Builder) {
+	t.Helper()
+	c.pollOnce(context.Background(), connector.Deps{
+		ThoughtSystem: ts,
+		Log:           slog.New(slog.NewTextHandler(logged, nil)),
+	}, seen, interval)
 }
 
 // TestInboundAssignedIssueEnqueuesThought is NAVI-561's critical path: a human
@@ -1036,5 +1047,67 @@ func TestInboundDuplicateCommentIDIsCollapsedByTheQueueBackstop(t *testing.T) {
 	}
 	if got := len(q.GetThoughts()); got != 1 {
 		t.Fatalf("queued %d thoughts, want 1 (the id backstop collapsed them)", got)
+	}
+}
+
+// TestInboundDescriptionReadFailureStillEmitsTheEvent pins the degradation the
+// review asked for: when the collaborator refuses to serve an issue's
+// description, the assignment is still one thought — a notification is never
+// lost for a missing description — its context carries no description text, and
+// the failure is logged rather than swallowed. The loss would otherwise be
+// permanent and silent: Body is baked in at enqueue time and the event is
+// marked seen.
+func TestInboundDescriptionReadFailureStillEmitsTheEvent(t *testing.T) {
+	f := newFakeHuly(t)
+	withDescription(f, "ref-1", markupParagraphs("A description that cannot be read."))
+	f.failCollaborator = true
+	ts := &fakeTS{}
+	c := inboundClient(t, f, Config{Subscriptions: []Subscription{{
+		Name: "assigned", Project: "NAVI", Events: []EventKind{EventIssueAssigned},
+	}}})
+	seen, err := newSeenStore(nil)
+	if err != nil {
+		t.Fatalf("newSeenStore: %v", err)
+	}
+	var logged strings.Builder
+	pollOnceNowLog(t, c, ts, seen, time.Hour, &logged)
+
+	if ts.count() != 1 {
+		t.Fatalf("enqueued %d thoughts, want 1: a failed description read must not drop the event", ts.count())
+	}
+	got := ts.GetThoughts()[0]
+	if got.Metadata["event"] != string(EventIssueAssigned) {
+		t.Errorf("event = %q, want issue_assigned", got.Metadata["event"])
+	}
+	if !strings.Contains(got.Context, "NAVI-408") {
+		t.Errorf("context = %q, want the issue lines even without a description", got.Context)
+	}
+	if strings.Contains(got.Context, "A description that cannot be read.") {
+		t.Errorf("context = %q, want no description text when the read failed", got.Context)
+	}
+	if !strings.Contains(logged.String(), "issue description unavailable") {
+		t.Errorf("log = %q, want a line about the unavailable description", logged.String())
+	}
+}
+
+// TestInboundCommentOnlySubscriptionFetchesNoDescription pins the gating: a
+// subscription that declares only the comment kind never pays a collaborator
+// RPC for a first-sighting issue, because pollOnce's kind filter would drop that
+// event anyway. The description is seeded, so an ungated fetch would show up.
+func TestInboundCommentOnlySubscriptionFetchesNoDescription(t *testing.T) {
+	f := newFakeHuly(t)
+	withDescription(f, "ref-1", markupParagraphs("A description nobody asked for."))
+	ts := &fakeTS{}
+	c := inboundClient(t, f, Config{Subscriptions: []Subscription{{
+		Name: "c", Project: "NAVI", Events: []EventKind{EventCommentOnMyIssue},
+	}}})
+	seen, err := newSeenStore(nil)
+	if err != nil {
+		t.Fatalf("newSeenStore: %v", err)
+	}
+	pollOnceNow(t, c, ts, seen, time.Hour)
+
+	if calls := collabCalls(f); len(calls) != 0 {
+		t.Errorf("collaborator calls = %v, want none for a comment-only subscription", calls)
 	}
 }
