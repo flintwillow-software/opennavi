@@ -48,6 +48,12 @@ func discardLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
 
+// capturingLogger is discardLogger's sibling for tests that must READ what the
+// connector logged: the records land in buf instead of io.Discard.
+func capturingLogger(buf *bytes.Buffer) *slog.Logger {
+	return slog.New(slog.NewTextHandler(buf, nil))
+}
+
 // interactionRequest builds a delivery as Discord would send it.
 func interactionRequest(ts, sig string, body []byte) *http.Request {
 	r := httptest.NewRequest(http.MethodPost, DefaultWebhookRoute, bytes.NewReader(body))

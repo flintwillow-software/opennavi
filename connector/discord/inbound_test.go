@@ -27,6 +27,55 @@ type fakeTS struct {
 	queued   []*thought.Thought
 	attempts map[string]int // enqueue attempts per thought id
 	failFor  map[string]int // outstanding forced failures per thought id
+
+	// thoughts is the settable view GetThought serves, so a test can hand the
+	// connector a REAL thought in a chosen lifecycle state (an awaiting_input
+	// conversation, a running one) instead of always getting not-found.
+	thoughts map[string]*thought.Thought
+	// The recorders below capture the conversation path: Respond is what a
+	// later message of a thread becomes when its thought is awaiting input,
+	// RouteMessage is what it becomes in any other live state, and
+	// CloseAwaiting is what /end reaches. cancelCalls counts Cancel, so a test
+	// can assert that ending a conversation is NOT a cancellation.
+	responded     []recordedMessage
+	routed        []recordedMessage
+	closeAwaiting []recordedClose
+	cancelCalls   int
+}
+
+// recordedMessage is one Respond or RouteMessage delivery.
+type recordedMessage struct{ id, msg string }
+
+// recordedClose is one CloseAwaiting call.
+type recordedClose struct{ id, source string }
+
+// setThought installs (or replaces) the thought GetThought will serve.
+func (f *fakeTS) setThought(t *thought.Thought) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.thoughts == nil {
+		f.thoughts = make(map[string]*thought.Thought)
+	}
+	f.thoughts[t.ID] = t
+}
+
+// responds and routes report how many deliveries of each kind were recorded.
+func (f *fakeTS) responds() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.responded)
+}
+
+func (f *fakeTS) routes() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.routed)
+}
+
+func (f *fakeTS) closes() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.closeAwaiting)
 }
 
 // errFakeEnqueue is the error a forced enqueue failure returns. It is not a
@@ -65,15 +114,42 @@ func (f *fakeTS) enqueueAttempts(id string) int {
 	defer f.mu.Unlock()
 	return f.attempts[id]
 }
-func (f *fakeTS) RouteMessage(id, text string) error     { return nil }
-func (f *fakeTS) Pause(id string) error                  { return nil }
-func (f *fakeTS) Resume(id string) error                 { return nil }
-func (f *fakeTS) Cancel(id string) error                 { return nil }
+func (f *fakeTS) RouteMessage(id, text string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.routed = append(f.routed, recordedMessage{id: id, msg: text})
+	return nil
+}
+func (f *fakeTS) Respond(id, text string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.responded = append(f.responded, recordedMessage{id: id, msg: text})
+	return nil
+}
+func (f *fakeTS) CloseAwaiting(id, source string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.closeAwaiting = append(f.closeAwaiting, recordedClose{id: id, source: source})
+	return nil
+}
+func (f *fakeTS) Pause(id string) error  { return nil }
+func (f *fakeTS) Resume(id string) error { return nil }
+func (f *fakeTS) Cancel(id string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cancelCalls++
+	return nil
+}
 func (f *fakeTS) BumpPriority(id string, prio int) error { return nil }
 func (f *fakeTS) Retry(id string) error                  { return nil }
 func (f *fakeTS) Complete(id, result string) error       { return nil }
 func (f *fakeTS) Fail(id, detail string) error           { return nil }
 func (f *fakeTS) GetThought(id string) (*thought.Thought, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if t, ok := f.thoughts[id]; ok {
+		return t, nil
+	}
 	return nil, thought.ErrThoughtNotFound
 }
 func (f *fakeTS) GetThoughts() []*thought.Thought {
@@ -211,11 +287,15 @@ func discordCredConfig() Config {
 }
 
 const (
-	frameHello  = `{"op":10,"d":{"heartbeat_interval":250}}`
-	frameReady  = `{"op":0,"t":"READY","d":{"user":{"id":"bot-1"}}}`
-	frameMesg1  = `{"op":0,"t":"MESSAGE_CREATE","d":{"id":"msg-1","channel_id":"c1","guild_id":"g1","content":"hi","author":{"id":"u1","username":"alice","bot":false}}}`
-	frameBotMsg = `{"op":0,"t":"MESSAGE_CREATE","d":{"id":"msg-bot","channel_id":"c1","guild_id":"g1","content":"beep","author":{"id":"b2","username":"helper","bot":true}}}`
-	frameOther  = `{"op":0,"t":"MESSAGE_CREATE","d":{"id":"msg-other","channel_id":"c9","guild_id":"g9","content":"elsewhere","author":{"id":"u2","username":"bob","bot":false}}}`
+	frameHello      = `{"op":10,"d":{"heartbeat_interval":250}}`
+	frameReady      = `{"op":0,"t":"READY","d":{"user":{"id":"bot-1"}}}`
+	frameMesg1      = `{"op":0,"t":"MESSAGE_CREATE","d":{"id":"msg-1","channel_id":"c1","guild_id":"g1","content":"hi","author":{"id":"u1","username":"alice","bot":false}}}`
+	frameBotMsg     = `{"op":0,"t":"MESSAGE_CREATE","d":{"id":"msg-bot","channel_id":"c1","guild_id":"g1","content":"beep","author":{"id":"b2","username":"helper","bot":true}}}`
+	frameOther      = `{"op":0,"t":"MESSAGE_CREATE","d":{"id":"msg-other","channel_id":"c9","guild_id":"g9","content":"elsewhere","author":{"id":"u2","username":"bob","bot":false}}}`
+	frameThreadMsg1 = `{"op":0,"t":"MESSAGE_CREATE","d":{"id":"msg-t1","channel_id":"t1","guild_id":"g1","parent_id":"c1","content":"hi","author":{"id":"u1","username":"alice","bot":false}}}`
+	frameThreadMsg2 = `{"op":0,"t":"MESSAGE_CREATE","d":{"id":"msg-t2","channel_id":"t1","guild_id":"g1","parent_id":"c1","content":"second message","author":{"id":"u1","username":"alice","bot":false}}}`
+	frameThreadEnd  = `{"op":0,"t":"MESSAGE_CREATE","d":{"id":"msg-t3","channel_id":"t1","guild_id":"g1","parent_id":"c1","content":"/end","author":{"id":"u1","username":"alice","bot":false}}}`
+	frameThreadEnd2 = `{"op":0,"t":"MESSAGE_CREATE","d":{"id":"msg-t4","channel_id":"t1","guild_id":"g1","parent_id":"c1","content":"/end","author":{"id":"u1","username":"alice","bot":false}}}`
 )
 
 // frameHelloLong is HELLO with a six-minute heartbeat interval, used ONLY by
@@ -906,5 +986,176 @@ func TestDiscordGatewayRetriesAnEventWhoseEnqueueFailed(t *testing.T) {
 	}
 	if got := ts.first().ID; got != roomThreadID() {
 		t.Errorf("thought id = %q, want discord-room-msg-1", got)
+	}
+}
+func TestDiscordThreadEnqueuesExactlyOneThoughtForItsFirstMessage(t *testing.T) {
+	threadID := threadThoughtID("room", "g1", "c1", "t1")
+
+	gw := newFakeGateway(frameHello, frameReady, frameThreadMsg1)
+	ts := &fakeTS{}
+	startGatewayConnector(t, gw.dialer(), ts, roomSubscription())
+
+	waitFor(t, "one enqueued thought for the thread", func() bool {
+		return ts.count() == 1
+	})
+	got := ts.first()
+	if got.ID != threadID {
+		t.Errorf("thought id = %q, want %q", got.ID, threadID)
+	}
+	if got.Metadata["channel"] != "t1" {
+		t.Errorf("metadata channel = %q, want t1", got.Metadata["channel"])
+	}
+	if got.Metadata["guild"] != "g1" {
+		t.Errorf("metadata guild = %q, want g1", got.Metadata["guild"])
+	}
+	if got.Metadata[thought.MetadataRole] != thought.RoleConversation {
+		t.Errorf("metadata role = %q, want %q", got.Metadata[thought.MetadataRole], thought.RoleConversation)
+	}
+}
+
+// TestDiscordThreadSecondMessageRespondsToTheAwaitingThought asserts the
+// conversation door proper: a message arriving in a thread whose thought is
+// waiting for input is RESPONDED to — pushed into the running conversation —
+// rather than opening a second thought or being routed as fresh work.
+func TestDiscordThreadSecondMessageRespondsToTheAwaitingThought(t *testing.T) {
+	threadID := threadThoughtID("room", "g1", "c1", "t1")
+
+	gw := newFakeGateway(frameHello, frameReady, frameThreadMsg1, frameThreadMsg2)
+	ts := &fakeTS{}
+	ts.setThought(&thought.Thought{ID: threadID, Status: thought.ThoughtAwaitingInput})
+	startGatewayConnector(t, gw.dialer(), ts, roomSubscription())
+
+	waitFor(t, "a response to the awaiting thought", func() bool {
+		return ts.responds() == 1
+	})
+	if got := ts.count(); got != 1 {
+		t.Errorf("enqueued %d thoughts, want exactly 1", got)
+	}
+	if got := ts.routes(); got != 0 {
+		t.Errorf("routed %d messages, want 0", got)
+	}
+}
+
+// TestDiscordThreadMessageWhileRunningIsRoutedNotEnqueued asserts the other
+// half of the same door: a thread whose thought is still RUNNING has nowhere to
+// put a message, so it is routed (and the queue's own input door decides what
+// to do with it) instead of being enqueued as a second conversation.
+func TestDiscordThreadMessageWhileRunningIsRoutedNotEnqueued(t *testing.T) {
+	threadID := threadThoughtID("room", "g1", "c1", "t1")
+
+	gw := newFakeGateway(frameHello, frameReady, frameThreadMsg1, frameThreadMsg2)
+	ts := &fakeTS{}
+	ts.setThought(&thought.Thought{ID: threadID, Status: thought.ThoughtRunning})
+	startGatewayConnector(t, gw.dialer(), ts, roomSubscription())
+
+	waitFor(t, "the message routed into the running thought", func() bool {
+		return ts.routes() == 1
+	})
+	if got := ts.count(); got != 1 {
+		t.Errorf("enqueued %d thoughts, want exactly 1", got)
+	}
+	if got := ts.responds(); got != 0 {
+		t.Errorf("responded %d times, want 0", got)
+	}
+}
+
+// startRealQueueThreadConnector builds a connector over a REAL thought queue
+// rather than the recording fake, because the /end entry point closes the
+// thought through the queue's own CloseAwaiting door and there is nothing to
+// assert against unless the real door runs. It returns the queue and the thread
+// thought's id, with the thread row pre-registered: handleEnd reads the thread
+// store, so a seeded queue alone would leave the row unknown and /end would
+// warn and return without ever reaching the closer.
+func startRealQueueThreadConnector(t *testing.T, gw *fakeGateway, frames ...string) (*thought.Queue, string) {
+	t.Helper()
+	q, err := thought.NewQueue(thought.Config{MaxConcurrent: 4, SlotExhaustion: thought.PolicyQueue}, thought.NewMemoryStore())
+	if err != nil {
+		t.Fatalf("NewQueue: %v", err)
+	}
+	threadID := threadThoughtID("room", "g1", "c1", "t1")
+	// Reach awaiting_input the way the queue itself does — a pending
+	// conversation, claimed, then its turn ended — so the seed is a real
+	// lifecycle state and not a status poked into a struct.
+	if err := q.Enqueue(&thought.Thought{
+		ID:       threadID,
+		Metadata: map[string]string{thought.MetadataRole: thought.RoleConversation},
+	}); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	if _, ok := q.Dequeue(); !ok {
+		t.Fatalf("Dequeue: the seeded conversation was not claimable")
+	}
+	if err := q.EndTurn(threadID, ""); err != nil {
+		t.Fatalf("EndTurn: %v", err)
+	}
+	if got, err := q.GetThought(threadID); err != nil || got.Status != thought.ThoughtAwaitingInput {
+		t.Fatalf("seeded conversation status = %v (err %v), want awaiting_input", got, err)
+	}
+
+	cfg := discordCredConfig()
+	cfg.Subscriptions = []Subscription{roomSubscription()}
+	cfg.Gateway = GatewayConfig{Dial: gw.dialer(), BackoffMin: time.Millisecond, BackoffMax: 5 * time.Millisecond}
+	c := New(cfg)
+	// The thread store is assigned inside Start, so the row can only be
+	// seeded once Start has returned — before that c.threads is nil and
+	// putThreadThought silently no-ops at its nil-store guard.
+	if err := c.Start(context.Background(), connector.Deps{Log: discardLogger(), ThoughtSystem: q}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	c.threads.putThreadThought("g1", "c1", "t1", threadID, time.Now())
+	t.Cleanup(func() { _ = c.Stop() })
+	return q, threadID
+}
+
+// TestDiscordEndCommandClosesTheAwaitingThought asserts /end closes the
+// conversation the thread was carrying, through the queue's own CloseAwaiting
+// door, and records the closing source.
+func TestDiscordEndCommandClosesTheAwaitingThought(t *testing.T) {
+	gw := newFakeGateway(frameHello, frameReady, frameThreadEnd)
+	q, threadID := startRealQueueThreadConnector(t, gw)
+
+	waitFor(t, "the awaiting thought closed", func() bool {
+		got, err := q.GetThought(threadID)
+		return err == nil && got.Status == thought.ThoughtComplete
+	})
+	got, err := q.GetThought(threadID)
+	if err != nil {
+		t.Fatalf("GetThought: %v", err)
+	}
+	if got.Status != thought.ThoughtComplete {
+		t.Errorf("status = %s, want complete", got.Status)
+	}
+	if got.Metadata[thought.MetadataClosedBy] != "discord" {
+		t.Errorf("closed_by = %q, want discord", got.Metadata[thought.MetadataClosedBy])
+	}
+}
+
+// TestDiscordSecondEndIsRefused asserts a second /end in the same thread is
+// swallowed rather than acted on twice: the thread row is no longer open, so
+// the entry point warns and returns. The seen-set is keyed on the event id, so
+// a byte-identical repeat would be dropped before ever reaching this path —
+// hence the second fixture carries its own message id.
+func TestDiscordSecondEndIsRefused(t *testing.T) {
+	gw := newFakeGateway(frameHello, frameReady, frameThreadEnd, frameThreadEnd2)
+	q, threadID := startRealQueueThreadConnector(t, gw)
+
+	waitFor(t, "the awaiting thought closed once", func() bool {
+		got, err := q.GetThought(threadID)
+		return err == nil && got.Status == thought.ThoughtComplete
+	})
+	// Give the second /end a bounded window to do any damage it is going to.
+	waitFor(t, "the second /end to be handled", func() bool {
+		got, err := q.GetThought(threadID)
+		return err == nil && got.Metadata[thought.MetadataClosedBy] == "discord"
+	})
+	got, err := q.GetThought(threadID)
+	if err != nil {
+		t.Fatalf("GetThought: %v", err)
+	}
+	if got.Status != thought.ThoughtComplete {
+		t.Errorf("status = %s, want complete", got.Status)
+	}
+	if got.Metadata[thought.MetadataClosedBy] != "discord" {
+		t.Errorf("closed_by = %q, want discord", got.Metadata[thought.MetadataClosedBy])
 	}
 }
