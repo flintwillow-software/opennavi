@@ -932,6 +932,15 @@ the model noticed an inaccuracy at the end of a stage and moved on.
   allows — is closed against the sinks it ends at and re-closed when it grows: the
   check for the earlier, smaller sink set is superseded and, if it has not
   started, cancelled first. A check that already ran is kept.
+  A **memory cleanup** is excluded from BOTH the subject reading and the stage
+  reading: it descends from the plan it tidied, so it is never the thought that
+  closes a plan and never a stage of one (ADR 0039 decision 5;
+  `navi/cleanup.go`). A **check's follow-up** — the one bounded follow-up a
+  check may queue after finding a real gap — is **terminal**: it is recognised
+  structurally from its dependency on a synthesized check (the `verify-` id
+  prefix and `IsVerification()`), never from model-supplied metadata, so it is
+  neither a plan stage nor ever closed over (ADR 0016 decision 3; see
+  `../adr/0055-a-check-follow-up-is-terminal.md`).
 - **Plan close has two triggers: completion and a graph change.** A rewire can
   make a plan succeed with no `EventCompleted` firing at all — removing a
   pending member from the component, or attaching an already-complete thought —
