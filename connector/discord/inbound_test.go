@@ -1,6 +1,7 @@
 package discord
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -1157,5 +1158,138 @@ func TestDiscordSecondEndIsRefused(t *testing.T) {
 	}
 	if got.Metadata[thought.MetadataClosedBy] != "discord" {
 		t.Errorf("closed_by = %q, want discord", got.Metadata[thought.MetadataClosedBy])
+	}
+}
+
+// TestDiscordThreadRestartDoesNotSpawnASecondThought asserts the deterministic
+// thread id is the backstop a restart leans on: a fresh connector has forgotten
+// the thread row entirely (the in-memory seen-set forgets with it), so the
+// redelivered first message takes the fresh-conversation path — and derives the
+// same id, which the queue's own duplicate door refuses. The thread still
+// carries exactly one conversation.
+func TestDiscordThreadRestartDoesNotSpawnASecondThought(t *testing.T) {
+	threadID := threadThoughtID("room", "g1", "c1", "t1")
+	q, err := thought.NewQueue(thought.Config{MaxConcurrent: 4, SlotExhaustion: thought.PolicyQueue}, thought.NewMemoryStore())
+	if err != nil {
+		t.Fatalf("NewQueue: %v", err)
+	}
+	// The thought the FIRST connector opened for this thread, before the
+	// restart: pending, waiting to be claimed, keyed on the deterministic id.
+	if err := q.Enqueue(&thought.Thought{
+		ID:       threadID,
+		Prompt:   "conversation",
+		Status:   thought.ThoughtPending,
+		Metadata: map[string]string{thought.MetadataRole: thought.RoleConversation},
+	}); err != nil {
+		t.Fatalf("Enqueue (first run): %v", err)
+	}
+
+	gw := newFakeGateway(frameHello, frameReady, frameThreadMsg1)
+	cfg := discordCredConfig()
+	cfg.Subscriptions = []Subscription{roomSubscription()}
+	cfg.Gateway = GatewayConfig{Dial: gw.dialer(), BackoffMin: time.Millisecond, BackoffMax: 5 * time.Millisecond}
+	c := New(cfg)
+	if err := c.Start(context.Background(), connector.Deps{Log: discardLogger(), ThoughtSystem: q}); err != nil {
+		t.Fatalf("Start (restart): %v", err)
+	}
+	t.Cleanup(func() { _ = c.Stop() })
+
+	waitFor(t, "the session to be established", func() bool { return len(gw.sentFrames()) >= 2 })
+	// Give the redelivery a bounded window to spawn anything it is going to.
+	time.Sleep(100 * time.Millisecond)
+	if got := len(q.GetThoughts()); got != 1 {
+		t.Fatalf("the restarted connector holds %d thoughts, want 1 (the deterministic id must refuse the second)", got)
+	}
+	one, err := q.GetThought(threadID)
+	if err != nil {
+		t.Fatalf("GetThought: %v", err)
+	}
+	if one.ID != threadID {
+		t.Errorf("thought id = %q, want %q", one.ID, threadID)
+	}
+}
+
+// TestDiscordQuietThreadStaysAwaitingIndefinitely asserts nothing but /end
+// closes a conversation: a thread whose thought is awaiting input, with no
+// further message and no end command, is still awaiting input after a window
+// and its connector is still running. There is no idle timeout to race.
+func TestDiscordQuietThreadStaysAwaitingIndefinitely(t *testing.T) {
+	gw := newFakeGateway(frameHello, frameReady)
+	q, threadID := startRealQueueThreadConnector(t, gw)
+
+	time.Sleep(150 * time.Millisecond)
+	got, err := q.GetThought(threadID)
+	if err != nil {
+		t.Fatalf("GetThought: %v", err)
+	}
+	if got.Status != thought.ThoughtAwaitingInput {
+		t.Errorf("status = %s, want awaiting_input (a quiet thread must not be closed by anything but /end)", got.Status)
+	}
+	if src := got.Metadata[thought.MetadataClosedBy]; src != "" {
+		t.Errorf("closed_by = %q, want empty", src)
+	}
+	if gw.closedOnce() {
+		t.Error("the connector's session was closed; a quiet thread must leave it running")
+	}
+}
+
+// TestDiscordGatewayRefusedCredentialIsInertNotFatal asserts a credential the
+// environment will not resolve warns and starts NOTHING, rather than failing
+// Start or half-starting a loop. The declaration is otherwise valid, so the
+// credential is the only reason there is no gateway.
+func TestDiscordGatewayRefusedCredentialIsInertNotFatal(t *testing.T) {
+	gw := newFakeGateway(frameHello, frameReady, frameThreadMsg1)
+	cfg := Config{
+		Credential: "DISCORD_BOT_TOKEN",
+		Env:        func(string) string { return "" },
+	}
+	cfg.Subscriptions = []Subscription{roomSubscription()}
+	cfg.Gateway = GatewayConfig{Dial: gw.dialer(), BackoffMin: time.Millisecond, BackoffMax: 5 * time.Millisecond}
+	ts := &fakeTS{}
+	var buf bytes.Buffer
+	c := New(cfg)
+	if err := c.Start(context.Background(), connector.Deps{Log: capturingLogger(&buf), ThoughtSystem: ts}); err != nil {
+		t.Fatalf("Start: %v (an unresolved credential is inert, not fatal)", err)
+	}
+	t.Cleanup(func() { _ = c.Stop() })
+
+	time.Sleep(50 * time.Millisecond)
+	if n := ts.count(); n != 0 {
+		t.Errorf("enqueued %d thoughts with no credential, want 0", n)
+	}
+	if buf.Len() == 0 {
+		t.Error("nothing was logged; an inert start must say why")
+	}
+	if gw.closedOnce() {
+		t.Error("the gateway was dialled despite the missing credential; the loop should never have started")
+	}
+}
+
+// TestDiscordGatewayHealthFailureIsInertNotFatal asserts a gateway that cannot
+// be reached does not take the connector down with it: Start still returns nil,
+// the loop stays inert, nothing is enqueued and nothing panics.
+func TestDiscordGatewayHealthFailureIsInertNotFatal(t *testing.T) {
+	cfg := discordCredConfig()
+	cfg.Subscriptions = []Subscription{roomSubscription()}
+	cfg.Gateway = GatewayConfig{
+		Dial: func(context.Context, string) (gatewayConn, error) {
+			return nil, errors.New("dial refused")
+		},
+		BackoffMin: time.Millisecond,
+		BackoffMax: 5 * time.Millisecond,
+	}
+	ts := &fakeTS{}
+	c := New(cfg)
+	if err := c.Start(context.Background(), connector.Deps{Log: discardLogger(), ThoughtSystem: ts}); err != nil {
+		t.Fatalf("Start: %v (an unreachable gateway is inert, not fatal)", err)
+	}
+	t.Cleanup(func() { _ = c.Stop() })
+
+	time.Sleep(50 * time.Millisecond)
+	if n := ts.count(); n != 0 {
+		t.Errorf("enqueued %d thoughts with no gateway, want 0", n)
+	}
+	if err := c.Stop(); err != nil {
+		t.Errorf("Stop: %v", err)
 	}
 }
