@@ -107,7 +107,7 @@ func TestInboundAssignedIssueEnqueuesThought(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newSeenStore: %v", err)
 	}
-	seen.setStatus("NAVI-000-baseline", "tracker:status:Backlog", c.clock())
+	warmBaseline(seen, "assigned", c.clock())
 	pollOnceNow(t, c, ts, seen, time.Hour)
 
 	if ts.count() != 1 {
@@ -147,7 +147,7 @@ func TestInboundAssignedIssueContextCarriesTheDescription(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newSeenStore: %v", err)
 	}
-	seen.setStatus("NAVI-000-baseline", "tracker:status:Backlog", c.clock())
+	warmBaseline(seen, "assigned", c.clock())
 	pollOnceNow(t, c, ts, seen, time.Hour)
 
 	if ts.count() != 1 {
@@ -205,7 +205,7 @@ func TestInboundIssueWithNoDescriptionStillEmits(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newSeenStore: %v", err)
 	}
-	seen.setStatus("NAVI-000-baseline", "tracker:status:Backlog", c.clock())
+	warmBaseline(seen, "assigned", c.clock())
 	pollOnceNow(t, c, ts, seen, time.Hour)
 
 	if ts.count() != 1 {
@@ -228,7 +228,7 @@ func TestInboundDedupesAcrossPolls(t *testing.T) {
 		Name: "assigned", Project: "NAVI", Events: []EventKind{EventIssueAssigned},
 	}}})
 	seen, _ := newSeenStore(nil)
-	seen.setStatus("NAVI-000-baseline", "tracker:status:Backlog", c.clock())
+	warmBaseline(seen, "assigned", c.clock())
 	pollOnceNow(t, c, ts, seen, time.Hour)
 	pollOnceNow(t, c, ts, seen, time.Hour)
 	if ts.count() != 1 {
@@ -335,7 +335,7 @@ func TestInboundSeenSetPersistsAcrossRestart(t *testing.T) {
 		Name: "assigned", Project: "NAVI", Events: []EventKind{EventIssueAssigned},
 	}}})
 	seen1, _ := newSeenStore(db)
-	seen1.setStatus("NAVI-000-baseline", "tracker:status:Backlog", c.clock())
+	warmBaseline(seen1, "assigned", c.clock())
 	pollOnceNow(t, c, ts, seen1, time.Hour)
 	if ts.count() != 1 {
 		t.Fatalf("first poll enqueued %d, want 1", ts.count())
@@ -481,7 +481,7 @@ func TestInboundAssignedIssuesFollowKeysetPaging(t *testing.T) {
 		Name: "assigned", Project: "NAVI", Events: []EventKind{EventIssueAssigned},
 	}}})
 	seen, _ := newSeenStore(nil)
-	seen.setStatus("NAVI-000-baseline", "tracker:status:Backlog", c.clock())
+	warmBaseline(seen, "assigned", c.clock())
 	pollOnceNow(t, c, ts, seen, time.Hour)
 
 	if got := ts.count(); got != total {
@@ -727,7 +727,7 @@ func TestInboundUnsetHintLandsAtTheDefault(t *testing.T) {
 		// Priority deliberately unset.
 	}}})
 	seen, _ := newSeenStore(nil)
-	seen.setStatus("NAVI-000-baseline", "tracker:status:Backlog", c.clock())
+	warmBaseline(seen, "assigned", c.clock())
 	pollOnceNow(t, c, ts, seen, time.Hour)
 
 	if ts.count() != 1 {
@@ -775,7 +775,7 @@ func TestInboundIssuePriorityDrivesTheHint(t *testing.T) {
 				Priority: tc.subHint,
 			}}})
 			seen, _ := newSeenStore(nil)
-			seen.setStatus("NAVI-000-baseline", "tracker:status:Backlog", c.clock())
+			warmBaseline(seen, "assigned", c.clock())
 			pollOnceNow(t, c, ts, seen, time.Hour)
 
 			if ts.count() != 1 {
@@ -808,7 +808,7 @@ func TestInboundUrgentIssueActuallyPreempts(t *testing.T) {
 			Priority: subHint,
 		}}})
 		seen, _ := newSeenStore(nil)
-		seen.setStatus("NAVI-000-baseline", "tracker:status:Backlog", c.clock())
+		warmBaseline(seen, "assigned", c.clock())
 		pollOnceNow(t, c, ts, seen, time.Hour)
 		if ts.count() != 1 {
 			t.Fatalf("enqueued %d thoughts, want 1", ts.count())
@@ -1079,7 +1079,7 @@ func TestInboundDescriptionReadFailureStillEmitsTheEvent(t *testing.T) {
 		t.Fatalf("newSeenStore: %v", err)
 	}
 	var logged strings.Builder
-	seen.setStatus("NAVI-000-baseline", "tracker:status:Backlog", c.clock())
+	warmBaseline(seen, "assigned", c.clock())
 	pollOnceNowLog(t, c, ts, seen, time.Hour, &logged)
 
 	if ts.count() != 1 {
@@ -1153,6 +1153,19 @@ func setFakeIssueStatus(f *fakeHuly, status string) {
 	f.issues[0]["status"] = status
 }
 
+// warmBaseline warms BOTH halves of the warm path for a test whose poll must
+// see a subscription that is already seeded: it records the baseline STATUS row
+// (so a later change reads as a transition) and it records the EXPLICIT
+// per-subscription marker (so pollSubscription does not treat the store as a
+// cold start and seed silently). The two cold-start tests deliberately do NOT
+// use it: they need the marker absent.
+func warmBaseline(seen *seenStore, sub string, at time.Time) {
+	seen.setStatus("NAVI-000-baseline", "tracker:status:Backlog", at)
+	if err := seen.recordBaselineSeeded(sub, at); err != nil {
+		panic(err)
+	}
+}
+
 // statusChangeThoughts counts the queued thoughts that were a status change.
 func statusChangeThoughts(ts *fakeTS) int {
 	n := 0
@@ -1191,7 +1204,7 @@ func TestInboundSuppressesOwnStatusWriteEcho(t *testing.T) {
 		t.Fatalf("startWired: %v", err)
 	}
 
-	seen.setStatus("NAVI-000-baseline", "tracker:status:Backlog", c.clock())
+	warmBaseline(seen, "s", c.clock())
 	pollOnceNow(t, c, ts, seen, interval) // assignment baseline
 	if ts.count() != 1 {
 		t.Fatalf("baseline enqueued %d thoughts, want 1", ts.count())
@@ -1242,7 +1255,7 @@ func TestInboundSuppressesChainedSelfWriteEcho(t *testing.T) {
 	// The fake ships the issue at In Progress; start it at Backlog so the chain
 	// below has a distinct baseline to record.
 	setFakeIssueStatus(f, "tracker:status:Backlog")
-	seen.setStatus("NAVI-000-baseline", "tracker:status:Backlog", c.clock())
+	warmBaseline(seen, "s", c.clock())
 	pollOnceNow(t, c, ts, seen, interval) // assignment baseline
 	if ts.count() != 1 {
 		t.Fatalf("baseline enqueued %d thoughts, want 1", ts.count())
@@ -1298,7 +1311,7 @@ func TestInboundSuppressesOwnEchoOnlyOnce(t *testing.T) {
 		t.Fatalf("startWired: %v", err)
 	}
 
-	seen.setStatus("NAVI-000-baseline", "tracker:status:Backlog", c.clock())
+	warmBaseline(seen, "s", c.clock())
 	pollOnceNow(t, c, ts, seen, interval) // assignment baseline
 
 	if _, err := cl.issueUpdate(context.Background(), map[string]any{
@@ -1418,7 +1431,7 @@ func TestInboundEmitsReturnToAStatusAfterAStaleSelfWriteRecordWasInvalidated(t *
 		t.Fatalf("startWired: %v", err)
 	}
 
-	seen.setStatus("NAVI-000-baseline", "tracker:status:Backlog", c.clock())
+	warmBaseline(seen, "s", c.clock())
 	pollOnceNow(t, c, ts, seen, interval) // baseline: In Progress
 	if got := ts.count(); got != 1 {
 		t.Fatalf("baseline enqueued %d thoughts, want 1", got)
@@ -1506,7 +1519,7 @@ func TestInboundExpiredSelfWriteRecordDoesNotSuppress(t *testing.T) {
 		t.Fatalf("startWired: %v", err)
 	}
 
-	seen.setStatus("NAVI-000-baseline", "tracker:status:Backlog", c.clock())
+	warmBaseline(seen, "s", c.clock())
 	pollOnceNow(t, c, ts, seen, interval) // assignment baseline
 	if ts.count() != 1 {
 		t.Fatalf("baseline enqueued %d thoughts, want 1", ts.count())
@@ -1578,7 +1591,7 @@ func TestInboundInvalidatesStaleSelfWriteRecordInDBStore(t *testing.T) {
 		t.Fatalf("recordSelfStatus: %v", err)
 	}
 
-	seen.setStatus("NAVI-000-baseline", "tracker:status:Backlog", c.clock())
+	warmBaseline(seen, "s", c.clock())
 	pollOnceNow(t, c, ts, seen, interval) // assignment baseline: In Progress
 	if got := ts.count(); got != 1 {
 		t.Fatalf("baseline enqueued %d thoughts, want 1", got)
@@ -1630,7 +1643,7 @@ func TestInboundInvalidatesSelfWriteRecordOnUnchangedPoll(t *testing.T) {
 		t.Fatalf("recordSelfStatus: %v", err)
 	}
 
-	seen.setStatus("NAVI-000-baseline", "tracker:status:Backlog", c.clock())
+	warmBaseline(seen, "s", c.clock())
 	pollOnceNow(t, c, ts, seen, interval) // baseline: In Progress
 	if got := ts.count(); got != 1 {
 		t.Fatalf("baseline enqueued %d thoughts, want 1", got)
@@ -1696,7 +1709,7 @@ func TestInboundInvalidatesSelfWriteRecordOnUnchangedPollInDBStore(t *testing.T)
 	}
 	assertSelfWriteRows(t, db, "6acd168268c57585aac3fa3f", 1)
 
-	seen.setStatus("NAVI-000-baseline", "tracker:status:Backlog", c.clock())
+	warmBaseline(seen, "s", c.clock())
 	pollOnceNow(t, c, ts, seen, interval) // baseline: In Progress
 	if got := ts.count(); got != 1 {
 		t.Fatalf("baseline enqueued %d thoughts, want 1", got)
@@ -1748,7 +1761,7 @@ func TestInboundInvalidatesSelfWriteRecordOnFromEndpointMismatch(t *testing.T) {
 		t.Fatalf("recordSelfStatus: %v", err)
 	}
 
-	seen.setStatus("NAVI-000-baseline", "tracker:status:Backlog", c.clock())
+	warmBaseline(seen, "s", c.clock())
 	pollOnceNow(t, c, ts, seen, interval) // baseline: In Progress
 	setFakeIssueStatus(f, "tracker:status:InReview")
 	pollOnceNow(t, c, ts, seen, interval) // polled change: In Progress->Done
@@ -1788,7 +1801,7 @@ func TestInboundExpiredSelfWriteRecordInDBStoreDoesNotSuppress(t *testing.T) {
 		t.Fatalf("recordSelfStatus: %v", err)
 	}
 
-	seen.setStatus("NAVI-000-baseline", "tracker:status:Backlog", c.clock())
+	warmBaseline(seen, "s", c.clock())
 	pollOnceNow(t, c, ts, seen, interval) // baseline: In Progress
 	setFakeIssueStatus(f, "tracker:status:InReview")
 	pollOnceNow(t, c, ts, seen, interval) // polled change: In Progress->Done
@@ -1947,7 +1960,7 @@ func TestInboundEmitsHumanChangeBeforeOwnWrite(t *testing.T) {
 	// The fake ships the issue at In Progress; start it at Backlog so the poll's
 	// baseline is a distinct status from the one the navi is about to write.
 	setFakeIssueStatus(f, "tracker:status:Backlog")
-	seen.setStatus("NAVI-000-baseline", "tracker:status:Backlog", c.clock())
+	warmBaseline(seen, "s", c.clock())
 	pollOnceNow(t, c, ts, seen, interval) // assignment baseline
 	if ts.count() != 1 {
 		t.Fatalf("baseline enqueued %d thoughts, want 1", ts.count())
@@ -2004,7 +2017,7 @@ func TestInboundEmitsHumanChangeBeforeChainedSelfWrite(t *testing.T) {
 	// The fake ships the issue at In Progress; start it at Backlog so the poll's
 	// baseline is distinct from every status the navi is about to write.
 	setFakeIssueStatus(f, "tracker:status:Backlog")
-	seen.setStatus("NAVI-000-baseline", "tracker:status:Backlog", c.clock())
+	warmBaseline(seen, "s", c.clock())
 	pollOnceNow(t, c, ts, seen, interval) // assignment baseline
 	if ts.count() != 1 {
 		t.Fatalf("baseline enqueued %d thoughts, want 1", ts.count())
@@ -2075,7 +2088,7 @@ func TestInboundEmitsHumanChangeBeforeChainedSelfWriteInDBStore(t *testing.T) {
 	}
 
 	setFakeIssueStatus(f, "tracker:status:Backlog")
-	seen.setStatus("NAVI-000-baseline", "tracker:status:Backlog", c.clock())
+	warmBaseline(seen, "s", c.clock())
 	pollOnceNow(t, c, ts, seen, interval) // assignment baseline
 	if got := ts.count(); got != 1 {
 		t.Fatalf("baseline enqueued %d thoughts, want 1", got)
@@ -2233,7 +2246,7 @@ func TestInboundDoneOrCanceledWorkIsNeverEnqueued(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newSeenStore: %v", err)
 	}
-	seen.setStatus("NAVI-000-baseline", "tracker:status:Backlog", c.clock())
+	warmBaseline(seen, "assigned", c.clock())
 	pollOnceNow(t, c, ts, seen, time.Hour)
 	if got := ts.count(); got != 0 {
 		t.Fatalf("a warm store enqueued %d thoughts for Done/Canceled work, want 0", got)
@@ -2270,6 +2283,7 @@ func TestInboundATransitionIntoDoneIsSuppressedButStillRecorded(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newSeenStore: %v", err)
 	}
+	warmBaseline(seen, "s", c.clock())
 	seen.setStatus(issueID, "tracker:status:InProgress", c.clock())
 	setFakeIssueStatus(f, "tracker:status:Done")
 	pollOnceNow(t, c, ts, seen, time.Hour)
