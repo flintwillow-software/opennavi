@@ -239,6 +239,16 @@ func (c *Connector) startInbound(ctx context.Context, deps connector.Deps) error
 	if interval <= 0 {
 		interval = DefaultPollInterval
 	}
+	// The inbound half and the egress tools must share one seen store: the
+	// tools record what they wrote, the poll reads it back to drop the echo of
+	// the navi's own write (NAVI-692). The store lives on the connector so both
+	// halves reach it, not only the poll goroutine.
+	c.seen = seen
+	c.pollInterval = interval
+	if cl, err := c.live.Get(); err == nil {
+		cl.selfStatus = seen
+		cl.selfWindow = selfStatusWindow(interval)
+	}
 	pollCtx, cancel := context.WithCancel(ctx)
 	c.pollCancel = cancel
 	c.pollWG.Add(1)
@@ -353,7 +363,13 @@ func (c *Connector) pollSubscription(ctx context.Context, cl *Client, seen *seen
 			continue
 		}
 		if prev != status {
+			// The baseline moves either way: the suppression below drops the
+			// echo of a status THIS navi wrote, and a baseline left stale would
+			// make the echo reappear on every later poll (NAVI-692).
 			seen.setStatus(id, status, c.clock())
+			if cl.takeSelfStatus(id, status, c.clock()) {
+				continue
+			}
 			out = append(out, issueEvent(EventIssueStatusChanged, is))
 		}
 	}
@@ -634,10 +650,22 @@ type seenStore struct {
 	// watermarks remembers each subscription's last successful poll time so a
 	// restart resumes from it instead of re-scanning a fixed lookback window.
 	watermarks map[string]time.Time
+	// selfWrites remembers the statuses THIS navi wrote through the egress
+	// tools, so the next poll can tell the echo of its own write from a change
+	// someone else made (NAVI-692). Entries are consumed on match.
+	selfWrites map[string]selfWrite
+}
+
+// selfWrite is a status this navi wrote through an egress tool: the status id it
+// wrote and when. It is the pending half of the suppression in pollSubscription
+// (NAVI-692).
+type selfWrite struct {
+	status string
+	at     time.Time
 }
 
 func newSeenStore(db *sql.DB) (*seenStore, error) {
-	s := &seenStore{db: db, mem: map[string]struct{}{}, statuses: map[string]string{}, watermarks: map[string]time.Time{}}
+	s := &seenStore{db: db, mem: map[string]struct{}{}, statuses: map[string]string{}, watermarks: map[string]time.Time{}, selfWrites: map[string]selfWrite{}}
 	if db != nil {
 		if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS huly_seen_events (
 			subscription TEXT NOT NULL,
@@ -659,6 +687,16 @@ func newSeenStore(db *sql.DB) (*seenStore, error) {
 			since DATETIME NOT NULL
 		)`); err != nil {
 			return nil, fmt.Errorf("huly: create huly_poll_watermark: %w", err)
+		}
+		// huly_self_status_written holds the statuses this navi wrote itself, so the
+		// poll can drop the echo of its own write instead of enqueueing a thought
+		// for it (NAVI-692). A row is deleted the first time it explains a poll.
+		if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS huly_self_status_written (
+			issue_id TEXT PRIMARY KEY,
+			status TEXT NOT NULL,
+			written_at DATETIME NOT NULL
+		)`); err != nil {
+			return nil, fmt.Errorf("huly: create huly_self_status_written: %w", err)
 		}
 	}
 	return s, nil
@@ -711,6 +749,93 @@ func (s *seenStore) setStatus(issueID, status string, at time.Time) {
 	_, _ = s.db.Exec(`INSERT INTO huly_issue_status (issue_id, status, updated_at) VALUES (?, ?, ?)
 		ON CONFLICT(issue_id) DO UPDATE SET status = excluded.status, updated_at = excluded.updated_at`,
 		issueID, status, at.UTC().Format(time.RFC3339Nano))
+}
+
+// selfStatusWindow bounds how long a recorded self-write can suppress a polled
+// status change. It must be at least one poll interval (the echo of a write
+// lands on the next poll) and is bounded so a record left behind by a write the
+// poll never saw cannot suppress a genuinely later change to the same status
+// (NAVI-692).
+func selfStatusWindow(interval time.Duration) time.Duration {
+	w := 2 * interval
+	if w < 5*time.Minute {
+		w = 5 * time.Minute
+	}
+	return w
+}
+
+// recordSelfStatus remembers that this navi wrote status for issueID, so the
+// next poll can recognise the echo of its own write (NAVI-692). A later write
+// to the same issue replaces the record: only the most recent self-write can be
+// pending, since a poll between two writes consumes the earlier one.
+func (s *seenStore) recordSelfStatus(issueID, status string, at time.Time, window time.Duration) {
+	if s.db == nil {
+		s.mu.Lock()
+		s.selfWrites[issueID] = selfWrite{status: status, at: at}
+		s.mu.Unlock()
+		return
+	}
+	_, _ = s.db.Exec(`INSERT INTO huly_self_status_written (issue_id, status, written_at) VALUES (?, ?, ?)
+		ON CONFLICT(issue_id) DO UPDATE SET status = excluded.status, written_at = excluded.written_at`,
+		issueID, status, at.UTC().Format(time.RFC3339Nano))
+}
+
+// takeSelfStatus reports whether a polled change to status on issueID is the
+// echo of a status this navi wrote itself, and CONSUMES the record when it is,
+// so a later A→B→A→B is not suppressed by a stale entry. The match is exact on
+// both the issue and the status: a change to any other status is someone else's
+// and is never suppressed. A record older than window is left in place (it no
+// longer explains anything) but does not suppress.
+func (s *seenStore) takeSelfStatus(issueID, status string, now time.Time, window time.Duration) bool {
+	if s.db == nil {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		w, ok := s.selfWrites[issueID]
+		if !ok || w.status != status || !selfWriteFresh(w.at, now, window) {
+			return false
+		}
+		delete(s.selfWrites, issueID)
+		return true
+	}
+	var have string
+	var raw any
+	if err := s.db.QueryRow(`SELECT status, written_at FROM huly_self_status_written WHERE issue_id = ?`, issueID).Scan(&have, &raw); err != nil {
+		return false
+	}
+	at, ok := parseStoredTime(raw)
+	if !ok || have != status || !selfWriteFresh(at, now, window) {
+		return false
+	}
+	_, _ = s.db.Exec(`DELETE FROM huly_self_status_written WHERE issue_id = ?`, issueID)
+	return true
+}
+
+// selfWriteFresh reports whether a write at writtenAt is recent enough to
+// explain a change seen at now. A negative age counts as fresh: the connector's
+// clock (c.clock()) can be a test's fixed instant, earlier than the wall clock
+// the egress stamps, and an exact issue+status match that is consume-once is
+// safe to honour either way (NAVI-692).
+func selfWriteFresh(writtenAt, now time.Time, window time.Duration) bool {
+	age := now.Sub(writtenAt)
+	return age < window
+}
+
+// parseStoredTime reads a timestamp a driver returned as time.Time, string, or
+// []byte (SQLite drivers differ), the same way the poll watermark does.
+func parseStoredTime(raw any) (time.Time, bool) {
+	switch v := raw.(type) {
+	case time.Time:
+		return v.UTC(), true
+	case string:
+		if at, err := time.Parse(time.RFC3339Nano, v); err == nil {
+			return at.UTC(), true
+		}
+	case []byte:
+		if at, err := time.Parse(time.RFC3339Nano, string(v)); err == nil {
+			return at.UTC(), true
+		}
+	}
+	return time.Time{}, false
 }
 
 // watermark returns the subscription's last successful poll time, or fallback
