@@ -1107,6 +1107,11 @@ func TestDiscordThreadIdentityComesFromTheResolvedChannel(t *testing.T) {
 	cfg.Subscriptions = []Subscription{{Name: "room", Guilds: []string{"g1"}, Channels: []string{"c1"}, Events: []EventKind{EventMessageCreate}}}
 	cfg.Gateway = GatewayConfig{Dial: gw.dialer(), BackoffMin: time.Millisecond, BackoffMax: 5 * time.Millisecond, ResolveChannel: res.resolve}
 	ts := &fakeTS{}
+	// The thread thought is LIVE: handleEnd and continueThread now look the
+	// thought up, so a fake that answers not-found would make the SECOND
+	// message look like a stale row and open a fresh conversation instead of
+	// being delivered into the one already carrying the thread.
+	ts.setThought(&thought.Thought{ID: threadThoughtID("room", "g1", "c1", "t1"), Status: thought.ThoughtRunning})
 	c := New(cfg)
 	if err := c.Start(context.Background(), connector.Deps{Log: discardLogger(), ThoughtSystem: ts}); err != nil {
 		t.Fatalf("Start: %v", err)
@@ -1168,7 +1173,7 @@ func startRealQueueThreadConnector(t *testing.T, gw *fakeGateway, frames ...stri
 	if err := c.Start(context.Background(), connector.Deps{Log: discardLogger(), ThoughtSystem: q}); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	c.threads.putThreadThought("g1", "c1", "t1", threadID, time.Now())
+	c.threads.putThreadThought("room", "g1", "c1", "t1", threadID, time.Now())
 	t.Cleanup(func() { _ = c.Stop() })
 	return q, threadID
 }

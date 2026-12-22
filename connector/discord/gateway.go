@@ -643,7 +643,7 @@ func (c *Connector) dispatch(ctx context.Context, deps connector.Deps, seen *see
 		// declared reach is the whole authorisation. The event is marked seen so
 		// a redelivery is not re-handled.
 		if strings.TrimSpace(ev.Content) == "/end" {
-			c.handleEnd(deps, ev, now)
+			c.handleEnd(deps, sub.Name, ev, now)
 			if seen != nil {
 				seen.mark(sub.Name, ev.ID, now)
 			}
@@ -736,8 +736,8 @@ func terminalThoughtStatus(s thought.ThoughtStatus) bool {
 // that is merely not awaiting input — pending, running, paused — is NOT closed:
 // CloseAwaiting then fails with ErrInvalidTransition, the row stays OPEN, and
 // the conversation is still reachable by the next message.
-func (c *Connector) handleEnd(deps connector.Deps, ev inboundEvent, now time.Time) {
-	row, ok := c.threads.threadThought(ev.Guild, ev.ParentChannel, ev.ThreadID)
+func (c *Connector) handleEnd(deps connector.Deps, sub string, ev inboundEvent, now time.Time) {
+	row, ok := c.threads.threadThought(sub, ev.Guild, ev.ParentChannel, ev.ThreadID)
 	if !ok || row.Status != threadOpen || row.ThoughtID == "" {
 		if deps.Log != nil {
 			deps.Log.Warn("discord: /end in a thread with no open conversation", "guild", ev.Guild, "channel", ev.Channel, "thread", ev.ThreadID)
@@ -750,7 +750,7 @@ func (c *Connector) handleEnd(deps connector.Deps, ev inboundEvent, now time.Tim
 		if deps.Log != nil {
 			deps.Log.Warn("discord: /end on a conversation that already ended", "thought_id", row.ThoughtID)
 		}
-		c.threads.closeThreadThought(ev.Guild, ev.ParentChannel, ev.ThreadID, now)
+		c.threads.closeThreadThought(sub, ev.Guild, ev.ParentChannel, ev.ThreadID, now)
 		return
 	}
 	closer, ok := deps.ThoughtSystem.(awaitingCloser)
@@ -766,5 +766,5 @@ func (c *Connector) handleEnd(deps connector.Deps, ev inboundEvent, now time.Tim
 		}
 		return
 	}
-	c.threads.closeThreadThought(ev.Guild, ev.ParentChannel, ev.ThreadID, now)
+	c.threads.closeThreadThought(sub, ev.Guild, ev.ParentChannel, ev.ThreadID, now)
 }

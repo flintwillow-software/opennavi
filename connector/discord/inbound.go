@@ -277,7 +277,7 @@ func validateSubscription(s Subscription) error {
 // conversation. The message id is deliberately NOT an ingredient: two messages
 // in one thread must reach one thought.
 func threadThoughtID(subName, guild, parent, thread string) string {
-	sum := sha256.Sum256([]byte(threadKey(guild, parent, thread)))
+	sum := sha256.Sum256([]byte(threadKey(subName, guild, parent, thread)))
 	return fmt.Sprintf("discord-%s-%x", subName, sum[:8])
 }
 
@@ -324,7 +324,7 @@ func (c *Connector) enqueueEvent(deps connector.Deps, sub Subscription, kind Eve
 		actor = ref
 	}
 	base := threadThoughtID(sub.Name, ev.Guild, ev.ParentChannel, ev.ThreadID)
-	row, known := c.threads.threadThought(ev.Guild, ev.ParentChannel, ev.ThreadID)
+	row, known := c.threads.threadThought(sub.Name, ev.Guild, ev.ParentChannel, ev.ThreadID)
 	if known && row.Status == threadOpen && row.ThoughtID != "" {
 		switch err := c.continueThread(deps, row.ThoughtID, prompt); {
 		case err == nil:
@@ -336,7 +336,7 @@ func (c *Connector) enqueueEvent(deps connector.Deps, sub Subscription, kind Eve
 			// the dead thought could only fail, and a failure here would leave
 			// the event unmarked and every later message retrying the same
 			// grave.
-			c.threads.closeThreadThought(ev.Guild, ev.ParentChannel, ev.ThreadID, now)
+			c.threads.closeThreadThought(sub.Name, ev.Guild, ev.ParentChannel, ev.ThreadID, now)
 		default:
 			return err
 		}
@@ -381,7 +381,7 @@ func (c *Connector) enqueueEvent(deps connector.Deps, sub Subscription, kind Eve
 	if err := deps.ThoughtSystem.Enqueue(t); err != nil {
 		return err
 	}
-	c.threads.putThreadThought(ev.Guild, ev.ParentChannel, ev.ThreadID, t.ID, now)
+	c.threads.putThreadThought(sub.Name, ev.Guild, ev.ParentChannel, ev.ThreadID, t.ID, now)
 	return nil
 }
 
