@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **The home chain diagram no longer falls back to the old tree list for deep chains (NAVI-741)** — `renderDAG` needs `(cols-1)*gutter + cols*dagBoxMin` columns, so a 15-level chain needed 207 and returned nil on a 200-column terminal, silently drawing every long chain (a normal day of continuations) as the legacy `├─`/`└─` text tree. Depth past the columns the width can afford is now folded onto the last column (the existing long-edge lanes draw the connection), and only a terminal too narrow for two boxes still falls back. — `Semver: patch`
+
 ## [0.10.0] - 2026-12-22
 
 ### Added
