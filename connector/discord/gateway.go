@@ -761,6 +761,19 @@ func (c *Connector) handleEnd(deps connector.Deps, sub string, ev inboundEvent, 
 		return
 	}
 	if err := closer.CloseAwaiting(row.ThoughtID, "discord"); err != nil {
+		// ErrInvalidTransition means the thought left awaiting_input since the
+		// row was read (it completed, failed or was cancelled by the runtime
+		// rather than this /end): the conversation is over, so the row is
+		// closed and the next message opens a fresh one — otherwise the thread
+		// wedges on a row pointing at a thought that can never be closed again.
+		// Any other error leaves the row open so the /end can be retried.
+		if errors.Is(err, thought.ErrInvalidTransition) {
+			if deps.Log != nil {
+				deps.Log.Warn("discord: /end on a conversation that already left awaiting_input", "thought_id", row.ThoughtID, "err", err)
+			}
+			c.threads.closeThreadThought(sub, ev.Guild, ev.ParentChannel, ev.ThreadID, now)
+			return
+		}
 		if deps.Log != nil {
 			deps.Log.Warn("discord: /end could not close the conversation", "thought_id", row.ThoughtID, "err", err)
 		}

@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -51,6 +52,33 @@ func discardLogger() *slog.Logger {
 // capturingLogger is discardLogger's sibling for tests that must READ what the
 // connector logged: the records land in buf instead of io.Discard.
 func capturingLogger(buf *bytes.Buffer) *slog.Logger {
+	return slog.New(slog.NewTextHandler(buf, nil))
+}
+
+// syncBuffer is a goroutine-safe log sink: the connector logs from the gateway
+// loop while the test reads the buffer, so a plain bytes.Buffer is a data race
+// under -race.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+// String returns everything written so far, under the same lock.
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// capturingSyncLogger is capturingLogger over a goroutine-safe sink, for tests
+// whose reader runs concurrently with the connector's background goroutines.
+func capturingSyncLogger(buf *syncBuffer) *slog.Logger {
 	return slog.New(slog.NewTextHandler(buf, nil))
 }
 

@@ -1,7 +1,6 @@
 package discord
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -1282,9 +1281,10 @@ func showBuf(s string) string {
 // a byte-identical repeat would be dropped before ever reaching this path —
 // hence the second fixture carries its own message id.
 func TestDiscordSecondEndIsRefused(t *testing.T) {
-	var buf bytes.Buffer // the second /end's refusal must be READ, not assumed
+	// The gateway loop logs while this test reads, so the sink is mutex-guarded.
+	buf := &syncBuffer{} // the second /end's refusal must be READ, not assumed
 	gw := newFakeGateway(frameHello, frameReady, frameThreadEnd, frameThreadEnd2)
-	q, threadID := startRealQueueThreadConnector(t, gw, capturingLogger(&buf))
+	q, threadID := startRealQueueThreadConnector(t, gw, capturingSyncLogger(buf))
 
 	waitFor(t, "the awaiting thought closed once", func() bool {
 		got, err := q.GetThought(threadID)
@@ -1402,9 +1402,9 @@ func TestDiscordGatewayRefusedCredentialIsInertNotFatal(t *testing.T) {
 	cfg.Subscriptions = []Subscription{roomSubscription()}
 	cfg.Gateway = GatewayConfig{Dial: gw.dialer(), BackoffMin: time.Millisecond, BackoffMax: 5 * time.Millisecond, ResolveChannel: (&fakeResolver{}).resolve}
 	ts := &fakeTS{}
-	var buf bytes.Buffer
+	buf := &syncBuffer{}
 	c := New(cfg)
-	if err := c.Start(context.Background(), connector.Deps{Log: capturingLogger(&buf), ThoughtSystem: ts}); err != nil {
+	if err := c.Start(context.Background(), connector.Deps{Log: capturingSyncLogger(buf), ThoughtSystem: ts}); err != nil {
 		t.Fatalf("Start: %v (an unresolved credential is inert, not fatal)", err)
 	}
 	t.Cleanup(func() { _ = c.Stop() })
@@ -1413,7 +1413,7 @@ func TestDiscordGatewayRefusedCredentialIsInertNotFatal(t *testing.T) {
 	if n := ts.count(); n != 0 {
 		t.Errorf("enqueued %d thoughts with no credential, want 0", n)
 	}
-	if buf.Len() == 0 {
+	if buf.String() == "" {
 		t.Error("nothing was logged; an inert start must say why")
 	}
 	if gw.closedOnce() {
@@ -1447,5 +1447,42 @@ func TestDiscordGatewayHealthFailureIsInertNotFatal(t *testing.T) {
 	}
 	if err := c.Stop(); err != nil {
 		t.Errorf("Stop: %v", err)
+	}
+}
+
+// TestDiscordEndOnAConversationThatLeftAwaitingClosesTheRow pins the wedge the
+// /end review item found: a thread row that still says "open" while its thought
+// is no longer awaiting_input (the runtime completed/failed/cancelled it) made
+// CloseAwaiting return ErrInvalidTransition and the row stay open forever —
+// every later message in that thread landed on the dead thought. Such a /end
+// must close the row and the next message opens a fresh conversation.
+func TestDiscordEndOnAConversationThatLeftAwaitingClosesTheRow(t *testing.T) {
+	// Frame 1 opens the conversation; before the /end frame the runtime
+	// completes the awaiting thought out of band (as a conversation that was
+	// closed elsewhere), so the /end finds a non-awaiting thought.
+	gw := newFakeGateway(frameHello, frameReady, frameThreadMsg1, frameThreadEnd, frameThreadMsg2)
+	buf := &syncBuffer{}
+	q, threadID := startRealQueueThreadConnector(t, gw, capturingSyncLogger(buf))
+
+	waitFor(t, "the thread conversation was opened", func() bool {
+		got, err := q.GetThought(threadID)
+		return err == nil && got != nil
+	})
+	// Drive the conversation out of awaiting_input behind the connector's back:
+	// CloseAwaiting with a different source, exactly as another closer would.
+	if err := q.CloseAwaiting(threadID, "elsewhere"); err != nil {
+		t.Fatalf("CloseAwaiting: %v", err)
+	}
+
+	// The /end arrives after the thought is no longer awaiting. The row must be
+	// closed rather than left pointing at a thought that can never close again:
+	// the next message then opens a fresh conversation thought (a new id) rather
+	// than being routed to the completed one.
+	waitFor(t, "the row was closed and a fresh conversation opened", func() bool {
+		all := q.GetThoughts()
+		return len(all) > 1
+	})
+	if n := strings.Count(buf.String(), "could not close the conversation"); n != 0 {
+		t.Errorf("/end logged a close failure %d times, want 0: an already-left conversation must close the row, not fail", n)
 	}
 }
