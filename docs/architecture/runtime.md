@@ -348,9 +348,18 @@ floor, and the victim is auto-resumed when its preemptor reaches a terminal
 state or parks in `awaiting_input`. What changed (ADR 0050 decision 7) is that
 a **strictly-higher-priority non-foreground thought may preempt a
 lower-priority foreground thought**: `preemptCandidate` no longer skips a
-foreground-slot victim for a non-foreground preemptor. At an equal victim
-priority a non-foreground preemptor prefers a normal-slot victim
-(`preferNormalSlotVictim`) — a preference, not a guard. An `awaiting_input`
+foreground-slot victim for a non-foreground preemptor.
+
+**The equal-priority tiebreak (NAVI-707).** Between two victims of equal
+(lowest) priority the choice is lexicographic: a strictly shallower
+`chainDepth` wins — both depths are computed once, inline in
+`preferVictimOnTie` — and slot type is only a strict secondary, consulted at
+equal depth through `preferNormalSlotVictim`. The qualifier matters, because
+`preferNormalSlotVictim` returns false for a FOREGROUND preemptor: the
+slot-type secondary only bites for a non-foreground arrival, including the
+foreground-slot-versus-normal-slot choice ADR 0050 decision 7 opened.
+
+An `awaiting_input`
 conversation is never a preemption victim: it holds no slot and is not in
 `q.running`.
 
