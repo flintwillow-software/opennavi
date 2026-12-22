@@ -28,8 +28,8 @@ ADR 0016 decision 3 states the intended bound as "a plan that contains a
 verification is left alone, so **a check never spawns another check**". In the
 code that guard is narrower than the sentence: it matches a synthesized check
 minted *for this plan id* (`t.ID == verifyIDPrefix+planID`,
-`navi/planclose.go:230`). A check whose id was minted for a different plan does
-not trip it.
+`navi/planclose.go`, in `closeOne`). A check whose id was minted for a
+different plan does not trip it.
 
 That is the opening the loop gets through. A thought queued with
 `depends_on` naming a synthesized check joins the plan's dependency component
@@ -40,10 +40,10 @@ is minted. The new check can find a real gap and queue another follow-up, which
 joins the component again — without bound, and in direct contradiction of the
 decision it appears to implement.
 
-The closing prompt (`planClosePrompt`) already said "one check, at most one
-follow-up … and then stops". That bound was prose only: it depended on the
-model obeying an instruction, and nothing in the runtime held it. A guarantee
-that lives in a prompt is not a guarantee.
+This change **adds** the bound to the closing prompt (`planClosePrompt`,
+`navi/planclose.go`): "one check, at most one follow-up … and then stops". Before
+it, the runtime held no bound at all — the sentence alone depends on the model
+obeying an instruction. A guarantee that lives in a prompt is not a guarantee.
 
 ## Decision
 
@@ -52,14 +52,23 @@ dependency edge **at runtime**, never from model-supplied metadata:
 
 - `isSynthesizedCheck(t)` — a thought the runtime minted to close a plan: its id
   carries the `verify-` prefix (`verifyIDPrefix`) *and* it is a verification.
-- `isCheckFollowUp(t, byID)` — a thought carrying an explicit dependency on a
-  synthesized check.
+- `isCheckFollowUp(t, byID)` — a thought one of whose dependencies is a
+  synthesized check, or is itself a check follow-up. The class is **inherited**,
+  not one edge deep: a memoised, cycle-safe walk over the dependency edges, so
+  the `g → f1 → check` shape is caught.
 
 Such a thought is excluded from both readings of a plan:
 
-- as **subject**, `closeOne` returns early and no check is synthesized over it;
-- as **stage**, the stage filter leaves it out, so it never becomes a stage of
-  the plan it hangs from.
+- as **subject**, `closeOne` (`navi/planclose.go`) returns early and no check is
+  synthesized over it;
+- as **stage**, the stage filter in the same function leaves it out, so it never
+  becomes a stage of the plan it hangs from;
+- it is never **planned** either: `planFirstStep` (`navi/planning.go`) returns
+  early for the class, so it does not split itself into a new plan
+  (load-bearing);
+- and `schedulePlanClosed` (`navi/cleanup.go`) leaves it out of its own stage
+  reading — that stage filter is the load-bearing exclusion there; its subject
+  guard is defence-in-depth only and must NOT be described as load-bearing.
 
 The consequence is that the one follow-up a check may queue after finding a real
 gap is neither a plan stage nor ever closed over, and the chain it would
@@ -112,8 +121,8 @@ ADR 0052, which amends the same ADR the same way.
    benefit over reading the edge that already exists.
 2. **A blanket "do not re-mint if a check already exists" guard.** Rejected: it
    breaks the legitimate case where a plan genuinely grows a new stage after its
-   check ran and must be re-closed (`navi/planclose.go:203-210`). The guard would
-   suppress a correct close in order to prevent an incorrect one.
+   check ran and must be re-closed (`navi/planclose.go`, `closeOne`'s stage loop).
+   The guard would suppress a correct close in order to prevent an incorrect one.
 3. **A model-set metadata marker** — have the closing prompt stamp the follow-up,
    e.g. `metadata: {role: check-follow-up}`, and trust it. Rejected: this is the
    same prompt-trust the review rejected in the first place. A follow-up whose

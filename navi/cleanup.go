@@ -176,26 +176,31 @@ func (c *cleanup) scheduleOverBudget(p memory.Partition, snapshot []*thought.Tho
 // the verification thought because a verification can fail and schedule more
 // work, so a cleanup depending on it would run against an unfinished plan.
 func (c *cleanup) schedulePlanClosed(id string, snapshot []*thought.Thought) {
+	// One index of the snapshot serves the subject lookup and the
+	// check-follow-up class below, mirroring closeOne (planclose.go).
+	byID := make(map[string]*thought.Thought, len(snapshot))
 	var subject *thought.Thought
 	for _, t := range snapshot {
+		byID[t.ID] = t
 		if t.ID == id {
 			subject = t
-			break
 		}
 	}
 	if subject == nil || subject.Status != thought.ThoughtComplete {
 		return
 	}
-	// A cleanup is not a plan: never chain a cleanup off a cleanup, and never
-	// close a verification with a cleanup.
-	if subject.IsMemoryCleanup() || subject.IsVerification() {
+	// A cleanup is not a plan: never chain a cleanup off a cleanup, never
+	// close a verification with a cleanup, and never chain one off a check's
+	// follow-up — that class is terminal (ADR 0016 decision 3; ADR 0055), so
+	// it is not a plan subject.
+	if subject.IsMemoryCleanup() || subject.IsVerification() || isCheckFollowUp(subject, byID) {
 		return
 	}
 
 	plan := thought.Plan(subject, snapshot)
 	stages := make([]*thought.Thought, 0, len(plan))
 	for _, m := range plan {
-		if !m.IsVerification() && !m.IsMemoryCleanup() {
+		if !m.IsVerification() && !m.IsMemoryCleanup() && !isCheckFollowUp(m, byID) {
 			stages = append(stages, m)
 		}
 	}

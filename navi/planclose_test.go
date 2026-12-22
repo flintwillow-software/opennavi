@@ -662,6 +662,97 @@ func TestCheckFollowUpIsTerminal(t *testing.T) {
 	}
 }
 
+// TestCheckFollowUpChildIsNotAPlanStage pins NAVI-690 part (a)'s transitive
+// bound: the exclusion of a check's follow-up must inherit along the lineage,
+// not stop at the follow-up itself. Two hops from the check, the child is
+// still not a plan stage — otherwise it becomes the plan's new sink, a fresh
+// plan id derives from it, and a second verify-<planID> is queued.
+func TestCheckFollowUpChildIsNotAPlanStage(t *testing.T) {
+	r := newRecordingRunner()
+	n := New("planclose-followup-hop", WithRunner(r), WithWorkers(2))
+
+	cancel, done := startServing(t, n)
+	defer stopServing(t, cancel, done)
+
+	stage(t, n, "t1")
+	stage(t, n, "t2", "t1")
+	r.release()
+
+	waitStatus(t, n, "t2", "complete")
+	check := waitForThought(t, n, isSynthesizedCheck, "the plan's closing check")
+	waitStatus(t, n, check.ID, "complete")
+
+	now := time.Now().UTC()
+	if err := n.Thoughts.Enqueue(&thought.Thought{
+		ID: "f1", Prompt: "close the gap the check found", Priority: 4,
+		Status: thought.ThoughtPending, DependsOn: []string{check.ID},
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitStatus(t, n, "f1", "complete")
+
+	// The follow-up's own child: the second hop from the check.
+	stage(t, n, "g", "f1")
+	waitStatus(t, n, "g", "complete")
+	time.Sleep(250 * time.Millisecond)
+
+	if got := verifications(n); len(got) != 1 {
+		t.Fatalf("a follow-up's own child was closed as a plan stage: %v", ids(got))
+	}
+}
+
+// TestCheckFollowUpIsExcludedFromStages pins NAVI-690 part (b)'s stage filter
+// on its own: a check's follow-up is not a plan stage, so a re-close of the
+// growing plan forms over the plan's real sinks and never names the
+// follow-up's lineage. The re-close (a new sink) is what defeats the
+// sameIDSet dedupe that would otherwise mask the filter at the first close.
+func TestCheckFollowUpIsExcludedFromStages(t *testing.T) {
+	r := newRecordingRunner()
+	n := New("planclose-followup-stagefilter", WithRunner(r), WithWorkers(2))
+
+	cancel, done := startServing(t, n)
+	defer stopServing(t, cancel, done)
+
+	stage(t, n, "t1")
+	stage(t, n, "t2", "t1")
+	r.release()
+
+	waitStatus(t, n, "t2", "complete")
+	first := waitForThought(t, n, isSynthesizedCheck, "the check for the drained plan")
+	waitStatus(t, n, first.ID, "complete")
+
+	now := time.Now().UTC()
+	if err := n.Thoughts.Enqueue(&thought.Thought{
+		ID: "f1", Prompt: "close the gap the check found", Priority: 4,
+		Status: thought.ThoughtPending, DependsOn: []string{first.ID},
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitStatus(t, n, "f1", "complete")
+
+	// The plan grows a new sink. The re-close sees the whole component
+	// {t1, t2, first, f1, t3} and must still name only t3.
+	stage(t, n, "t3", "t2")
+	waitStatus(t, n, "t3", "complete")
+
+	second := waitForThought(t, n, func(x *thought.Thought) bool {
+		return isSynthesizedCheck(x) && x.ID != first.ID
+	}, "the check for the re-closed plan")
+	if !sameIDSet(second.DependsOn, []string{"t3"}) {
+		t.Fatalf("re-close sinks = %v, want the plan's stage [t3], not the follow-up's lineage", second.DependsOn)
+	}
+	if strings.Contains(second.Prompt, "f1") {
+		t.Fatalf("the re-close was formed over the follow-up's lineage:\n%s", second.Prompt)
+	}
+	waitStatus(t, n, second.ID, "complete")
+
+	if len(verifications(n)) != 2 {
+		t.Fatalf("re-closed plan produced %d checks, want 2: %v", len(verifications(n)), ids(verifications(n)))
+	}
+}
+
 // TestPlanClosedMemoryCleanupIsNotAPlan pins NAVI-690 part (a). A plan's
 // memory cleanup depends on the plan's sinks (cleanup.go), so it lands inside
 // the drained plan's dependency-connected component and would read as the sink
@@ -706,14 +797,8 @@ func TestPlanClosedMemoryCleanupIsNotAPlan(t *testing.T) {
 
 	// The cleanup really is queued in the component the check was formed
 	// over — the state the old, vacuous version never reached.
-	found := false
-	for _, x := range n.Thoughts.GetThoughts() {
-		if x.ID == "cleanup-plan-1" {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatal("the memory cleanup was not queued when the check formed; the test would be vacuous")
+	if _, err := n.Thoughts.GetThought("cleanup-plan-1"); err != nil {
+		t.Fatalf("the memory cleanup was not queued when the check formed; the test would be vacuous: %v", err)
 	}
 
 	// The check reads the plan's stages, not the cleanup hanging off them.

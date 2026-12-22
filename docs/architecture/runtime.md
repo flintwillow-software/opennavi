@@ -934,13 +934,16 @@ the model noticed an inaccuracy at the end of a stage and moved on.
   started, cancelled first. A check that already ran is kept.
   A **memory cleanup** is excluded from BOTH the subject reading and the stage
   reading: it descends from the plan it tidied, so it is never the thought that
-  closes a plan and never a stage of one (ADR 0039 decision 5;
-  `navi/cleanup.go`). A **check's follow-up** — the one bounded follow-up a
-  check may queue after finding a real gap — is **terminal**: it is recognised
-  structurally from its dependency on a synthesized check (the `verify-` id
-  prefix and `IsVerification()`), never from model-supplied metadata, so it is
-  neither a plan stage nor ever closed over (ADR 0016 decision 3; see
-  `../adr/0055-a-check-follow-up-is-terminal.md`).
+  closes a plan and never a stage of one. Both readings are in
+  `navi/planclose.go`'s `closeOne`; in `navi/cleanup.go`'s `schedulePlanClosed`
+  the stage filter is the load-bearing exclusion and its subject guard is
+  defence-in-depth only (ADR 0039 decision 5). A **check's follow-up** — the one
+  bounded follow-up a check may queue after finding a real gap — is **terminal**:
+  the class is **inherited** from the dependency edges — a memoised, cycle-safe
+  walk, so a thought depending on a follow-up is in the class too — never from
+  model-supplied metadata; it is hence neither a plan stage nor ever closed over,
+  and `navi/planning.go`'s `planFirstStep` does not plan it either (ADR 0016
+  decision 3; see `../adr/0055-a-check-follow-up-is-terminal.md`).
 - **Plan close has two triggers: completion and a graph change.** A rewire can
   make a plan succeed with no `EventCompleted` firing at all — removing a
   pending member from the component, or attaching an already-complete thought —

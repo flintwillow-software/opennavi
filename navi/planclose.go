@@ -281,21 +281,57 @@ func isSynthesizedCheck(t *thought.Thought) bool {
 // isCheckFollowUp reports whether t is the bounded follow-up a check
 // queued after finding a real gap (see planClosePrompt): the follow-up
 // names the check in its depends_on, and that edge is durable, so the
-// class is derived from it rather than from metadata. Such a thought is
-// terminal — a check is never closed with a check (ADR 0016 decision 3)
-// — so it is not a plan subject and not a plan stage. byID is the
-// snapshot index closeOne built; an edge naming a thought outside the
-// snapshot is not a check follow-up.
+// class is derived from it rather than from metadata.
+//
+// The class is INHERITED, not one edge deep: a thought is a check
+// follow-up if one of its dependencies is a synthesized check OR is
+// itself a check follow-up. A follow-up's own child descends from the
+// check through its parent, so at one remove a depth-1 reading would miss
+// it — the incident's shape is g (-> f1 -> check), and g depends on f1,
+// not on the check. Left in the plan reading, g would be counted as a
+// stage and closed over, minting a fresh verify-<planID>, which ADR 0016
+// decision 3 forbids: a check is never closed with a check. Inheriting
+// the class is what keeps it terminal at every remove, so it is not a
+// plan subject and not a plan stage.
+//
+// byID is the snapshot index closeOne built; an edge naming a thought
+// outside the snapshot is not a check follow-up. The graph is a DAG, but
+// a snapshot may be partial and an edge may name an unknown id, so the
+// walk is memoised and cycle-safe: a cycle is not this class.
 func isCheckFollowUp(t *thought.Thought, byID map[string]*thought.Thought) bool {
 	if t == nil {
 		return false
 	}
-	for _, dep := range t.DependsOn {
-		if isSynthesizedCheck(byID[dep]) {
-			return true
+	memo := make(map[string]bool, len(byID))
+	visiting := make(map[string]bool, len(byID))
+	var walk func(*thought.Thought) bool
+	walk = func(cur *thought.Thought) bool {
+		if cur == nil {
+			return false
 		}
+		if v, ok := memo[cur.ID]; ok {
+			return v
+		}
+		if visiting[cur.ID] {
+			return false // a cycle is not a check follow-up
+		}
+		visiting[cur.ID] = true
+		got := false
+		for _, dep := range cur.DependsOn {
+			d := byID[dep]
+			if d == nil {
+				continue // an edge outside the snapshot is not a check follow-up
+			}
+			if isSynthesizedCheck(d) || walk(d) {
+				got = true
+				break
+			}
+		}
+		delete(visiting, cur.ID)
+		memo[cur.ID] = got
+		return got
 	}
-	return false
+	return walk(t)
 }
 
 // sameIDSet reports whether two id lists name the same thoughts, order
