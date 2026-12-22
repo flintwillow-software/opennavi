@@ -293,10 +293,10 @@ const (
 	frameMesg1      = `{"op":0,"t":"MESSAGE_CREATE","d":{"id":"msg-1","channel_id":"c1","guild_id":"g1","content":"hi","author":{"id":"u1","username":"alice","bot":false}}}`
 	frameBotMsg     = `{"op":0,"t":"MESSAGE_CREATE","d":{"id":"msg-bot","channel_id":"c1","guild_id":"g1","content":"beep","author":{"id":"b2","username":"helper","bot":true}}}`
 	frameOther      = `{"op":0,"t":"MESSAGE_CREATE","d":{"id":"msg-other","channel_id":"c9","guild_id":"g9","content":"elsewhere","author":{"id":"u2","username":"bob","bot":false}}}`
-	frameThreadMsg1 = `{"op":0,"t":"MESSAGE_CREATE","d":{"id":"msg-t1","channel_id":"t1","guild_id":"g1","parent_id":"c1","content":"hi","author":{"id":"u1","username":"alice","bot":false}}}`
-	frameThreadMsg2 = `{"op":0,"t":"MESSAGE_CREATE","d":{"id":"msg-t2","channel_id":"t1","guild_id":"g1","parent_id":"c1","content":"second message","author":{"id":"u1","username":"alice","bot":false}}}`
-	frameThreadEnd  = `{"op":0,"t":"MESSAGE_CREATE","d":{"id":"msg-t3","channel_id":"t1","guild_id":"g1","parent_id":"c1","content":"/end","author":{"id":"u1","username":"alice","bot":false}}}`
-	frameThreadEnd2 = `{"op":0,"t":"MESSAGE_CREATE","d":{"id":"msg-t4","channel_id":"t1","guild_id":"g1","parent_id":"c1","content":"/end","author":{"id":"u1","username":"alice","bot":false}}}`
+	frameThreadMsg1 = `{"op":0,"t":"MESSAGE_CREATE","d":{"id":"msg-t1","channel_id":"t1","guild_id":"g1","content":"hi","author":{"id":"u1","username":"alice","bot":false}}}`
+	frameThreadMsg2 = `{"op":0,"t":"MESSAGE_CREATE","d":{"id":"msg-t2","channel_id":"t1","guild_id":"g1","content":"second message","author":{"id":"u1","username":"alice","bot":false}}}`
+	frameThreadEnd  = `{"op":0,"t":"MESSAGE_CREATE","d":{"id":"msg-t3","channel_id":"t1","guild_id":"g1","content":"/end","author":{"id":"u1","username":"alice","bot":false}}}`
+	frameThreadEnd2 = `{"op":0,"t":"MESSAGE_CREATE","d":{"id":"msg-t4","channel_id":"t1","guild_id":"g1","content":"/end","author":{"id":"u1","username":"alice","bot":false}}}`
 )
 
 // frameHelloLong is HELLO with a six-minute heartbeat interval, used ONLY by
@@ -311,13 +311,44 @@ func roomSubscription() Subscription {
 	return Subscription{Name: "room", Guilds: []string{"g1"}, Events: []EventKind{EventMessageCreate}}
 }
 
+// fakeResolver is a GatewayConfig.ResolveChannel with a scripted answer: t1 is
+// a public thread under c1, everything else is an ordinary channel. It records
+// every id it was asked about, so a test can pin the resolve-once cache.
+type fakeResolver struct {
+	mu    sync.Mutex
+	calls []string
+}
+
+func (f *fakeResolver) resolve(_ context.Context, id string) (ChannelInfo, error) {
+	f.mu.Lock()
+	f.calls = append(f.calls, id)
+	f.mu.Unlock()
+	if id == "t1" {
+		return ChannelInfo{Type: 11, ParentID: "c1"}, nil
+	}
+	return ChannelInfo{Type: 0}, nil
+}
+
+// resolved counts the resolutions of one channel id.
+func (f *fakeResolver) resolved(id string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, c := range f.calls {
+		if c == id {
+			n++
+		}
+	}
+	return n
+}
+
 // gatewayTestConnector starts a connector over a scripted gateway with the
 // given subscriptions, and returns the recording thought system.
 func gatewayTestConnector(t *testing.T, gw *fakeGateway, subs ...Subscription) (*Connector, *fakeTS) {
 	t.Helper()
 	cfg := discordCredConfig()
 	cfg.Subscriptions = subs
-	cfg.Gateway = GatewayConfig{Dial: gw.dialer(), BackoffMin: time.Millisecond, BackoffMax: 5 * time.Millisecond}
+	cfg.Gateway = GatewayConfig{Dial: gw.dialer(), BackoffMin: time.Millisecond, BackoffMax: 5 * time.Millisecond, ResolveChannel: (&fakeResolver{}).resolve}
 	ts := &fakeTS{}
 	c := New(cfg)
 	deps := connector.Deps{Log: discardLogger(), ThoughtSystem: ts}
@@ -421,7 +452,7 @@ func TestDiscordGatewaySuppressesAReplayedMessageAcrossAStateStore(t *testing.T)
 		return db
 	}
 	gwConfig := func(gw *fakeGateway) GatewayConfig {
-		return GatewayConfig{Dial: gw.dialer(), BackoffMin: time.Millisecond, BackoffMax: 5 * time.Millisecond}
+		return GatewayConfig{Dial: gw.dialer(), BackoffMin: time.Millisecond, BackoffMax: 5 * time.Millisecond, ResolveChannel: (&fakeResolver{}).resolve}
 	}
 
 	// ── first run: handle msg-1, so the mark is persisted ───────────────
@@ -780,7 +811,7 @@ func startGatewayConnector(t *testing.T, dial gatewayDialer, ts *fakeTS, subs ..
 	t.Helper()
 	cfg := discordCredConfig()
 	cfg.Subscriptions = subs
-	cfg.Gateway = GatewayConfig{Dial: dial, BackoffMin: time.Millisecond, BackoffMax: 5 * time.Millisecond}
+	cfg.Gateway = GatewayConfig{Dial: dial, BackoffMin: time.Millisecond, BackoffMax: 5 * time.Millisecond, ResolveChannel: (&fakeResolver{}).resolve}
 	c := New(cfg)
 	if err := c.Start(context.Background(), connector.Deps{Log: discardLogger(), ThoughtSystem: ts}); err != nil {
 		t.Fatalf("Start: %v", err)
@@ -1060,6 +1091,40 @@ func TestDiscordThreadMessageWhileRunningIsRoutedNotEnqueued(t *testing.T) {
 	}
 }
 
+// TestDiscordThreadIdentityComesFromTheResolvedChannel pins blockers 1 and 2
+// together: MESSAGE_CREATE carries neither thread_id nor parent_id, so the
+// thread identity has to be ASKED FOR, and the declaration that reaches it is
+// the resolved PARENT channel (c1), not the thread id itself. The subscription
+// here declares only channel c1, so a message in t1 is reached through nothing
+// but the resolved parent — if the parent were still read from the frame (where
+// it never was) this test would see zero thoughts. It also pins the cache: two
+// messages in the same thread resolve the channel exactly once.
+func TestDiscordThreadIdentityComesFromTheResolvedChannel(t *testing.T) {
+	res := &fakeResolver{}
+	gw := newFakeGateway(frameHello, frameReady, frameThreadMsg1, frameThreadMsg2)
+	cfg := discordCredConfig()
+	// Only the PARENT channel is declared: t1 is reached via resolution alone.
+	cfg.Subscriptions = []Subscription{{Name: "room", Guilds: []string{"g1"}, Channels: []string{"c1"}, Events: []EventKind{EventMessageCreate}}}
+	cfg.Gateway = GatewayConfig{Dial: gw.dialer(), BackoffMin: time.Millisecond, BackoffMax: 5 * time.Millisecond, ResolveChannel: res.resolve}
+	ts := &fakeTS{}
+	c := New(cfg)
+	if err := c.Start(context.Background(), connector.Deps{Log: discardLogger(), ThoughtSystem: ts}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Stop() })
+
+	waitFor(t, "the thread message to be routed through its resolved parent", func() bool { return ts.count() == 1 })
+
+	// The thought is keyed on the thread id the resolved parent implies.
+	if got, want := ts.first().ID, threadThoughtID("room", "g1", "c1", "t1"); got != want {
+		t.Errorf("thought id = %q, want %q (the parent must come from resolution, not the frame)", got, want)
+	}
+	// Two messages in t1, one resolution: the answer is memoised.
+	if got := res.resolved("t1"); got != 1 {
+		t.Errorf("resolved t1 %d times, want exactly 1 (the channel answer must be cached)", got)
+	}
+}
+
 // startRealQueueThreadConnector builds a connector over a REAL thought queue
 // rather than the recording fake, because the /end entry point closes the
 // thought through the queue's own CloseAwaiting door and there is nothing to
@@ -1095,7 +1160,7 @@ func startRealQueueThreadConnector(t *testing.T, gw *fakeGateway, frames ...stri
 
 	cfg := discordCredConfig()
 	cfg.Subscriptions = []Subscription{roomSubscription()}
-	cfg.Gateway = GatewayConfig{Dial: gw.dialer(), BackoffMin: time.Millisecond, BackoffMax: 5 * time.Millisecond}
+	cfg.Gateway = GatewayConfig{Dial: gw.dialer(), BackoffMin: time.Millisecond, BackoffMax: 5 * time.Millisecond, ResolveChannel: (&fakeResolver{}).resolve}
 	c := New(cfg)
 	// The thread store is assigned inside Start, so the row can only be
 	// seeded once Start has returned — before that c.threads is nil and
@@ -1187,7 +1252,7 @@ func TestDiscordThreadRestartDoesNotSpawnASecondThought(t *testing.T) {
 	gw := newFakeGateway(frameHello, frameReady, frameThreadMsg1)
 	cfg := discordCredConfig()
 	cfg.Subscriptions = []Subscription{roomSubscription()}
-	cfg.Gateway = GatewayConfig{Dial: gw.dialer(), BackoffMin: time.Millisecond, BackoffMax: 5 * time.Millisecond}
+	cfg.Gateway = GatewayConfig{Dial: gw.dialer(), BackoffMin: time.Millisecond, BackoffMax: 5 * time.Millisecond, ResolveChannel: (&fakeResolver{}).resolve}
 	c := New(cfg)
 	if err := c.Start(context.Background(), connector.Deps{Log: discardLogger(), ThoughtSystem: q}); err != nil {
 		t.Fatalf("Start (restart): %v", err)
@@ -1244,7 +1309,7 @@ func TestDiscordGatewayRefusedCredentialIsInertNotFatal(t *testing.T) {
 		Env:        func(string) string { return "" },
 	}
 	cfg.Subscriptions = []Subscription{roomSubscription()}
-	cfg.Gateway = GatewayConfig{Dial: gw.dialer(), BackoffMin: time.Millisecond, BackoffMax: 5 * time.Millisecond}
+	cfg.Gateway = GatewayConfig{Dial: gw.dialer(), BackoffMin: time.Millisecond, BackoffMax: 5 * time.Millisecond, ResolveChannel: (&fakeResolver{}).resolve}
 	ts := &fakeTS{}
 	var buf bytes.Buffer
 	c := New(cfg)

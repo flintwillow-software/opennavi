@@ -113,6 +113,49 @@ type Connector struct {
 	gwCancel context.CancelFunc
 	// gwWG tracks the single gateway goroutine, so Stop waits for it.
 	gwWG sync.WaitGroup
+	// gatewayClient is the REST client the default channel resolver uses. Set
+	// at Start, once the credential is known good; nil before then.
+	gatewayClient *client
+	// chanMu guards chanCache.
+	chanMu sync.Mutex
+	// chanCache memoises channel resolution by channel id, so a conversation
+	// resolves its channel once per connector rather than once per message.
+	// Only SUCCESSES are stored: a transient REST failure is retried by the
+	// next message instead of being pinned for the connector's lifetime.
+	chanCache map[string]ChannelInfo
+}
+
+// resolveChannelCached answers what a channel id is, memoising the answer by
+// channel id. It prefers the configured ResolveChannel seam and falls back to
+// the REST client Start built.
+func (c *Connector) resolveChannelCached(ctx context.Context, id string) (ChannelInfo, error) {
+	c.chanMu.Lock()
+	if info, ok := c.chanCache[id]; ok {
+		c.chanMu.Unlock()
+		return info, nil
+	}
+	c.chanMu.Unlock()
+	resolve := c.cfg.Gateway.ResolveChannel
+	if resolve == nil {
+		if c.gatewayClient == nil {
+			// No seam and no REST client (Start did not run, or the
+			// credential was missing): report the channel as a plain
+			// non-thread channel rather than failing the message.
+			return ChannelInfo{}, nil
+		}
+		resolve = c.gatewayClient.resolveChannel
+	}
+	info, err := resolve(ctx, id)
+	if err != nil {
+		return ChannelInfo{}, err
+	}
+	c.chanMu.Lock()
+	if c.chanCache == nil {
+		c.chanCache = make(map[string]ChannelInfo)
+	}
+	c.chanCache[id] = info
+	c.chanMu.Unlock()
+	return info, nil
 }
 
 // New builds the connector from its configuration. It does no I/O and

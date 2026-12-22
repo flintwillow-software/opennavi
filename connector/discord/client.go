@@ -235,6 +235,30 @@ func messagesPath(channel string) string {
 	return "/channels/" + url.PathEscape(channel) + "/messages"
 }
 
+// channelPath is the channel resource itself.
+func channelPath(id string) string {
+	return "/channels/" + url.PathEscape(id)
+}
+
+// resolveChannel reads what a channel id actually is: GET /channels/{id}. It is
+// the REST-backed default behind GatewayConfig.ResolveChannel, needed because a
+// gateway dispatch does not say whether a message arrived in a thread.
+func (c *client) resolveChannel(ctx context.Context, id string) (ChannelInfo, error) {
+	token, err := c.token(ctx)
+	if err != nil {
+		return ChannelInfo{}, err
+	}
+	body, err := c.do(ctx, token, "GET", channelPath(id), "resolve channel", nil)
+	if err != nil {
+		return ChannelInfo{}, err
+	}
+	var info ChannelInfo
+	if err := json.Unmarshal([]byte(body), &info); err != nil {
+		return ChannelInfo{}, fmt.Errorf("discord: resolve channel %s: %w", id, err)
+	}
+	return info, nil
+}
+
 // channelArg returns the call's channel. Only an ABSENT "channel" argument
 // falls back to the configured default: a present-but-unusable one (not a
 // string, or empty) is an error rather than a silent fallback, so a caller

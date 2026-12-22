@@ -124,6 +124,11 @@ type GatewayConfig struct {
 	// Dial opens the socket. Nil = the gorilla/websocket implementation. It is
 	// the seam that lets the loop be tested without a socket at all.
 	Dial gatewayDialer
+	// ResolveChannel answers what a channel id actually is. The gateway
+	// frames say nothing about it: MESSAGE_CREATE carries no thread_id and no
+	// parent_id, so thread identity has to be ASKED FOR. Nil = the REST-backed
+	// default (GET /channels/{id}), built by startGateway.
+	ResolveChannel func(ctx context.Context, channelID string) (ChannelInfo, error)
 	// BackoffMin/BackoffMax bound the reconnect backoff. Zero = the defaults.
 	BackoffMin time.Duration
 	BackoffMax time.Duration
@@ -276,14 +281,22 @@ type gatewayMessage struct {
 		ID string `json:"id"`
 	} `json:"mentions"`
 	MentionEveryone bool `json:"mention_everyone"`
-	// ThreadID is the thread's own id, when the message was sent in a thread.
-	// Discord reports it as the message's channel_id.
-	ThreadID string `json:"thread_id"`
-	// ParentID is the channel the thread hangs off; empty outside a thread.
-	ParentID string `json:"parent_id"`
-	// Type is the message type. Discord sends 0 for a normal message; the
-	// /end entry point may key on a content form instead (see dispatch).
+}
+
+// ChannelInfo is the part of Discord's channel object that decides whether a
+// message arrived in a thread. It is the answer to ResolveChannel.
+type ChannelInfo struct {
+	// Type is the channel type. Discord sends 10, 11 and 12 for
+	// GUILD_NEWS_THREAD, GUILD_PUBLIC_THREAD and GUILD_PRIVATE_THREAD.
 	Type int `json:"type"`
+	// ParentID is the channel a thread hangs off; empty outside a thread.
+	ParentID string `json:"parent_id"`
+}
+
+// isThread reports whether the channel is a Discord thread, the only shape
+// whose conversation is carried under a parent channel.
+func (ci ChannelInfo) isThread() bool {
+	return ci.Type == 10 || ci.Type == 11 || ci.Type == 12
 }
 
 // startGateway validates the declarations and starts the single loop
@@ -310,6 +323,9 @@ func (c *Connector) startGateway(ctx context.Context, deps connector.Deps, seen 
 		}
 		return nil
 	}
+	// The default channel resolver is the REST client just proven to have a
+	// usable credential.
+	c.gatewayClient = cl
 	gwCtx, cancel := context.WithCancel(ctx)
 	c.gwCancel = cancel
 	c.gwWG.Add(1)
@@ -505,7 +521,7 @@ func (c *Connector) gatewaySession(ctx context.Context, deps connector.Deps, see
 				// good; the session is HEALTHY even if it later drops.
 				healthy = true
 			case "MESSAGE_CREATE":
-				c.dispatch(deps, seen, botID, p.D)
+				c.dispatch(ctx, deps, seen, botID, p.D)
 			}
 		case opHeartbeat:
 			// The server asked for an immediate beat.
@@ -543,7 +559,7 @@ func (c *Connector) gatewayHeartbeat(ctx context.Context, write func(any) error,
 // dispatch routes one MESSAGE_CREATE through the declared subscriptions. A
 // message no declaration covers is dropped: the runtime may narrow the
 // declared set, never add to it (ADR 0054 d5).
-func (c *Connector) dispatch(deps connector.Deps, seen *seenStore, botID string, raw json.RawMessage) {
+func (c *Connector) dispatch(ctx context.Context, deps connector.Deps, seen *seenStore, botID string, raw json.RawMessage) {
 	var m gatewayMessage
 	if err := json.Unmarshal(raw, &m); err != nil {
 		if deps.Log != nil {
@@ -570,11 +586,25 @@ func (c *Connector) dispatch(deps connector.Deps, seen *seenStore, botID string,
 			mentioned = true
 		}
 	}
+	// The frame does not say whether this is a thread: MESSAGE_CREATE has no
+	// thread_id and no parent_id field, so m.ChannelID is the message's
+	// channel and nothing more. Ask the channel itself. This FAILS SOFT — an
+	// unresolvable channel is treated as a non-thread channel rather than
+	// dropped, because a message the gateway delivered is real work and
+	// losing it to a REST hiccup would be worse than a lost parent hint.
+	parent := ""
+	if info, err := c.resolveChannelCached(ctx, m.ChannelID); err != nil {
+		if deps.Log != nil {
+			deps.Log.Warn("discord gateway: could not resolve a channel; treating the message as a non-thread message", "channel", m.ChannelID, "err", err)
+		}
+	} else if info.isThread() {
+		parent = info.ParentID
+	}
 	ev := inboundEvent{
 		ID:            m.ID,
 		Guild:         m.GuildID,
 		Channel:       m.ChannelID,
-		ParentChannel: m.ParentID,
+		ParentChannel: parent,
 		ThreadID:      m.ChannelID,
 		Author:        m.Author.Username,
 		AuthorID:      m.Author.ID,
