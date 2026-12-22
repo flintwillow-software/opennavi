@@ -51,11 +51,20 @@ A check's follow-up is terminal. The runtime derives the class from the durable
 dependency edge **at runtime**, never from model-supplied metadata:
 
 - `isSynthesizedCheck(t)` — a thought the runtime minted to close a plan: its id
-  carries the `verify-` prefix (`verifyIDPrefix`) *and* it is a verification.
+  carries the `verify-` prefix (`verifyIDPrefix`). The prefix is the
+  discriminator, *not* the `role` metadata: `role` is model-writable through
+  `thoughts_update`'s metadata merge (only `origin` and `implicit_dep` are
+  refused), so a model that clears `role` on a synthesized check would make the
+  class empty again and reopen the recursion. The id is written once at enqueue
+  and never rewritten. A model-queued verification with its own id still matches
+  `IsVerification()` in the plan-close readings and is excluded there on its own
+  footing; it is also treated as a check in the walk below while it is pending
+  or running, because a follow-up may name it in `depends_on` before it runs.
 - `isCheckFollowUp(t, byID)` — a thought one of whose dependencies is a
-  synthesized check, or is itself a check follow-up. The class is **inherited**,
-  not one edge deep: a memoised, cycle-safe walk over the dependency edges, so
-  the `g → f1 → check` shape is caught.
+  synthesized check (or a verification that is still pending or running), or is
+  itself a check follow-up. The class is **inherited**, not one edge deep: a
+  memoised, cycle-safe walk over the dependency edges, so the `g → f1 → check`
+  shape is caught.
 
 Such a thought is excluded from both readings of a plan:
 
@@ -138,10 +147,11 @@ ADR 0052, which amends the same ADR the same way.
    plan. Whether the follow-up should be allowed one bounded re-check, or whether
    such a finding should instead be escalated to the operator, is a decision for
    the operator.
-2. **The structural key.** `verify-` plus `IsVerification()` is how a
-   synthesized check is recognised today. Whether an id prefix is the right
-   long-term key — as opposed to a field on the record — is not settled; the
-   prefix works because the runtime, not the model, mints those ids.
+2. **The structural key.** The `verify-` id prefix alone is how a synthesized
+   check is recognised today. Whether an id prefix is the right long-term key —
+   as opposed to a field on the record — is not settled; the prefix works
+   because the runtime, not the model, mints those ids, and unlike `role` it is
+   not model-writable.
 3. **Cleanup symmetry.** A memory cleanup is excluded for a lineage reason
    (ADR 0039 decision 5) rather than because it is a check's follow-up. The two
    exclusions now sit side by side in `navi/planclose.go`; if a third class

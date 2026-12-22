@@ -274,8 +274,17 @@ func (p *planClose) closeOne(id string, snapshot []*thought.Thought) {
 // isSynthesizedCheck reports whether t is a closing check this runtime
 // queued, as opposed to one the model queued itself: only the runtime's
 // own checks are the runtime's to supersede.
+//
+// The discriminator is the id the runtime minted (`verify-`, verifyIDPrefix),
+// not the `role` metadata: role is model-writable through thoughts_update's
+// metadata merge (only origin and implicit_dep are refused), so a model that
+// clears it on a synthesized check would make the class empty again and
+// reopen the check-spawns-check recursion (NAVI-690 review, blocker 1).
+// The id is written once at enqueue and never rewritten; a model-queued
+// verification with its own id still matches IsVerification() in the
+// plan-close readings and is excluded there on its own footing.
 func isSynthesizedCheck(t *thought.Thought) bool {
-	return t != nil && t.IsVerification() && strings.HasPrefix(t.ID, verifyIDPrefix)
+	return t != nil && strings.HasPrefix(t.ID, verifyIDPrefix)
 }
 
 // isCheckFollowUp reports whether t is the bounded follow-up a check
@@ -322,7 +331,14 @@ func isCheckFollowUp(t *thought.Thought, byID map[string]*thought.Thought) bool 
 			if d == nil {
 				continue // an edge outside the snapshot is not a check follow-up
 			}
-			if isSynthesizedCheck(d) || walk(d) {
+			// A synthesized check, or a check still on its way (pending or
+			// running): its follow-up already names it in depends_on while the
+			// check is in flight, and the class must hold then too. A
+			// model-queued verification (IsVerification, no verify- prefix) is
+			// the same guard against the recursion, but only a terminal one —
+			// an abandoned or superseded check must not make its dependents
+			// terminal.
+			if isSynthesizedCheck(d) || (d.IsVerification() && d.Status != thought.ThoughtCancelled && d.Status != thought.ThoughtFailed) || walk(d) {
 				got = true
 				break
 			}

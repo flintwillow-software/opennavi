@@ -839,3 +839,101 @@ func TestPlanClosePromptNamesTheSanctionedNextStep(t *testing.T) {
 		}
 	}
 }
+
+// TestCheckFollowUpSurvivesRoleMetadataRewrite pins blocker 1 of the NAVI-690
+// review: the check-follow-up class must not be defeatable through
+// model-writable metadata. A model that clears `role` on a synthesized check
+// (thoughts_update merges metadata; only origin and implicit_dep are refused)
+// used to turn isSynthesizedCheck false, so its dependents stopped being
+// classified and the check-spawns-check recursion reopened. The class is
+// derived from the runtime-minted `verify-` id prefix, which is written once at
+// enqueue and never rewritten.
+//
+// One worker holds the plan so the check stays pending (not yet claimed) while
+// the test rewrites its metadata; the check is then released and completed
+// before the follow-up is queued, as the review's reproduction did.
+func TestCheckFollowUpSurvivesRoleMetadataRewrite(t *testing.T) {
+	r := newRecordingRunner()
+	n := New("planclose-followup-role-rewrite", WithRunner(r), WithWorkers(1))
+
+	cancel, done := startServing(t, n)
+	defer stopServing(t, cancel, done)
+
+	stage(t, n, "t1")
+	stage(t, n, "t2", "t1")
+	r.release()
+
+	waitStatus(t, n, "t2", "complete")
+	check := waitForThought(t, n, isSynthesizedCheck, "the plan's closing check")
+	waitStatus(t, n, check.ID, "complete")
+
+	// The model clears the role metadata on the completed check — the review's
+	// reproduction. A completed record is immutable, so the write goes through
+	// the queue's metadata merge; the class must survive it.
+	if err := n.Thoughts.MergeMetadata(check.ID, map[string]string{thought.MetadataRole: ""}); err != nil {
+		t.Fatalf("clearing the check's role metadata: %v", err)
+	}
+
+	// Queue the prompt-sanctioned follow-up with no metadata marker at all.
+	now := time.Now().UTC()
+	if err := n.Thoughts.Enqueue(&thought.Thought{
+		ID: "followup-1", Prompt: "close the gap the check found", Priority: 4,
+		Status: thought.ThoughtPending, DependsOn: []string{check.ID},
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitStatus(t, n, "followup-1", "complete")
+	time.Sleep(250 * time.Millisecond)
+
+	if got := verifications(n); len(got) != 1 {
+		t.Fatalf("a check whose role metadata was cleared was closed over: %v", ids(got))
+	}
+}
+
+// TestCheckFollowUpWhileCheckIsInFlight pins the other half of the same
+// blocker: the follow-up names its check in depends_on while that check is
+// still pending, and the class must hold then too — otherwise a plan that
+// grows while the check is in flight would close over the follow-up. The
+// in-flight check is a model-queued verification (no verify- prefix, so the
+// prefix alone would not classify it), which is the shape that needs the
+// in-flight arm of the walk.
+func TestCheckFollowUpWhileCheckIsInFlight(t *testing.T) {
+	r := newRecordingRunner()
+	n := New("planclose-followup-in-flight", WithRunner(r), WithWorkers(2))
+	cancel, done := startServing(t, n)
+	defer stopServing(t, cancel, done)
+
+	now := time.Now().UTC()
+	stage(t, n, "t1")
+
+	// A model-queued check: tagged verification, but no runtime `verify-` id.
+	if err := n.Thoughts.Enqueue(&thought.Thought{
+		ID: "model-check", Prompt: "check the plan", Priority: 4,
+		Status: thought.ThoughtPending, DependsOn: []string{"t1"},
+		Metadata:  map[string]string{thought.MetadataRole: thought.RoleVerification},
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Its follow-up, queued while the check is still pending: no metadata at
+	// all, just the dependency edge naming the check.
+	if err := n.Thoughts.Enqueue(&thought.Thought{
+		ID: "f1", Prompt: "close the gap the check found", Priority: 4,
+		Status: thought.ThoughtPending, DependsOn: []string{"model-check"},
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	r.release()
+
+	waitStatus(t, n, "t1", "complete")
+	waitStatus(t, n, "model-check", "complete")
+	waitStatus(t, n, "f1", "complete")
+	time.Sleep(250 * time.Millisecond)
+
+	if got := verifications(n); len(got) != 0 {
+		t.Fatalf("a check follow-up queued while its check was pending was closed over: %v", ids(got))
+	}
+}
