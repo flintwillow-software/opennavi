@@ -39,8 +39,8 @@ enqueue silently undoes.
 ## Decision
 
 **1. The rebalance is a derived rank, held outside `Thought`.** The queue
-gains `ranks map[string]Rank`, computed from the locked snapshot by
-`rebalanceLocked()` and consumed only by `sortPending`. `Rank` is
+gains `ranks map[string]rank`, computed from the locked snapshot by
+`rebalanceLocked()` and consumed only by `sortPending`. `rank` is
 `{urgency, chainBonus, arrival, id}` and orders by urgency asc, then chain
 bonus asc, then arrival asc, then id asc — `id` last and unique, so the order
 is total and does not depend on the input permutation.
@@ -58,13 +58,20 @@ clock read (arrival is the already-stamped `CreatedAt`), and no `Priority`
 write. `BumpPriority` is unchanged and keeps writing stored `Priority`: it is
 just another state change that triggers a fresh recompute.
 
-**4. The rank is recomputed at the top of `sortPending`, not at the 14 call
+**4. The rank is recomputed at the top of `sortPending`, not at the 11 call
 sites.** Every ordering path — enqueue, bump, resume, respond, retry, cancel,
-end-of-turn auto-continue, crash recovery, adoption — ends in `sortPending`,
+end-of-turn auto-continue, crash recovery, adoption — REACHES `sortPending`,
 so computing there means no call site has to know the rank exists and none can
-forget to refresh it. The comparator falls back to `EffectivePriority`/
-`CreatedAt` for an id absent from the map, so a missing rank degrades to the
-pre-0055 order rather than misbehaving.
+forget to refresh it. `Dequeue` was the exception: it ordered the pending slice
+without re-ranking, so a claim that changed the live set could leave the
+survivors stale. That is now covered by an explicit `sortPending()` inside
+`Dequeue` (NAVI-708), pinned by `TestClaimReranksTheRemainingSiblings`. The
+terminal paths (`Complete`, `Fail`, `Cancel`) do not call it directly either,
+but all three end in `resumeVictimsOf`, whose last statement is an
+unconditional `sortPending()` — option (a) of the PR #554 review, no code
+change — pinned by `TestTerminalPathReranksTheSurvivingSiblings`. The
+comparator reads the rank map directly and `rebalanceLocked()` runs first in
+the same function, so an entry absent from the map is unreachable.
 
 **5. Capacity and preemption are untouched.** `reservedSlotBand`,
 `findSlotFor` and `preemptCandidate` keep reading `EffectivePriority`, never
@@ -78,7 +85,8 @@ reintroduce the fixed preemption threshold decision 2 removed.
 strictly-higher-wins (2); the self-scheduled clamp (5) and the resume path (9)
 are unchanged; the reservation (7) and the equal-priority rule (10) are
 unchanged. What this ADR extends is decision 4's tiebreak, and only by
-inserting one key — the chain bonus — between urgency and arrival.
+inserting one key — the chain bonus — between urgency and arrival. The order is
+urgency, then chain bonus, then arrival, then id, and it is total because id is unique.
 
 **7. Idempotent under concurrent enqueues.** All mutation is under `q.mu`, and
 `rebalanceLocked()` is a deterministic pure function of the snapshot, so a
@@ -122,8 +130,8 @@ lost, and no interleaving that leaves a pending thought unranked.
 - **A second comparator beside `sortPending` (a rank-aware `Dequeue`).**
   Rejected: two orderings to keep in agreement, and `Dequeue` already relies on
   the pending slice's order.
-- **Calling `rebalanceLocked()` at each of the 14 `sortPending` sites.**
-  Rejected: 14 places to keep in step, each a silent omission away from a
+- **Calling `rebalanceLocked()` at each of the 11 `sortPending` sites.**
+  Rejected: 11 places to keep in step, each a silent omission away from a
   stale rank. One call inside `sortPending` is the single choke point.
 - **A larger bonus (promote a chain above its own urgency band).** Rejected:
   that is a priority rewrite wearing a rank's clothes, and it would let a
