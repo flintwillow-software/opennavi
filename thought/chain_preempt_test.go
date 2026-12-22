@@ -15,17 +15,19 @@ import (
 // parking a mid-chain head throws away the work behind it, while parking a
 // fresh head costs one warm-up.
 //
-// preferFreshVictim breaks that tie by chainDepth — the number of
+// preferVictimOnTie breaks that tie by chainDepth — the number of
 // transitive DependsOn predecessors that have reached complete. It is a
 // TIEBREAK ONLY: it is consulted between two victims of equal (lowest)
 // priority, never in place of the strict priority rule, and equal depths
 // still fall through to the slot-type preference.
 //
 // chainDepth reads DependsOn, and only DependsOn. MetadataImplicitDep
-// ("implicit_dep") is a plan-skip marker, not a scheduling edge (ADR 0015
-// decision 3), and it must never contribute depth: a thought whose explicit
-// chain is already satisfied must not look mid-chain because a stale
-// implicit edge points at something complete.
+// ("implicit_dep") is the CREATOR ID of an implicit scheduling edge (the
+// creator is also named in DependsOn); it is thought.Plan, not the scheduler,
+// that skips such an edge, and ADR 0015 decision 3 is about a completion
+// satisfying a dependency. The tag must never contribute depth: a thought
+// whose explicit chain is already satisfied must not look mid-chain because a
+// stale implicit edge points at something complete.
 
 // TestPreemptTiebreakPrefersFreshVictim is the core NAVI-707 case. Two
 // equally-low-priority victims are running — "child", the head of a chain
@@ -453,6 +455,85 @@ func TestPreemptTiebreakDepthBeatsSlotType(t *testing.T) {
 		q.mu.Unlock()
 		if victim != "foreground-fresh" {
 			t.Fatalf("foregroundFirst=%v: tiebreak picked %q, want foreground-fresh (depth is primary, slot type only secondary)", foregroundFirst, victim)
+		}
+	}
+}
+
+// TestPreemptTiebreakEqualDepthFallsBackToNormalSlot pins the EQUAL-depth arm
+// of the tiebreak: when both victims are equally fresh, chain depth cannot
+// separate them, so the choice falls through to the slot-type preference.
+// "foreground-fresh" holds the foreground slot and "normal-fresh" a normal
+// slot, both with no chain behind them; a non-foreground p1 arrival must park
+// the NORMAL-slot victim — whose freed slot it can claim by ordinary
+// scheduling — rather than the foreground-slot one, which it only reaches
+// through the cross-lane claim exemption. Without the fallthrough the tie would
+// be decided by scan order, so both insertion orders are checked.
+func TestPreemptTiebreakEqualDepthFallsBackToNormalSlot(t *testing.T) {
+	build := func(t *testing.T, foregroundFirst bool) *Queue {
+		t.Helper()
+		// One normal slot (index 0) and one foreground slot (index 1).
+		q, err := NewQueue(Config{MaxConcurrent: 2, ForegroundSlots: 1}, NewMemoryStore())
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Both victims are bare and equally fresh: no chain behind either.
+		foregroundFresh := &Thought{ID: "foreground-fresh", Prompt: "ff", Priority: 2, Status: ThoughtPending, Foreground: true}
+		normalFresh := &Thought{ID: "normal-fresh", Prompt: "nf", Priority: 2, Status: ThoughtPending}
+
+		order := []*Thought{foregroundFresh, normalFresh}
+		if !foregroundFirst {
+			order = []*Thought{normalFresh, foregroundFresh}
+		}
+		for _, th := range order {
+			if err := q.Enqueue(th); err != nil {
+				t.Fatal(err)
+			}
+		}
+		claimed := map[string]bool{}
+		for i := 0; i < 2; i++ {
+			c, ok := q.Dequeue()
+			if !ok {
+				t.Fatal("expected two claims")
+			}
+			claimed[c.ID] = true
+		}
+		if !claimed["foreground-fresh"] || !claimed["normal-fresh"] {
+			t.Fatalf("both victims must be running, got %v", claimed)
+		}
+		return q
+	}
+
+	for _, foregroundFirst := range []bool{true, false} {
+		q := build(t, foregroundFirst)
+
+		// Both depths must be 0: the fallthrough is only reachable at equal
+		// depth, so a non-zero depth here would mean the fixture changed shape.
+		q.mu.Lock()
+		ff, okFF := q.findByID("foreground-fresh")
+		nf, okNF := q.findByID("normal-fresh")
+		ffDepth, nfDepth := 0, 0
+		if okFF {
+			ffDepth = chainDepth(ff, q.findByID)
+		}
+		if okNF {
+			nfDepth = chainDepth(nf, q.findByID)
+		}
+		q.mu.Unlock()
+		if !okFF || !okNF {
+			t.Fatal("both victims must resolve while running")
+		}
+		if ffDepth != 0 || nfDepth != 0 {
+			t.Fatalf("depths = (%d, %d), want (0, 0): the fixture must be an equal-depth tie", ffDepth, nfDepth)
+		}
+
+		// A non-foreground p1 arrival. Built bare and never enqueued, so the
+		// running set is exactly the two victims.
+		urgent := &Thought{ID: "urgent", Prompt: "urgent", Priority: 1, Status: ThoughtPending}
+		q.mu.Lock()
+		victim := q.preemptCandidate(urgent)
+		q.mu.Unlock()
+		if victim != "normal-fresh" {
+			t.Fatalf("foregroundFirst=%v: tiebreak picked %q, want normal-fresh (equal depth must fall through to the slot-type preference)", foregroundFirst, victim)
 		}
 	}
 }
