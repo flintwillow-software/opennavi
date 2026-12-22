@@ -227,11 +227,28 @@ func (q *Queue) recover() error {
 	}
 	for _, t := range all {
 		switch t.Status {
-		case ThoughtRunning, ThoughtPaused:
+		case ThoughtRunning:
 			t.Status = ThoughtPending
 			t.SlotID = ""
 			t.WorkerID = ""
 			q.pending = append(q.pending, t)
+		case ThoughtPaused:
+			// A park the runtime made when shutting down (ParkInterrupted)
+			// is resumed: the process that stamped it is gone. A deliberate
+			// park survives a restart — the queue must not resurrect work
+			// someone stopped (ADR 0035 decision 8, NAVI-727).
+			if t.ParkReason == ParkInterrupted {
+				t.Status = ThoughtPending
+				t.SlotID = ""
+				t.WorkerID = ""
+				t.ParkReason = ""
+				t.ParkNote = ""
+				q.pending = append(q.pending, t)
+				break
+			}
+			t.SlotID = ""
+			t.WorkerID = ""
+			q.paused = append(q.paused, t)
 		case ThoughtPending, ThoughtFailed:
 			q.pending = append(q.pending, t)
 		case ThoughtAwaitingInput:
@@ -809,7 +826,7 @@ func (q *Queue) parkLocked(id string, checkpoint []byte, reason ParkReason, with
 		t.ParkReason = ParkDeliberate
 	}
 	if withNote {
-		q.applyHandoffFloor(t)
+		q.applyHandoffFloor(t, reason)
 	}
 	if note != "" {
 		t.ParkNote = note
@@ -881,13 +898,18 @@ func (q *Queue) pendingDependentsLocked(id string) []string {
 // applyHandoffFloor writes the mechanical handoff note when the thought has
 // not written one of its own. Caller holds q.mu. No model call: this is the
 // whole point of the floor — it must land even when the victim was mid-step
-// and could not respond.
-func (q *Queue) applyHandoffFloor(t *Thought) {
+// and could not respond. reason names the cause in the note, so a shutdown
+// park does not tell the resumed thought it was preempted by urgent work.
+func (q *Queue) applyHandoffFloor(t *Thought, reason ParkReason) {
 	if t.HandoffNote != "" {
 		return // the thought's own handoff is the ceiling; do not clobber it
 	}
 	var b strings.Builder
-	b.WriteString("Handoff (synthesised at park time): this thought was interrupted by more urgent work.\n")
+	if reason == ParkInterrupted {
+		b.WriteString("Handoff (synthesised at park time): the navi is shutting down and this thought will resume from its checkpoint.\n")
+	} else {
+		b.WriteString("Handoff (synthesised at park time): this thought was interrupted by more urgent work.\n")
+	}
 	if t.PreemptedBy != "" {
 		fmt.Fprintf(&b, "Interrupted by thought %s.\n", t.PreemptedBy)
 	}

@@ -157,6 +157,28 @@ func (q *Queue) reconcileOnce() {
 				At:        time.Now().UTC(),
 			})
 		case ThoughtPaused:
+			// A thought parked by a shutdown/interruption (ParkInterrupted,
+			// NAVI-727) is RESUMED: the process that parked it is gone, so
+			// it is not a decision anyone made — the front-to-back park was
+			// the runtime's park-not-kill, and the checkpoint travels with
+			// the row. A deliberate park (operator, shelf, model pause) stays
+			// paused: the queue must not resurrect work someone stopped.
+			if t.ParkReason == ParkInterrupted {
+				t.Status = ThoughtPending
+				t.SlotID = ""
+				t.WorkerID = ""
+				t.ParkReason = ""
+				t.ParkNote = ""
+				q.pending = append(q.pending, t)
+				q.sortPending()
+				evts = append(evts, Event{
+					Kind:      EventEnqueued,
+					ThoughtID: t.ID,
+					Detail:    "recovered-interrupted",
+					At:        time.Now().UTC(),
+				})
+				break
+			}
 			// Externally paused work stays paused (not claimable);
 			// record it so Resume can find it, no event.
 			q.paused = append(q.paused, t)
