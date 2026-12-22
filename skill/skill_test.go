@@ -140,6 +140,33 @@ func TestCoreThoughtsTeachesPivot(t *testing.T) {
 	}
 }
 
+// TestCoreThoughtsForbidsParkingOnAPivot pins the NAVI-723 wording half: a
+// pivot ends with complete — a parked thought never resumes on its own and its
+// child depends on it, so pause is the interruption path only and never a way
+// to hand off. The model reached for the pause instruction of the "Being
+// interrupted" section when its budget ran out; the two sections now say
+// which is which.
+func TestCoreThoughtsForbidsParkingOnAPivot(t *testing.T) {
+	content := CoreThoughts().Content
+
+	obligations := []struct {
+		what string
+		want []string
+	}{
+		{"a pivot never parks to hand off", []string{"do not call thoughts_update with\nstatus: pause to hand off", "A pivot is a move-on, never a park"}},
+		{"a parked thought never resumes and its child is blocked", []string{"never resumes on its own", "child stays blocked forever"}},
+		{"pause is the interruption path only", []string{"only**\ncase in which you park a thought yourself", "never the way to hand\noff"}},
+		{"the repair if already parked is named", []string{"if you already parked one with a pending child", "resume it and complete it"}},
+	}
+	for _, o := range obligations {
+		for _, want := range o.want {
+			if !strings.Contains(content, want) {
+				t.Errorf("core_thoughts does not state %s (missing %q)", o.what, want)
+			}
+		}
+	}
+}
+
 // TestCoreThoughtsTeachesTurnSplit pins the obligation NAVI-662 adds: a thought
 // that keeps reaching for tools is too large, and the response is to finish and
 // queue a child — not to spend more round trips in place.

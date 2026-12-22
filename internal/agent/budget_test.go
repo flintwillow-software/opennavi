@@ -95,6 +95,31 @@ func TestBudgetNoticeNamesThePivotPath(t *testing.T) {
 	}
 }
 
+// TestBudgetNoticeForbidsParking pins the NAVI-723 wording half: the notice
+// names the pause call by name and forbids it for a pivot. A model that had
+// already written its handoff and queued a dependent child still called
+// thoughts_update status: pause to hand off, and a parked thought never
+// resumes on its own — its child stays blocked forever (NAVI-709).
+func TestBudgetNoticeForbidsParking(t *testing.T) {
+	a := NewAgent(AgentConfig{Provider: "mock", Model: "test-model", ContextBudget: 20, BudgetWarning: 0.5})
+	a.Provider = &mockProvider{responses: textTurn()}
+
+	if err := a.Prompt(strings.Repeat("word ", 200), nil); err != nil {
+		t.Fatal(err)
+	}
+	a.WaitForIdle()
+
+	text := budgetNoticeText(a)
+	for _, want := range []string{
+		"status pause", "do NOT call thoughts_update", "being interrupted",
+		"never resumes on its own", "stay blocked forever",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("deferral notice does not forbid parking %q: %s", want, text)
+		}
+	}
+}
+
 // TestBudgetNoticeFiresOnlyPastTheDefaultThreshold pins the one-shot cue's
 // window at the shipped default warning (80% of the thought's context budget):
 // a run comfortably inside its budget is told nothing, and one that crosses

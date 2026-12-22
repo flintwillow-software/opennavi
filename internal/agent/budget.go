@@ -10,6 +10,13 @@ const defaultBudgetWarning = 0.8
 // thoughts_create, the plan rewritten with thoughts_update/thoughts_delete, and
 // this thought finished with complete (ADR 0052 decision 3). It is advice
 // only: the runtime does not pivot a thought by itself.
+//
+// The notice names the pause call by name (NAVI-723): a thought that had
+// already written its handoff and queued a successor still called
+// `thoughts_update status: pause` to hand off, and a parked thought never
+// resumes on its own and its child stays blocked behind it — the chain
+// stopped dead. The park path is for being interrupted by more urgent work,
+// never for a budget pivot.
 const budgetNotice = "System notice: this thought is approaching its context budget. " +
 	"Finish a coherent unit of work now and pivot rather than grind: write the " +
 	"handoff with stm_write, queue the successor as a dependent child with " +
@@ -17,8 +24,11 @@ const budgetNotice = "System notice: this thought is approaching its context bud
 	"load), rewrite the queue with thoughts_update (depends_on replaces the whole " +
 	"explicit set; prompt and context rewrite a stage), and delete what is no " +
 	"longer needed with thoughts_delete. Then finish this thought with complete — " +
-	"the child runs once you do. A pivot is a deliberate move-on, not a park. Do " +
-	"not try to hold the whole task in this thought."
+	"the child runs once you do. A pivot is a deliberate move-on, not a park: do " +
+	"NOT call thoughts_update with status pause (or park the thought in any way) " +
+	"to hand off — pause is for being interrupted by more urgent work, and a " +
+	"parked thought never resumes on its own, so its child would stay blocked " +
+	"forever. Do not try to hold the whole task in this thought."
 
 func resolveBudgetWarning(f float64) float64 {
 	if f <= 0 {
