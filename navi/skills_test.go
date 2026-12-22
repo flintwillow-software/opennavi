@@ -219,6 +219,12 @@ func TestSkillNamespaceIsReserved(t *testing.T) {
 
 // TestInventoryTokenCost measures the generated inventory's context cost,
 // which is paid on every thought that loads it (reported in runtime.md).
+//
+// The ceiling was 1500 tokens, which the core set had reached (1493 for a
+// 7-tool navi) — ADR 0052 flagged that any further guidance needed a budget
+// decision. NAVI-723 made one: the pivot guidance now names the pause call
+// explicitly (a parked thought strands its dependent forever), which costs
+// ~120 tokens on every thought, and the ceiling moves to 1700 to hold it.
 func TestInventoryTokenCost(t *testing.T) {
 	n := New("cost-test")
 	for _, name := range []string{"file_read", "shell_exec", "todo_read", "todo_write", "note_read", "note_write", "time_read"} {
@@ -238,7 +244,7 @@ func TestInventoryTokenCost(t *testing.T) {
 	if cost <= 0 {
 		t.Fatal("token cost must be measurable")
 	}
-	if cost > 1500 {
+	if cost > 1700 {
 		t.Fatalf("core skills cost ~%d tokens, larger than the compact budget allows", cost)
 	}
 }

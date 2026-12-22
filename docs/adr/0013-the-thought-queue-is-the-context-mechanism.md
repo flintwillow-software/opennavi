@@ -130,6 +130,14 @@ summarization heuristics rather than of decisions about what work to do next.
 
 1. **Budget.** Where a thought's token budget is declared, and whether overflow
    is a warning, a deferral trigger, or an assembly-time error.
+   *Resolved (NAVI-721, 2026-12):* the budget is derived from the model's
+   context window at assembly (`ThoughtBudgetFraction` of the window), with
+   `WithThoughtBudget` as the final explicit override, `model.WithContextWindow`
+   as the declared per-model window override, the provider's
+   `MaxContextWindow` as the derivation source, and `DefaultThoughtBudget`
+   (16,000) when the window is unknown (the 4096 failure fallback is treated
+   as unknown). Overflow is a soft ceiling: assembly truncation with a
+   reported marker, and a deferral notice at 80%.
 2. **Format.** How authored skill prose and the mechanical component inventory
    compose into the assembled context.
 3. **Timing.** Whether assembly at creation is synchronous with `Enqueue`

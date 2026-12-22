@@ -40,6 +40,10 @@ type fakeHuly struct {
 	// prove a failed poll window does not advance the watermark.
 	failChatMessages bool
 
+	// failCollaborator makes the collaborator refuse to answer, so a test can
+	// prove that a description which cannot be read still emits its event.
+	failCollaborator bool
+
 	tags          []map[string]any
 	tagRefs       []map[string]any
 	tagCategories []map[string]any
@@ -256,6 +260,10 @@ func (f *fakeHuly) serveCollaborator(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.collabCalls = append(f.collabCalls, map[string]any{"method": req.Method, "documentId": documentID})
+	if f.failCollaborator {
+		http.Error(w, "collaborator unavailable", http.StatusInternalServerError)
+		return
+	}
 
 	content, _ := req.Payload["content"].(map[string]any)
 	markup, _ := content[descriptionAttr].(string)

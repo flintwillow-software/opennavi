@@ -795,10 +795,19 @@ func (m *tuiModel) queueEvent(ev portal.Event) {
 	if _, known := m.items[ev.ThoughtID]; !known {
 		m.refreshList()
 	}
-	m.setBadge(ev.ThoughtID, func(b *badge) {
-		b.status = displayStatus(ev.Kind)
-		b.at = time.Now().UTC()
-	})
+	// Some queue events are signals, not lifecycle transitions:
+	// dependents_blocked says a park blocked other thoughts (NAVI-709),
+	// graph_changed says an edge or field was rewritten (ADR 0051), and
+	// neither names a new status for the thought. They must not overwrite the
+	// row's badge with their own kind name or land a bogus system line in the
+	// chat — displayStatus returns "" for them.
+	status := displayStatus(ev.Kind)
+	if status != "" {
+		m.setBadge(ev.ThoughtID, func(b *badge) {
+			b.status = status
+			b.at = time.Now().UTC()
+		})
+	}
 	if ev.Kind == "completed" && m.activeID == ev.ThoughtID {
 		m.active = ""
 		m.activeID = ""
@@ -813,11 +822,11 @@ func (m *tuiModel) queueEvent(ev portal.Event) {
 	m.trackRunning(ev.ThoughtID)
 	// Lifecycle transitions render as system lines in the live chat
 	// window (NAVI-330): started/paused/resumed/completed/failed/...
-	if ev.Kind != "enqueued" {
+	if ev.Kind != "enqueued" && status != "" {
 		if m.mode == ModeLive && ev.ThoughtID == m.liveID {
-			m.addTurn(turn{role: TurnSystem, text: displayStatus(ev.Kind)})
+			m.addTurn(turn{role: TurnSystem, text: status})
 		} else if m.mode == ModeCurrent && ev.ThoughtID == m.currentID {
-			m.addTurn(turn{role: TurnSystem, text: displayStatus(ev.Kind)})
+			m.addTurn(turn{role: TurnSystem, text: status})
 		}
 	}
 }
@@ -962,6 +971,10 @@ func displayStatus(kind string) string {
 		return "failed"
 	case "cancelled":
 		return "cancelled"
+	case "graph_changed", "dependents_blocked", "persist_failed":
+		// Signals, not lifecycle statuses: they name no new state for the
+		// thought (see queueEvent).
+		return ""
 	}
 	return kind
 }

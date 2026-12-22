@@ -275,6 +275,47 @@ func TestEmbedderIsLocal(t *testing.T) {
 
 // TestEnvHelpers pins the small env parsers, since every knob in the template
 // goes through them.
+// TestThoughtBudgetKnob pins the NAVI_THOUGHT_BUDGET knob (NAVI-721): unset
+// (or blank / unparsable) produces no WithThoughtBudget option, so the SDK
+// derives the budget from the default model's context window; an explicit
+// value — including 0, which disables truncation and the deferral notice —
+// produces the option. The composed navi still validates in both modes.
+func TestThoughtBudgetKnob(t *testing.T) {
+	cases := []struct {
+		name    string
+		value   string
+		wantNil bool
+	}{
+		{"unset derives", "", true},
+		{"blank is unset", "   ", true},
+		{"unparsable is unset", "lots", true},
+		{"explicit value", "50000", false},
+		{"zero disables", "0", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			baseEnv(t)
+			t.Setenv("NAVI_THOUGHT_BUDGET", tc.value)
+			opt := thoughtBudgetOption()
+			if tc.wantNil && opt != nil {
+				t.Fatal("a blank/unset NAVI_THOUGHT_BUDGET must leave the budget to the SDK derivation")
+			}
+			if !tc.wantNil && opt == nil {
+				t.Fatal("an explicit NAVI_THOUGHT_BUDGET must produce a WithThoughtBudget option")
+			}
+
+			n, store, err := compose()
+			if err != nil {
+				t.Fatalf("compose: %v", err)
+			}
+			defer store.Close()
+			if err := n.Validate(); err != nil {
+				t.Fatalf("Validate: %v", err)
+			}
+		})
+	}
+}
+
 func TestEnvHelpers(t *testing.T) {
 	t.Setenv("NAVI_TEST_STR", "  hello  ")
 	if got := envOr("NAVI_TEST_STR", "def"); got != "hello" {

@@ -151,6 +151,9 @@ func TestTurnNoticeIsAdvisoryNotCancellation(t *testing.T) {
 	if !strings.Contains(text, "move-on") {
 		t.Error("notice should describe a pivot as a deliberate move-on, not a stop")
 	}
+	if !strings.Contains(text, "do NOT call thoughts_update with status pause to hand off") {
+		t.Errorf("turn notice should forbid parking to hand off (NAVI-723): %s", text)
+	}
 	for _, unwanted := range []string{"cancelled", "canceled", "failed", "aborting", "terminating"} {
 		if strings.Contains(strings.ToLower(text), unwanted) {
 			t.Errorf("notice reads as %q; it is a handoff cue, not a failure report", unwanted)

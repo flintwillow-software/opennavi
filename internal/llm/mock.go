@@ -17,6 +17,7 @@ type MockProvider struct {
 	requests   [][]Message
 	calls      int
 	pingErr    error
+	window     int
 }
 
 // NewMockProvider builds a mock scripting the given streamed responses.
@@ -122,4 +123,21 @@ func (m *MockProvider) TokenCount(messages []Message) int {
 	return HeuristicTokenCounter{}.CountTokens(messages)
 }
 
-func (m *MockProvider) MaxContextWindow(config Config) int { return 4096 }
+// MaxContextWindow reports the mock's simulated window. It is 4096 (the
+// "unknown" fallback) unless the test set ContextWindow — the SDK's budget
+// derivation treats a window below MinUsableContextWindow as unknown and
+// keeps the DefaultThoughtBudget fallback, so tests that pin derivation use
+// WithContextWindow on the mock.
+func (m *MockProvider) MaxContextWindow(config Config) int {
+	if m.window > 0 {
+		return m.window
+	}
+	return 4096
+}
+
+// WithContextWindow makes the mock report the given context window in
+// tokens from MaxContextWindow (NAVI-721 tests). Zero resets to 4096.
+func (m *MockProvider) WithContextWindow(tokens int) *MockProvider {
+	m.window = tokens
+	return m
+}

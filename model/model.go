@@ -45,6 +45,15 @@ type Provider struct {
 	// per run (ADR 0009). An override to a model with no entry carries no
 	// options, rather than another model's.
 	Options map[string]ModelOptions
+	// ContextWindows overrides context windows in tokens, keyed by model id
+	// (WithContextWindow), the same per-model shape as Options (ADR 0034): a
+	// provider serves several models and the window is a property of the
+	// model. Absent means "derive from the provider" — its own
+	// MaxContextWindow table or live lookup — and a declared value wins over
+	// that derivation (NAVI-721). It is an override because the provider's
+	// answer can be wrong or unresolvable for a model: a declared window is
+	// the author's statement, not a guess.
+	ContextWindows map[string]int
 }
 
 // ModelOptions is the per-model request-option set (ADR 0034). A zero value
@@ -153,6 +162,26 @@ func WithCredential(ref CredentialRef) Option {
 	return func(p *Provider) { p.Credential = ref }
 }
 
+// WithContextWindow overrides the context window in tokens for one model
+// (NAVI-721). The derived value is a default only: an explicit window wins
+// over the provider's own MaxContextWindow resolution, for a model the
+// provider cannot resolve or whose reported value is wrong. A non-positive
+// value clears the override (back to derivation).
+func WithContextWindow(model string, tokens int) Option {
+	return func(p *Provider) {
+		if tokens <= 0 {
+			if p.ContextWindows != nil {
+				delete(p.ContextWindows, model)
+			}
+			return
+		}
+		if p.ContextWindows == nil {
+			p.ContextWindows = map[string]int{}
+		}
+		p.ContextWindows[model] = tokens
+	}
+}
+
 // WithRouting declares upstream routing for one model (ADR 0034). It is
 // keyed by model id: routing is a property of a model, not of a provider.
 func WithRouting(model string, r Routing) Option {
@@ -187,6 +216,17 @@ func (p Provider) OptionsFor(model string) ModelOptions {
 		return ModelOptions{}
 	}
 	return p.Options[model]
+}
+
+// ContextWindowFor returns the declared context window for a model
+// (WithContextWindow), or 0 when none is declared. Keyed by model id like
+// OptionsFor: a model override to a model with no entry carries no foreign
+// window (ADR 0034 decision 1).
+func (p Provider) ContextWindowFor(model string) int {
+	if p.ContextWindows == nil {
+		return 0
+	}
+	return p.ContextWindows[model]
 }
 
 // Default marks this provider as the one a thought uses when it names no
