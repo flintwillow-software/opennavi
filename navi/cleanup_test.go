@@ -351,3 +351,79 @@ func TestPlanClosedSkipsCheckFollowUpWithOrdinarySubject(t *testing.T) {
 		}
 	}
 }
+
+// TestPlanGrowthCancelsASupersededCleanup pins NAVI-733: a cleanup queued for
+// an earlier, smaller sink set is cancelled when the plan grows, the way a
+// superseded verification is. Left pending, it would run against a plan that
+// is no longer drained and park itself.
+//
+// The queue is constructed directly (no workers) so the test drives the
+// completed-stage snapshot deterministically rather than racing a worker.
+func TestPlanGrowthCancelsASupersededCleanup(t *testing.T) {
+	n := New("plan-cleanup-supersede", WithShortTermMemory())
+	q, err := thought.NewQueue(thought.Config{MaxConcurrent: 2, SlotExhaustion: thought.PolicyQueue}, thought.NewMemoryStore())
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.Thoughts = q
+	c := newCleanup(n)
+	now := time.Now().UTC()
+
+	// A two-stage plan that completed, and a stale cleanup queued for its old
+	// sink set (t2 only).
+	for _, x := range []*thought.Thought{
+		{ID: "t1", Prompt: "stage one", Status: thought.ThoughtPending, Priority: 4, CreatedAt: now, UpdatedAt: now},
+		{ID: "t2", Prompt: "stage two", Status: thought.ThoughtPending, Priority: 4, DependsOn: []string{"t1"}, CreatedAt: now, UpdatedAt: now},
+	} {
+		if err := q.Enqueue(x); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, id := range []string{"t1", "t2"} {
+		got, ok := q.Dequeue()
+		if !ok || got.ID != id {
+			t.Fatalf("Dequeue did not claim %s", id)
+		}
+		if err := q.Complete(id, "done"); err != nil {
+			t.Fatalf("Complete(%s): %v", id, err)
+		}
+	}
+	stale := &thought.Thought{ID: "cleanup-plan-old", Prompt: "tidy the old sink", Status: thought.ThoughtPending, DependsOn: []string{"t2"},
+		Metadata:  map[string]string{thought.MetadataRole: thought.RoleMemoryCleanup, thought.MetadataOrigin: thought.OriginSelf},
+		CreatedAt: now, UpdatedAt: now}
+	if err := q.Enqueue(stale); err != nil {
+		t.Fatal(err)
+	}
+
+	// The plan grows a third stage; the snapshot the close reads marks all
+	// three complete, and its sinks are now [t3].
+	t3 := &thought.Thought{ID: "t3", Prompt: "stage three", Status: thought.ThoughtPending, Priority: 4,
+		DependsOn: []string{"t2"}, CreatedAt: now, UpdatedAt: now}
+	if err := q.Enqueue(t3); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := []*thought.Thought{
+		{ID: "t1", Status: thought.ThoughtComplete, CreatedAt: now, UpdatedAt: now},
+		{ID: "t2", Status: thought.ThoughtComplete, DependsOn: []string{"t1"}, CreatedAt: now, UpdatedAt: now},
+		{ID: "t3", Status: thought.ThoughtComplete, DependsOn: []string{"t2"}, CreatedAt: now, UpdatedAt: now},
+		stale,
+	}
+	c.schedulePlanClosed("t3", snapshot)
+
+	old, err := q.GetThought("cleanup-plan-old")
+	if err != nil {
+		t.Fatalf("GetThought(cleanup-plan-old): %v", err)
+	}
+	if old.Status != thought.ThoughtCancelled {
+		t.Fatalf("stale cleanup status = %s, want cancelled (superseded by the new sink set)", old.Status)
+	}
+	var fresh bool
+	for _, x := range q.GetThoughts() {
+		if x.IsMemoryCleanup() && x.Status == thought.ThoughtPending && sameIDSet(x.DependsOn, []string{"t3"}) {
+			fresh = true
+		}
+	}
+	if !fresh {
+		t.Errorf("no fresh cleanup was queued for the new sink set [t3]")
+	}
+}

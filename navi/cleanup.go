@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -221,6 +222,22 @@ func (c *cleanup) schedulePlanClosed(id string, snapshot []*thought.Thought) {
 		return
 	}
 
+	// The plan grew past a cleanup queued for an earlier, smaller sink set
+	// (NAVI-733). That cleanup depends on a sink set the plan no longer ends
+	// at, so it was queued for a plan that has since been extended: left
+	// pending it runs against a plan that is not drained and parks itself.
+	// Cancel it before the successor is queued, the way a superseded
+	// verification is cancelled in closeOne. Only a pending cleanup this
+	// runtime synthesized is the runtime's to replace.
+	for _, m := range plan {
+		if !isSynthesizedCleanup(m) || m.Status != thought.ThoughtPending || sameIDSet(m.DependsOn, sinks) {
+			continue
+		}
+		if err := c.navi.Thoughts.Cancel(m.ID); err != nil {
+			c.navi.log.Debug("memory cleanup: superseded cleanup not cancelled", "plan", planID, "superseded", m.ID, "err", err)
+		}
+	}
+
 	prompt := "This plan of thoughts has drained. Its working state does not need to outlive it.\n\n" +
 		"Review the short-term memory this chain wrote as it went: move what it produced and is worth " +
 		"keeping into long-term memory with ltm_write, and remove the working state that produced it. " +
@@ -232,6 +249,14 @@ func (c *cleanup) schedulePlanClosed(id string, snapshot []*thought.Thought) {
 	// work resolves to the navi's own bucket.
 	origin := c.navi.actingSubject(subject)
 	c.enqueue(datastore.ScopeSession, origin, origin, cleanupID, thought.CleanupPlanClosed, prompt, sinks, snapshot)
+}
+
+// isSynthesizedCleanup reports whether t is a memory cleanup this runtime
+// queued (NAVI-733): the id carries the cleanup prefix and the thought is
+// tagged as a memory cleanup. Only the runtime's own cleanups are the
+// runtime's to supersede when a plan grows a new sink.
+func isSynthesizedCleanup(t *thought.Thought) bool {
+	return t != nil && strings.HasPrefix(t.ID, cleanupIDPrefix) && t.IsMemoryCleanup()
 }
 
 // cleanupQueued reports whether a cleanup with this id is already in the
