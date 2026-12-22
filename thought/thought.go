@@ -386,6 +386,11 @@ var (
 	// ErrThoughtProtected wraps delete rejections for thoughts whose
 	// lifecycle forbids removal (running, terminal). Check errors.Is.
 	ErrThoughtProtected = errors.New("thought protected from deletion")
+	// ErrChainCapped is returned by Enqueue when the thought would push its
+	// lineage past the configured stage cap (NAVI-730; Config.MaxChainStages).
+	// The chain is not extended; the cap is a bound on the count, not on the
+	// depth of any one dep edge.
+	ErrChainCapped = errors.New("chain stage cap reached")
 	// ErrDuplicateID is returned by Enqueue when a thought with the same id
 	// already exists. An idempotent producer that derives a deterministic id
 	// from an external event (a connector's poll loop) treats it as
@@ -574,6 +579,16 @@ const (
 	// from the edges, and lifecycle actions on the same seam emit their own
 	// lifecycle events.
 	EventGraphChanged EventKind = "graph_changed"
+	// EventChainCapped fires when an enqueue would push a lineage past the
+	// configured chain-stage cap (NAVI-730): a chain has grown without bound
+	// (one live chain reached 106 stages in a day) because a context-budget
+	// pivot parks a thought and queues a dependent continuation, which is
+	// itself a stage of the same lineage, and the plan then rewires later
+	// stages onto it. ThoughtID is the thought that was refused; Detail names
+	// the lineage root and the stage count at the refusal, so the operator
+	// sees the cap bitten rather than a silent drop. The refusal is reported
+	// as an ordinary enqueue error (ErrChainCapped) too.
+	EventChainCapped EventKind = "chain_capped"
 	// EventDependentsBlocked fires when a thought is parked (paused) while
 	// other thoughts depend on it. A paused dependency is not complete
 	// (ADR 0015 decision 3), so those dependents are blocked for as long as
