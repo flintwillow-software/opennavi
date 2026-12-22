@@ -379,7 +379,7 @@ func (c *Connector) pollSubscription(ctx context.Context, deps connector.Deps, c
 			// echo of a status THIS navi wrote, and a baseline left stale would
 			// make the echo reappear on every later poll (NAVI-692).
 			seen.setStatus(id, status, c.clock())
-			if cl.takeSelfStatus(id, status, c.clock()) {
+			if cl.consumeSelfTransition(id, prev, status) {
 				continue
 			}
 			// The fetch is gated on the subscription declaring the kind the
@@ -705,6 +705,7 @@ type seenStore struct {
 // wrote and when. It is the pending half of the suppression in pollSubscription
 // (NAVI-692).
 type selfWrite struct {
+	from   string
 	status string
 	at     time.Time
 }
@@ -738,6 +739,7 @@ func newSeenStore(db *sql.DB) (*seenStore, error) {
 		// for it (NAVI-692). A row is deleted the first time it explains a poll.
 		if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS huly_self_status_written (
 			issue_id TEXT PRIMARY KEY,
+			status_before TEXT NOT NULL,
 			status TEXT NOT NULL,
 			written_at DATETIME NOT NULL
 		)`); err != nil {
@@ -809,60 +811,72 @@ func selfStatusWindow(interval time.Duration) time.Duration {
 	return w
 }
 
-// recordSelfStatus remembers that this navi wrote status for issueID, so the
+// recordSelfStatus remembers that this navi wrote from->to on issueID, so the
 // next poll can recognise the echo of its own write (NAVI-692). A later write
 // to the same issue replaces the record: only the most recent self-write can be
 // pending, since a poll between two writes consumes the earlier one.
-func (s *seenStore) recordSelfStatus(issueID, status string, at time.Time, window time.Duration) {
+func (s *seenStore) recordSelfStatus(issueID, from, to string, at time.Time, window time.Duration) error {
 	if s.db == nil {
 		s.mu.Lock()
-		s.selfWrites[issueID] = selfWrite{status: status, at: at}
+		s.selfWrites[issueID] = selfWrite{from: from, status: to, at: at}
 		s.mu.Unlock()
-		return
+		return nil
 	}
-	_, _ = s.db.Exec(`INSERT INTO huly_self_status_written (issue_id, status, written_at) VALUES (?, ?, ?)
-		ON CONFLICT(issue_id) DO UPDATE SET status = excluded.status, written_at = excluded.written_at`,
-		issueID, status, at.UTC().Format(time.RFC3339Nano))
+	_, err := s.db.Exec(`INSERT INTO huly_self_status_written (issue_id, status_before, status, written_at) VALUES (?, ?, ?, ?)
+ON CONFLICT(issue_id) DO UPDATE SET status_before = excluded.status_before, status = excluded.status, written_at = excluded.written_at`,
+		issueID, from, to, at.UTC().Format(time.RFC3339Nano))
+	return err
 }
 
-// takeSelfStatus reports whether a polled change to status on issueID is the
-// echo of a status this navi wrote itself, and CONSUMES the record when it is,
-// so a later A→B→A→B is not suppressed by a stale entry. The match is exact on
-// both the issue and the status: a change to any other status is someone else's
-// and is never suppressed. A record older than window is left in place (it no
-// longer explains anything) but does not suppress.
-func (s *seenStore) takeSelfStatus(issueID, status string, now time.Time, window time.Duration) bool {
+// consumeSelfTransition reports whether a polled change on issueID is the echo
+// of the from->to transition this navi wrote itself, and CONSUMES the record.
+// The match is exact on both endpoints and fresh. The mem record is deleted
+// either way, so a later real return to the same status is not suppressed by a
+// stale entry. In the db branch an observed change that does NOT match
+// INVALIDATES the row for the same reason. Any db error fails toward EMITTING:
+// a change wrongly enqueued is a duplicate thought, a change wrongly dropped is
+// a lost event (NAVI-692).
+func (s *seenStore) consumeSelfTransition(issueID, from, to string, now time.Time, window time.Duration) bool {
 	if s.db == nil {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		w, ok := s.selfWrites[issueID]
-		if !ok || w.status != status || !selfWriteFresh(w.at, now, window) {
+		if !ok {
 			return false
 		}
 		delete(s.selfWrites, issueID)
-		return true
+		return w.from == from && w.status == to && selfWriteFresh(w.at, now, window)
 	}
-	var have string
+	var haveFrom, haveTo string
 	var raw any
-	if err := s.db.QueryRow(`SELECT status, written_at FROM huly_self_status_written WHERE issue_id = ?`, issueID).Scan(&have, &raw); err != nil {
+	if err := s.db.QueryRow(`SELECT status_before, status, written_at FROM huly_self_status_written WHERE issue_id = ?`, issueID).Scan(&haveFrom, &haveTo, &raw); err != nil {
 		return false
 	}
 	at, ok := parseStoredTime(raw)
-	if !ok || have != status || !selfWriteFresh(at, now, window) {
+	if !ok || haveFrom != from || haveTo != to || !selfWriteFresh(at, now, window) {
+		_, _ = s.db.Exec(`DELETE FROM huly_self_status_written WHERE issue_id = ?`, issueID)
 		return false
 	}
-	_, _ = s.db.Exec(`DELETE FROM huly_self_status_written WHERE issue_id = ?`, issueID)
-	return true
+	res, err := s.db.Exec(`DELETE FROM huly_self_status_written WHERE issue_id = ? AND status_before = ? AND status = ? AND written_at = ?`,
+		issueID, from, to, at.UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		return false
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false
+	}
+	return n == 1
 }
 
 // selfWriteFresh reports whether a write at writtenAt is recent enough to
-// explain a change seen at now. A negative age counts as fresh: the connector's
-// clock (c.clock()) can be a test's fixed instant, earlier than the wall clock
-// the egress stamps, and an exact issue+status match that is consume-once is
-// safe to honour either way (NAVI-692).
+// explain a change seen at now. A negative age is NOT fresh: it means the two
+// clocks disagree (a record stamped ahead of the connector clock is a mis-wired
+// clock, never a match), and a record outside its window must not suppress a
+// change it cannot explain (NAVI-692).
 func selfWriteFresh(writtenAt, now time.Time, window time.Duration) bool {
 	age := now.Sub(writtenAt)
-	return age < window
+	return age >= 0 && age < window
 }
 
 // parseStoredTime reads a timestamp a driver returned as time.Time, string, or

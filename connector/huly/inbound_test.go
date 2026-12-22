@@ -1287,3 +1287,69 @@ func TestInboundSelfStatusPersistsAcrossRestart(t *testing.T) {
 		t.Fatalf("after a restart the recorded write came back as %d thoughts, want 0", got)
 	}
 }
+
+// TestInboundEmitsReturnToAStatusAfterAStaleSelfWriteRecordWasInvalidated is
+// NAVI-692's stale-record regression: a record for the navi's own A->B write
+// must not outlive an observation that the issue actually moved elsewhere
+// first. The navi writes A->B; before that echo is polled the issue is seen at
+// a third status C, so the (A,B) record explains nothing and must be
+// invalidated; the issue then returns to B inside the window, and THAT change
+// is someone else's and must be enqueued. Under the pre-rework code the stale
+// record matched on status alone, so the last poll was suppressed.
+func TestInboundEmitsReturnToAStatusAfterAStaleSelfWriteRecordWasInvalidated(t *testing.T) {
+	f := newFakeHuly(t)
+	ts := &fakeTS{}
+	c := inboundClient(t, f, Config{Subscriptions: []Subscription{{
+		Name: "s", Project: "NAVI",
+		Events: []EventKind{EventIssueAssigned, EventIssueStatusChanged},
+	}}})
+	seen, err := newSeenStore(nil)
+	if err != nil {
+		t.Fatalf("newSeenStore: %v", err)
+	}
+	c.seen = seen
+	c.pollInterval = time.Hour
+	cl, err := c.live.Get()
+	if err != nil {
+		t.Fatalf("live client: %v", err)
+	}
+	cl.selfStatus = seen
+	cl.selfWindow = selfStatusWindow(time.Hour)
+	// The client stamps the self-write record from its own clock, so the test
+	// must drive that clock too: with the wall clock the record's age is
+	// negative against this test's 1970 poll clock and the assertion below
+	// would fail for the wrong reason.
+	cl.now = func() time.Time { return time.UnixMilli(10_000) }
+
+	pollOnceNow(t, c, ts, seen, time.Hour) // baseline: In Progress
+	if got := ts.count(); got != 1 {
+		t.Fatalf("baseline enqueued %d thoughts, want 1", got)
+	}
+
+	addDoneStatus(f)
+	if _, err := cl.issueUpdate(context.Background(), map[string]any{
+		"issue": "NAVI-408", "status": "Done",
+	}); err != nil {
+		t.Fatalf("issueUpdate: %v", err)
+	}
+
+	// The human moves the issue somewhere else entirely before the navi's echo
+	// is ever polled. That observation invalidates the (In Progress->Done)
+	// record: whatever it explained, it was not this change.
+	setFakeIssueStatus(f, "tracker:status:Backlog")
+	pollOnceNow(t, c, ts, seen, time.Hour)
+	if got := ts.count(); got != 2 {
+		t.Fatalf("the human change left %d thoughts in total, want 2", got)
+	}
+
+	// Back to the status the navi had written, inside the window. The record is
+	// gone, so this is a real change and must be enqueued.
+	setFakeIssueStatus(f, "tracker:status:Done")
+	pollOnceNow(t, c, ts, seen, time.Hour)
+	if got := ts.count(); got != 3 {
+		t.Fatalf("enqueued %d thoughts, want 3: a stale self-write record suppressed a later real change", got)
+	}
+	if got := statusChangeThoughts(ts); got != 2 {
+		t.Fatalf("enqueued %d status-change thoughts, want 2", got)
+	}
+}

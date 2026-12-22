@@ -42,6 +42,14 @@ type Client struct {
 	// poll is caught, and wide enough that a poll running late still is
 	// (NAVI-692).
 	selfWindow time.Duration
+	// now is the clock this client stamps its self-write records with. It is
+	// nil until the inbound half is wired (NAVI-692); stamp() falls back to the
+	// wall clock, so a client with no inbound half behaves as it did before.
+	now func() time.Time
+
+	// warn reports a problem a tool can survive — recording a self-write
+	// failed, so an echo may be enqueued (NAVI-692). Nil when unwired.
+	warn func(msg string, args ...any)
 
 	mu   sync.Mutex
 	sess *session
@@ -84,26 +92,36 @@ func newClient(cfg Config) *Client {
 	return &Client{cfg: cfg, http: hc}
 }
 
-// recordSelfStatus notes that this client just wrote status on the issue, so
-// the inbound poll can recognise that change coming back as its own echo and
-// not enqueue a thought for it (NAVI-692). It is a no-op on a client with no
-// inbound half.
-func (c *Client) recordSelfStatus(issueID, status string, at time.Time) {
-	if c.selfStatus == nil {
-		return
+// stamp is the instant a self-write record is made and a polled change is aged
+// against: the connector's clock when the inbound half wired one, the wall clock
+// otherwise (NAVI-692).
+func (c *Client) stamp() time.Time {
+	if c.now != nil {
+		return c.now()
 	}
-	c.selfStatus.recordSelfStatus(issueID, status, at, c.selfWindow)
+	return time.Now()
 }
 
-// takeSelfStatus consumes a pending self-write when the poll sees exactly
-// that status on exactly that issue, and reports whether it matched. The
-// record is consumed once: a later real change to the same status is not
-// suppressed by a stale record (NAVI-692).
-func (c *Client) takeSelfStatus(issueID, status string, now time.Time) bool {
+// recordSelfStatus notes that this client just wrote from->to on the issue, so
+// the inbound poll can recognise that change coming back as its own echo and not
+// enqueue a thought for it (NAVI-692). It is a no-op on a client with no inbound
+// half.
+func (c *Client) recordSelfStatus(issueID, from, to string) error {
+	if c.selfStatus == nil {
+		return nil
+	}
+	return c.selfStatus.recordSelfStatus(issueID, from, to, c.stamp(), c.selfWindow)
+}
+
+// consumeSelfTransition consumes a pending self-write when the poll sees exactly
+// that from->to transition on exactly that issue, and reports whether it
+// matched. The record is consumed once, so a later real return to the same
+// status is not suppressed by a stale record (NAVI-692).
+func (c *Client) consumeSelfTransition(issueID, from, to string) bool {
 	if c.selfStatus == nil {
 		return false
 	}
-	return c.selfStatus.takeSelfStatus(issueID, status, now, c.selfWindow)
+	return c.selfStatus.consumeSelfTransition(issueID, from, to, c.stamp(), c.selfWindow)
 }
 
 func defaultEnv(name string) string        { return os.Getenv(name) }

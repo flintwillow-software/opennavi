@@ -105,11 +105,12 @@ func (c *Client) issueUpdate(ctx context.Context, args map[string]any) (string, 
 		return "", err
 	}
 
+	curStatus := stringField(issue, "status")
 	set := map[string]any{}
 	var changed []string
-	// wroteStatus is the status id actually written, kept so the poll can be
-	// told this change was the navi's own (NAVI-692).
-	var wroteStatus string
+	// wroteFrom/wroteTo is the status transition actually written, kept so the poll
+	// can be told this change was the navi's own (NAVI-692).
+	var wroteFrom, wroteTo string
 	if raw, ok := args["status"]; ok {
 		name := strings.TrimSpace(asString(raw))
 		if name == "" {
@@ -122,9 +123,11 @@ func (c *Client) issueUpdate(ctx context.Context, args map[string]any) (string, 
 		if status == "" {
 			return "", fmt.Errorf("huly: no issue status named %q", name)
 		}
-		set["status"] = status
-		wroteStatus = status
-		changed = append(changed, "status")
+		if status != curStatus {
+			set["status"] = status
+			wroteFrom, wroteTo = curStatus, status
+			changed = append(changed, "status")
+		}
 	}
 	if raw, ok := args["assignee"]; ok {
 		assignee, err := c.personRef(ctx, asString(raw))
@@ -166,11 +169,13 @@ func (c *Client) issueUpdate(ctx context.Context, args map[string]any) (string, 
 	if err := c.tx(ctx, transaction); err != nil {
 		return "", err
 	}
-	if wroteStatus != "" {
-		// The write landed: remember it, so the inbound poll reads the change
-		// coming back as the navi's own echo rather than as a new event
+	if wroteTo != "" {
+		// The write landed: remember the transition, so the inbound poll reads the
+		// change coming back as the navi's own echo rather than a new event
 		// (NAVI-692).
-		c.recordSelfStatus(stringField(issue, "_id"), wroteStatus, time.Now())
+		if err := c.recordSelfStatus(stringField(issue, "_id"), wroteFrom, wroteTo); err != nil && c.warn != nil {
+			c.warn("huly: could not record the self status write; an echo may be enqueued", "err", err)
+		}
 	}
 	out, err := json.Marshal(map[string]any{
 		"ok": true, "issue": stringField(issue, "identifier"), "updated": changed,
