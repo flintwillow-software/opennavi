@@ -549,3 +549,213 @@ func (f *fakeGateway) sentFrames() []map[string]any {
 	defer f.mu.Unlock()
 	return append([]map[string]any(nil), f.sent...)
 }
+
+// ── the gateway handshake, over the injected transport ──────────────────
+
+// dialSequence returns a dialer that hands out one scripted fake per dial, so
+// a test can say what a redial connects to. The fixed dialer() cannot express
+// this: it returns the same fake on every call, and the reconnect path only
+// becomes observable when the second dial yields a different socket.
+func dialSequence(fakes ...*fakeGateway) gatewayDialer {
+	var mu sync.Mutex
+	i := 0
+	return func(ctx context.Context, url string) (gatewayConn, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if i >= len(fakes) {
+			return nil, errors.New("fake gateway: no further dial is scripted")
+		}
+		f := fakes[i]
+		i++
+		return f, nil
+	}
+}
+
+// startGatewayConnector starts a connector over the given dialer and recording
+// thought system. It backs the tests that must prepare the thought system (a
+// forced enqueue failure) or the dialer (a redial) before Start.
+func startGatewayConnector(t *testing.T, dial gatewayDialer, ts *fakeTS, subs ...Subscription) *Connector {
+	t.Helper()
+	cfg := discordCredConfig()
+	cfg.Subscriptions = subs
+	cfg.Gateway = GatewayConfig{Dial: dial, BackoffMin: time.Millisecond, BackoffMax: 5 * time.Millisecond}
+	c := New(cfg)
+	if err := c.Start(context.Background(), connector.Deps{Log: discardLogger(), ThoughtSystem: ts}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Stop() })
+	return c
+}
+
+// TestDiscordGatewayIdentifiesWithTheRawToken asserts IDENTIFY carries the
+// credential's own value — Discord's gateway takes the bare token, unlike the
+// REST API's "Bot " scheme — and the configured intents.
+func TestDiscordGatewayIdentifiesWithTheRawToken(t *testing.T) {
+	gw := newFakeGateway(frameHello, frameReady)
+	_, ts := gatewayTestConnector(t, gw, roomSubscription())
+
+	waitFor(t, "an IDENTIFY frame", func() bool { return len(gw.sentFrames()) >= 1 })
+	sent := gw.sentFrames()
+	if got := sent[0]["op"]; got != float64(opIdentify) {
+		t.Fatalf("first frame op = %v, want IDENTIFY (%d)", got, opIdentify)
+	}
+	d, ok := sent[0]["d"].(map[string]any)
+	if !ok {
+		t.Fatalf("IDENTIFY frame carries no d object: %v", sent[0])
+	}
+	token, _ := d["token"].(string)
+	if token != "bot-token" {
+		t.Errorf("identify token = %q, want the raw credential value %q", token, "bot-token")
+	}
+	if strings.HasPrefix(token, "Bot ") {
+		t.Errorf("identify token = %q, must not carry the REST \"Bot \" prefix", token)
+	}
+	if got := d["intents"]; got != float64(DefaultGatewayIntents) {
+		t.Errorf("identify intents = %v, want the default %d", got, DefaultGatewayIntents)
+	}
+	if ts.count() != 0 {
+		t.Errorf("a handshake enqueued %d thoughts, want 0", ts.count())
+	}
+}
+
+// TestDiscordGatewayResolversFallBackToTheDefaults covers the three pure
+// resolvers: an unset field takes the declared default, an explicit one wins,
+// and a backoff ceiling below the floor is clamped up so the loop can never
+// tighten instead of widen.
+func TestDiscordGatewayResolversFallBackToTheDefaults(t *testing.T) {
+	bare := New(discordCredConfig())
+
+	if got := bare.gatewayURL(); got != DefaultGatewayURL {
+		t.Errorf("gatewayURL() = %q, want the default %q", got, DefaultGatewayURL)
+	}
+	if got := New(Config{Gateway: GatewayConfig{URL: "wss://example.invalid/?v=10"}}).gatewayURL(); got != "wss://example.invalid/?v=10" {
+		t.Errorf("gatewayURL() = %q, want the configured URL", got)
+	}
+	if got := bare.gatewayIntents(); got != DefaultGatewayIntents {
+		t.Errorf("gatewayIntents() = %d, want the default %d", got, DefaultGatewayIntents)
+	}
+	if got := New(Config{Gateway: GatewayConfig{Intents: IntentGuilds}}).gatewayIntents(); got != IntentGuilds {
+		t.Errorf("gatewayIntents() = %d, want the configured %d", got, IntentGuilds)
+	}
+
+	for _, tc := range []struct {
+		name             string
+		min, max         time.Duration
+		wantMin, wantMax time.Duration
+	}{
+		{"unset takes both defaults", 0, 0, DefaultGatewayBackoffMin, DefaultGatewayBackoffMax},
+		{"negative takes both defaults", -1, -1, DefaultGatewayBackoffMin, DefaultGatewayBackoffMax},
+		{"a ceiling below the floor is clamped up", 5 * time.Millisecond, time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond},
+		{"explicit values win", 2 * time.Second, 30 * time.Second, 2 * time.Second, 30 * time.Second},
+	} {
+		t.Run("backoff/"+tc.name, func(t *testing.T) {
+			c := New(Config{Gateway: GatewayConfig{BackoffMin: tc.min, BackoffMax: tc.max}})
+			min, max := c.gatewayBackoff()
+			if min != tc.wantMin || max != tc.wantMax {
+				t.Errorf("gatewayBackoff(%s, %s) = (%s, %s), want (%s, %s)", tc.min, tc.max, min, max, tc.wantMin, tc.wantMax)
+			}
+		})
+	}
+}
+
+// TestDiscordGatewayHeartbeats covers the heartbeat from both ends. The
+// interval is deliberately short in the fixtures, so the counts here are
+// loose on purpose: a beat may fire on the jittered timer while the test is
+// still looking.
+func TestDiscordGatewayHeartbeats(t *testing.T) {
+	hasHeartbeat := func(sent []map[string]any) bool {
+		for _, f := range sent {
+			if f["op"] == float64(opHeartbeat) {
+				return true
+			}
+		}
+		return false
+	}
+
+	t.Run("the client beats on its own timer", func(t *testing.T) {
+		gw := newFakeGateway(frameHello, frameReady)
+		gatewayTestConnector(t, gw, roomSubscription())
+		waitFor(t, "an op-1 heartbeat frame", func() bool { return hasHeartbeat(gw.sentFrames()) })
+	})
+
+	t.Run("a server beat is answered", func(t *testing.T) {
+		// The scripted beat is read right after READY, so it produces an
+		// immediate reply rather than waiting out the jittered timer.
+		gw := newFakeGateway(frameHello, frameReady, `{"op":1}`)
+		gatewayTestConnector(t, gw, roomSubscription())
+		waitFor(t, "the client's op-1 reply", func() bool {
+			sent := gw.sentFrames()
+			return len(sent) >= 1 && hasHeartbeat(sent)
+		})
+		// Discord requires the payload be JSON null, so the reply carries no
+		// d. Count beats loosely: the jittered timer may have fired too.
+		beats := 0
+		for _, f := range gw.sentFrames() {
+			if f["op"] != float64(opHeartbeat) {
+				continue
+			}
+			beats++
+			if f["d"] != nil {
+				t.Errorf("heartbeat d = %v, want null", f["d"])
+			}
+		}
+		if beats < 1 {
+			t.Errorf("wrote %d heartbeats, want at least 1", beats)
+		}
+	})
+}
+
+// TestDiscordGatewayRedialsAfterTheServerDropsTheSession asserts a session
+// ending on op 7 (reconnect) or op 9 (invalid session) produces a fresh dial
+// and a fresh IDENTIFY: there is no RESUME in this cut, so the second socket
+// must identify itself from scratch.
+func TestDiscordGatewayRedialsAfterTheServerDropsTheSession(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		last string
+	}{
+		{"op 7 asks for a new session", `{"op":7}`},
+		{"op 9 invalidates the session", `{"op":9}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first := newFakeGateway(frameHello, frameReady, tc.last)
+			second := newFakeGateway(frameHello, frameReady, frameMesg1)
+			ts := &fakeTS{}
+			startGatewayConnector(t, dialSequence(first, second), ts, roomSubscription())
+
+			waitFor(t, "the second connection to IDENTIFY", func() bool {
+				sent := second.sentFrames()
+				return len(sent) >= 1 && sent[0]["op"] == float64(opIdentify)
+			})
+			waitFor(t, "the frame delivered after the redial to enqueue", func() bool { return ts.count() == 1 })
+			if got := ts.first().ID; got != "discord-room-msg-1" {
+				t.Errorf("thought id = %q, want discord-room-msg-1", got)
+			}
+			if !first.closedOnce() {
+				t.Errorf("the dropped session's socket was never closed")
+			}
+		})
+	}
+}
+
+// TestDiscordGatewayRetriesAnEventWhoseEnqueueFailed pins the retry path: a
+// refusal that is neither nil nor a duplicate leaves the event unmarked, so
+// the next delivery of the same id is attempted again and succeeds. If the
+// failure had marked the event seen, the replay would be suppressed and the
+// thought would be lost.
+func TestDiscordGatewayRetriesAnEventWhoseEnqueueFailed(t *testing.T) {
+	gw := newFakeGateway(frameHello, frameReady, frameMesg1, frameMesg1)
+	ts := &fakeTS{}
+	ts.failNextEnqueue("discord-room-msg-1", 1)
+	startGatewayConnector(t, gw.dialer(), ts, roomSubscription())
+
+	waitFor(t, "a second enqueue attempt for the refused event", func() bool {
+		return ts.enqueueAttempts("discord-room-msg-1") == 2
+	})
+	if got := ts.count(); got != 1 {
+		t.Errorf("queued %d thoughts, want exactly 1", got)
+	}
+	if got := ts.first().ID; got != "discord-room-msg-1" {
+		t.Errorf("thought id = %q, want discord-room-msg-1", got)
+	}
+}
