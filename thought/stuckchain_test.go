@@ -1,7 +1,6 @@
 package thought
 
 import (
-	"strings"
 	"sync"
 	"testing"
 )
@@ -80,8 +79,8 @@ func TestDeliberateParkEmitsBlockedDependents(t *testing.T) {
 	if !found {
 		t.Fatal("a deliberate park with a dependent emitted no EventDependentsBlocked")
 	}
-	if !strings.Contains(ev.Detail, "child") {
-		t.Errorf("EventDependentsBlocked detail = %q, want it to name the blocked child", ev.Detail)
+	if ev.Detail != "[child]" {
+		t.Errorf("EventDependentsBlocked detail = %q, want %q", ev.Detail, "[child]")
 	}
 
 	// The child is still pending and blocked on the paused parent — that is
@@ -142,7 +141,7 @@ func TestPreemptedParkWithDependentStillSignals(t *testing.T) {
 	if !found {
 		t.Fatal("a preemption park with a dependent emitted no EventDependentsBlocked")
 	}
-	if !strings.Contains(ev.Detail, "next") {
-		t.Errorf("EventDependentsBlocked detail = %q, want it to name the blocked dependent", ev.Detail)
+	if ev.Detail != "[next]" {
+		t.Errorf("EventDependentsBlocked detail = %q, want %q", ev.Detail, "[next]")
 	}
 }
