@@ -116,7 +116,22 @@ Handle API exposed as `n.Thoughts`:
 
 Semantics preserved from today's queue: priority scheduling, slot management,
 preemption, foreground reservation, crash recovery, park-with-checkpoint, and
-memory-first persistence with a dirty-set flusher. `Respond`,
+memory-first persistence with a dirty-set flusher.
+
+**Park reasons and a graceful restart (NAVI-727).** `ParkReason` is what a
+restart does with a paused row:
+
+| `park_reason` | Who stamps it | On the next start |
+|---|---|---|
+| `preempted` | a strictly-higher-priority arrival (with `PreemptedBy`) | stays paused — its preemptor's release edge is the resume path |
+| `deliberate` | a person or the navi chose it: `Resume`'s counterpart `Pause`/`PauseWithCheckpoint`, `ParkWithReason` (shelf), `thoughts_update status: pause`, the active-stop gesture | **stays paused** — the queue must not resurrect work someone stopped (ADR 0035 decision 8) |
+| `interrupted` | the runtime when the run's ctx is cancelled at shutdown (`runOne` parks with the checkpoint + handoff floor) | **resumed** — recovery (`recover()` and the reconcile adoption of a late-bound datastore) turns it back to `pending`; the process that stamped it is gone, so it was park-not-kill, not a decision |
+
+A cancelled worker stops claiming (`workLoop` checks `ctx.Err()` before
+`Dequeue`), so a shutdown parks only the claim already in flight — not the
+claimable queue behind it. `Resume` clears the park reason and release edge,
+so a thought resumed from an interrupted park and then paused deliberately is
+a deliberate pause. `Respond`,
 `CloseAwaiting`, `Stop`, `EndTurn`, and the graph mutations (`Update`,
 `UpdateDependencies`, `InsertBetween`) live on the concrete `*thought.Queue`
 the navi holds (`n.Thoughts`) — `ThoughtSystem` is deliberately not widened,

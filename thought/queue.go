@@ -242,6 +242,7 @@ func (q *Queue) recover() error {
 				t.SlotID = ""
 				t.WorkerID = ""
 				t.ParkReason = ""
+				t.PreemptedBy = ""
 				t.ParkNote = ""
 				q.pending = append(q.pending, t)
 				break
@@ -821,6 +822,13 @@ func (q *Queue) parkLocked(id string, checkpoint []byte, reason ParkReason, with
 	t.Checkpoint = checkpoint
 	if reason != "" {
 		t.ParkReason = reason
+		// A shutdown park supersedes a pending preemption: the victim is
+		// resumed by recovery on the next start, so the preemptor's release
+		// edge is stale and must not linger (and the handoff floor must not
+		// name a preemptor for a shutdown).
+		if reason == ParkInterrupted {
+			t.PreemptedBy = ""
+		}
 	} else if t.ParkReason == "" {
 		// No reason supplied and none carried: this is a deliberate park.
 		t.ParkReason = ParkDeliberate
@@ -906,7 +914,7 @@ func (q *Queue) applyHandoffFloor(t *Thought, reason ParkReason) {
 	}
 	var b strings.Builder
 	if reason == ParkInterrupted {
-		b.WriteString("Handoff (synthesised at park time): the navi is shutting down and this thought will resume from its checkpoint.\n")
+		b.WriteString("Handoff (synthesised at park time): the navi shut down while this thought was running; it resumes from its checkpoint.\n")
 	} else {
 		b.WriteString("Handoff (synthesised at park time): this thought was interrupted by more urgent work.\n")
 	}
@@ -951,9 +959,16 @@ func (q *Queue) resumeLocked(id string, evts *[]Event) error {
 	}
 	q.paused = append(q.paused[:idx], q.paused[idx+1:]...)
 	q.pending = append(q.pending, t)
-	// The stated reason belonged to the park that just ended; a resumed
-	// thought that parks again states a fresh one.
+	// The park is over: its reason (which now gates restart recovery for
+	// ParkInterrupted), release edge and stated note all belonged to it, so
+	// a thought that parks again records a fresh one. Leaving a stale
+	// ParkInterrupted here would let a later deliberate pause be resurrected
+	// on restart; a stale PreemptedBy would keep a dead release edge.
+	t.ParkReason = ""
+	t.PreemptedBy = ""
 	t.ParkNote = ""
+	t.PreemptRequested = false
+	t.SteerRequested = false
 	q.sortPending()
 	// NAVI-338: dirty mark.
 	q.markDirty(t)

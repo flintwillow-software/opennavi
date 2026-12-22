@@ -1,6 +1,7 @@
 package thought
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -58,8 +59,106 @@ func TestInterruptedParkIsResumedOnRestart(t *testing.T) {
 	if got2.ParkReason != "" {
 		t.Errorf("after restart: park_reason = %q, want cleared", got2.ParkReason)
 	}
-	if claimed, ok := q2.Dequeue(); !ok || claimed.ID != "t1" {
+	claimed, ok := q2.Dequeue()
+	if !ok || claimed.ID != "t1" {
 		t.Fatalf("after restart Dequeue = %v (ok=%v), want the resumed t1", claimed, ok)
+	}
+	if want := "navicp1:[]"; string(claimed.Checkpoint) != want {
+		t.Errorf("checkpoint after restart = %q, want %q (the interrupted park keeps it)", claimed.Checkpoint, want)
+	}
+	// The handoff floor names the shutdown, not a preemption by urgent work.
+	if !strings.Contains(got2.HandoffNote, "shut down") {
+		t.Errorf("shutdown handoff note = %q, want it to name the shutdown", got2.HandoffNote)
+	}
+	if strings.Contains(got2.HandoffNote, "more urgent work") {
+		t.Errorf("shutdown handoff note = %q, must not read as a preemption", got2.HandoffNote)
+	}
+}
+
+// TestDeliberateParkVariantsSurviveRestart: a thoughts_update / ParkWithReason
+// pause is as deliberate as PauseWithCheckpoint — none of them is resumed by a
+// restart.
+func TestDeliberateParkVariantsSurviveRestart(t *testing.T) {
+	for name, pause := range map[string]func(*Queue, string) error{
+		"shelf (ParkWithReason)": func(q *Queue, id string) error { return q.ParkWithReason(id, "not actionable: an echo") },
+		"update pause": func(q *Queue, id string) error {
+			return q.Update(ThoughtUpdate{ID: id, Action: ActionPause, Reason: "superseded"})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := NewMemoryStore()
+			q1, err := NewQueue(Config{MaxConcurrent: 1, SlotExhaustion: PolicyQueue, ReconcileInterval: -1, FlushInterval: -1}, store)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := q1.Enqueue(newThought("shelf", 4)); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := q1.Dequeue(); !ok {
+				t.Fatal("expected to claim shelf")
+			}
+			if err := pause(q1, "shelf"); err != nil {
+				t.Fatal(err)
+			}
+			q2, err := NewQueue(Config{MaxConcurrent: 1, SlotExhaustion: PolicyQueue, ReconcileInterval: -1, FlushInterval: -1}, store)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := q2.GetThought("shelf")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Status != ThoughtPaused {
+				t.Fatalf("after restart: status = %s, want paused (%s must survive)", got.Status, name)
+			}
+		})
+	}
+}
+
+// TestResumedThoughtParksDeliberatelyAfterRestart: resuming an interrupted
+// thought clears the interrupted reason, so a LATER deliberate pause on the
+// same thought is not resurrected on the next restart (a stale ParkInterrupted
+// would have).
+func TestResumedThoughtParksDeliberatelyAfterRestart(t *testing.T) {
+	store := NewMemoryStore()
+	cfg := Config{MaxConcurrent: 1, SlotExhaustion: PolicyQueue, ReconcileInterval: -1, FlushInterval: -1}
+	q1, err := NewQueue(cfg, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := q1.Enqueue(newThought("t", 4)); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := q1.Dequeue(); !ok {
+		t.Fatal("expected to claim t")
+	}
+	if err := q1.ParkWithHandoff("t", []byte("navicp1:[]"), ParkInterrupted); err != nil {
+		t.Fatal(err)
+	}
+	if err := q1.Resume("t"); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := q1.GetThought("t")
+	if got.ParkReason != "" {
+		t.Fatalf("park_reason after Resume = %q, want cleared", got.ParkReason)
+	}
+	if _, ok := q1.Dequeue(); !ok {
+		t.Fatal("expected to claim t after resume")
+	}
+	if err := q1.PauseWithCheckpoint("t", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	q2, err := NewQueue(cfg, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, _ := q2.GetThought("t")
+	if after.Status != ThoughtPaused {
+		t.Fatalf("after restart status = %s, want paused (the later pause was deliberate)", after.Status)
+	}
+	if after.ParkReason != ParkDeliberate {
+		t.Errorf("after restart park_reason = %q, want %q", after.ParkReason, ParkDeliberate)
 	}
 }
 

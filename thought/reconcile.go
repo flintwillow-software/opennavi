@@ -168,6 +168,7 @@ func (q *Queue) reconcileOnce() {
 				t.SlotID = ""
 				t.WorkerID = ""
 				t.ParkReason = ""
+				t.PreemptedBy = ""
 				t.ParkNote = ""
 				q.pending = append(q.pending, t)
 				q.sortPending()
