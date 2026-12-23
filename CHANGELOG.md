@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-22
+
 ### Added
 - **The home chain diagram is a canvas you walk with the arrow keys (NAVI-742)** — ←/→ move along dependency edges (parent / child) and ↑/↓ to the nearest node in the same column (then the adjacent tile), instead of walking a flat list of node ids. The chain geometry is shared with the renderer (`layoutChainTile`), so the cursor and the picture cannot disagree, and a terminal too narrow for boxes still falls back to the linear move.
 
