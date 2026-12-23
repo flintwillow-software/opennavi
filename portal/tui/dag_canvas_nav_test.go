@@ -98,3 +98,51 @@ func TestFoldedChainDrawsEdgesBetweenFoldedBoxes(t *testing.T) {
 		t.Errorf("no folded edge glyphs (`┐`/`┘`) drawn for the clamped column:\n%s", v)
 	}
 }
+
+// TestChainLabelsAreSingleLine: a prompt is multi-line prose (a continuation
+// carries "READ FIRST ...\n\n..." blocks). A chain row's label must be ONE
+// line: fit() hands the string to lipgloss, which renders an embedded newline
+// as a second physical line, so the frame grew past the terminal, the alt
+// screen scrolled, and the tab bar scrolled off the top — home looked like a
+// bare list (NAVI-743).
+func TestChainLabelsAreSingleLine(t *testing.T) {
+	q := newQueue(t)
+	tport, _ := newInProcess(t, q)
+	m := NewModel(tport)
+	m.theme = newThemeFor(false)
+	_ = m.Init()
+	prev := ""
+	for i := 0; i < 6; i++ {
+		id := "d" + itoa(i)
+		x := th(id, 4)
+		x.Prompt = id + " first line\n\nREAD FIRST (one call):\n\nsecond"
+		if prev != "" {
+			x.DependsOn = []string{prev}
+		}
+		if err := q.Enqueue(x); err != nil {
+			t.Fatal(err)
+		}
+		prev = id
+	}
+	drain(m)
+	for i := 0; i < 6; i++ {
+		if i < 5 {
+			m.setBadge("d"+itoa(i), func(b *badge) { b.status = "complete" })
+		} else {
+			m.setBadge("d"+itoa(i), func(b *badge) { b.status = "paused" })
+		}
+	}
+	resize(m, 120, 40)
+	m.refreshList()
+	grid := m.gridFor()
+	if grid == nil {
+		t.Fatal("precondition: no chain grid")
+	}
+	for _, tile := range grid.tiles {
+		for _, r := range tile.rows {
+			if strings.ContainsAny(r.label, "\n\r") {
+				t.Fatalf("chain label %q carries a newline", r.label)
+			}
+		}
+	}
+}
