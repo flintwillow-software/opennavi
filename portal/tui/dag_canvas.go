@@ -112,6 +112,10 @@ func funcID(f func(string) string) uintptr {
 const dagBoxMin = 11
 const dagBoxMax = 30
 
+// dagGutter is the number of columns between two box columns: the edge and
+// its arrow run through it.
+const dagGutter = 3
+
 // dagEdge is one parent→child link on the diagram.
 type dagEdge struct {
 	from, to int // indices into the tile's rows
@@ -120,11 +124,32 @@ type dagEdge struct {
 // renderDAG lays a tile out as a layered block diagram at the given size.
 // It returns nil when the space is too small for boxes, so the caller can fall
 // back to the compact row form rather than drawing a smear of border pieces.
-func (m *tuiModel) renderDAG(cv *chainView, w, h int) []string {
+// chainGeom is a tile's laid-out geometry: which column and row each node
+// occupies. renderDAG draws from it and the canvas cursor navigates by it, so
+// the two can never disagree about where a node is (NAVI-741).
+type chainGeom struct {
+	idx     map[string]int
+	depth   []int // COLUMN per row: longest-path depth, clamped when folded
+	raw     []int // true longest-path depth, before folding
+	cols    int
+	boxW    int
+	left    []int   // column x offsets
+	top     []int   // row y offsets
+	need    int     // body height in lines
+	kids    []int   // in-column children count per row
+	parents [][]int // in-column parents per row (for merge drawing)
+	folded  bool    // true when depth was clamped past the affordable columns
+}
+
+// layoutChainTile computes a chain tile's block-diagram geometry at width w.
+// It returns nil when no honest diagram fits (too narrow for two boxes), which
+// is the caller's signal to use the compact row fallback.
+func (m *tuiModel) layoutChainTile(cv *chainView, w, h int) *chainGeom {
 	if len(cv.rows) == 0 || w < dagBoxMin*2 || h < 3 {
 		return nil
 	}
-	idx := make(map[string]int, len(cv.rows))
+	g := &chainGeom{idx: make(map[string]int, len(cv.rows))}
+	idx := g.idx
 	for i, r := range cv.rows {
 		idx[r.id] = i
 	}
@@ -132,16 +157,12 @@ func (m *tuiModel) renderDAG(cv *chainView, w, h int) []string {
 	// Depth is the LONGEST path from a root, so a node appears below its
 	// deepest parent rather than overlapping a sibling's branch.
 	depth := make([]int, len(cv.rows))
-	children := make([][]int, len(cv.rows))
-	hasParent := make([]bool, len(cv.rows))
 	for i, r := range cv.rows {
 		for _, dep := range r.deps {
 			p, ok := idx[dep]
 			if !ok || p == i {
 				continue
 			}
-			children[p] = append(children[p], i)
-			hasParent[i] = true
 			if depth[p]+1 > depth[i] {
 				depth[i] = depth[p] + 1
 			}
@@ -175,19 +196,21 @@ func (m *tuiModel) renderDAG(cv *chainView, w, h int) []string {
 		cols = 1
 	}
 	// A gutter of three columns carries the edge and its arrow.
-	const gutter = 3
+	const gutter = dagGutter
 	// Fold a chain deeper than the terminal is wide into the last column it
 	// can afford (NAVI-741). A long chain — fifteen continuation stages is a
 	// normal day — needed more columns than the screen had (15 levels need
 	// 207 columns at dagBoxMin), so renderDAG returned nil and the whole tile
 	// fell back to the legacy `├─`/`└─` text tree. Folding keeps the diagram:
-	// levels past maxCols are clamped onto the last column, and the existing
-	// long-edge lanes draw the connection into them.
+	// levels past maxCols are clamped onto the last column, and the folded
+	// edges are drawn vertically inside that column.
 	maxCols := (w + gutter) / (dagBoxMin + gutter)
 	// Fold only when at least two columns still fit: a terminal too narrow for
 	// two boxes is genuinely too narrow for a diagram, and the compact row
 	// fallback is the honest answer there (TestBlockDiagramFallsBackWhenTooNarrow).
+	g.raw = append([]int(nil), depth...)
 	if maxCols >= 2 && cols > maxCols {
+		g.folded = true
 		for i := range depth {
 			if depth[i] >= maxCols {
 				depth[i] = maxCols - 1
@@ -218,13 +241,10 @@ func (m *tuiModel) renderDAG(cv *chainView, w, h int) []string {
 	const vgap = 1
 	const band = boxH + vgap
 
-	minP, maxP := 0, 0
+	minP := 0
 	for i, r := range cv.rows {
 		if i == 0 || r.priority < minP {
 			minP = r.priority
-		}
-		if i == 0 || r.priority > maxP {
-			maxP = r.priority
 		}
 	}
 	// Priorities are 0..10 (ADR 0035), so the axis is at most eleven bands —
@@ -249,14 +269,71 @@ func (m *tuiModel) renderDAG(cv *chainView, w, h int) []string {
 			bodyH = top[i] + boxH
 		}
 	}
-	_ = maxP
+	g.depth = depth
+	g.cols = cols
+	g.boxW = boxW
+	g.top = top
+	g.left = make([]int, cols)
+	for d := range g.left {
+		g.left[d] = d * (boxW + dagGutter)
+	}
+	// In-column children / parents, for merge drawing and for the canvas
+	// cursor's left/right movement.
+	g.kids = make([]int, len(cv.rows))
+	g.parents = make([][]int, len(cv.rows))
+	for i, r := range cv.rows {
+		for _, dep := range r.deps {
+			p, ok := idx[dep]
+			if !ok || p == i || depth[i] != depth[p]+1 {
+				continue
+			}
+			g.kids[p]++
+			g.parents[i] = append(g.parents[i], p)
+		}
+	}
+	// Long edges (a parent more than one level back) each need a lane below
+	// the body; the folded ones (same column after clamping) are drawn
+	// vertically and need no lane.
+	long := 0
+	for i, r := range cv.rows {
+		for _, dep := range r.deps {
+			p, ok := idx[dep]
+			if !ok || p == i || depth[i] <= depth[p] {
+				continue
+			}
+			if depth[i] != depth[p]+1 {
+				long++
+			}
+		}
+	}
+	g.need = bodyH + long
+	_ = cols
+	return g
+}
+
+func (m *tuiModel) renderDAG(cv *chainView, w, h int) []string {
+	g := m.layoutChainTile(cv, w, h)
+	if g == nil {
+		return nil
+	}
+	idx := g.idx
+	depth := g.depth
+	cols := g.cols
+	boxW := g.boxW
+	top := g.top
+	const boxH = 3
+	left := make([]int, cols)
+	for d := range left {
+		left[d] = d * (boxW + dagGutter)
+	}
 
 	// A dependency whose parent sits MORE than one level back cannot be drawn
 	// as a plain arrow: the horizontal run would cross the boxes in between. It
 	// gets a lane below the body instead — down a gutter, along the lane, and up
 	// into the child's own gutter — so a merge (a node with two parents) is
 	// visible as two arrows arriving, which is the point of drawing a DAG rather
-	// than a tree.
+	// than a tree. A FOLDED edge (depth was clamped, so both endpoints share the
+	// last column) is drawn separately, as a vertical link inside that column.
 	var longEdges [][2]int
 	for i, r := range cv.rows {
 		for _, dep := range r.deps {
@@ -269,19 +346,19 @@ func (m *tuiModel) renderDAG(cv *chainView, w, h int) []string {
 			}
 		}
 	}
-
+	bodyH := 0
+	for i := range cv.rows {
+		if top[i]+boxH > bodyH {
+			bodyH = top[i] + boxH
+		}
+	}
 	need := bodyH + len(longEdges)
 	if need > h {
 		// Too tall to draw honestly: show what fits rather than a clipped
 		// fragment with edges pointing into nothing.
 		need = h
 	}
-
 	canvas := newDAGCanvas(w, need)
-	left := make([]int, cols)
-	for d := range left {
-		left[d] = d * (boxW + gutter)
-	}
 
 	// Boxes.
 	for i, r := range cv.rows {
@@ -475,6 +552,49 @@ func (m *tuiModel) renderDAG(cv *chainView, w, h int) []string {
 			}
 			if cx > trunk {
 				canvas.set(cx, cy, '▶', m.theme.border)
+			}
+		}
+	}
+
+	// Folded edges (NAVI-741): when the depth was clamped, a parent and child
+	// share the last column, so there is no gutter to cross — the edge runs
+	// VERTICALLY inside the column's own right gutter: out of the parent's
+	// right edge, down (or up) that column, and into the child's left edge
+	// with an arrow. Without this the whole folded tail hung unconnected.
+	if g.folded {
+		for i, r := range cv.rows {
+			for _, dep := range r.deps {
+				p, ok := idx[dep]
+				if !ok || p == i || depth[i] != depth[p] {
+					continue
+				}
+				if g.raw[i] <= g.raw[p] {
+					continue // not a parent→child fold (parent is deeper)
+				}
+				px, py := left[depth[p]]+boxW-1, top[p]+1
+				cx, cy := left[depth[i]]-1, top[i]+1
+				if px < 0 || cx < 0 || py >= need || cy >= need {
+					continue
+				}
+				// The child is to the RIGHT of the parent's box only via the
+				// gutter; in a folded column the two boxes are stacked, so
+				// route down the gutter just right of the column and enter
+				// the child's LEFT edge from that gutter.
+				gx := left[depth[p]] + boxW + 1 // first gutter column right of the box
+				if gx >= w {
+					continue
+				}
+				lo, hi := py, cy
+				if lo > hi {
+					lo, hi = hi, lo
+				}
+				for y := lo; y <= hi; y++ {
+					canvas.set(gx, y, '│', m.theme.border)
+				}
+				canvas.set(px+1, py, '┬', m.theme.border)
+				canvas.set(gx, py, '┐', m.theme.border)
+				canvas.set(gx, cy, '┘', m.theme.border)
+				canvas.set(left[depth[i]]-1, cy, '▶', m.theme.border)
 			}
 		}
 	}
