@@ -347,7 +347,13 @@ func (m *tuiModel) buildChainGrid(capRows int) *chainGrid {
 				conn = prefix + conn
 			}
 			obj := m.items[id]
-			label := stringField(obj, "prompt")
+			// One line: a prompt is multi-line prose (a continuation carries
+			// "READ FIRST ...\n\n..." blocks), and fit() below hands the string
+			// to lipgloss, which wraps an embedded newline onto a second
+			// physical line. That made the frame taller than the terminal, so
+			// the alt screen scrolled and the whole chrome (tab bar + rule)
+			// scrolled off the top — home looked like a bare list (NAVI-742).
+			label := sanitizeLine(stringField(obj, "prompt"))
 			if label == "" {
 				label = id
 			}
@@ -784,7 +790,7 @@ func (m *tuiModel) bodyHomeFallback(f frame) []string {
 		if row.ID == m.homeID {
 			mark = m.theme.Marker("▸")
 		}
-		prompt := cellValue(row, "prompt")
+		prompt := sanitizeLine(cellValue(row, "prompt"))
 		if prompt == "" {
 			prompt = row.ID
 		}
