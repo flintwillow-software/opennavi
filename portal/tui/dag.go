@@ -829,6 +829,184 @@ func (m *tuiModel) chainSelected(grid *chainGrid) (string, bool) {
 	return grid.ids[0], true
 }
 
+// moveChainDir moves the home cursor by direction through the chain diagram
+// (NAVI-741): left/right walk dependency edges (parent / child), up/down move
+// to the nearest node in the same column. This is a canvas cursor rather than
+// a list index: the same arrow key means the same spatial move wherever the
+// cursor is, so a chain reads as a diagram you move around in, not a list you
+// scroll. Falls back to the linear list move when no diagram is drawn (a
+// terminal too narrow for boxes, where the compact row list is the view).
+func (m *tuiModel) moveChainDir(dir string) {
+	cv, g, cur := m.chainGeometry()
+	if g == nil {
+		switch dir {
+		case "up":
+			m.moveChain(-1)
+		case "down":
+			m.moveChain(+1)
+		}
+		return
+	}
+	i, ok := g.idx[cur]
+	if !ok {
+		return
+	}
+	pick := func(targets []string) {
+		if len(targets) == 0 {
+			return
+		}
+		m.dagSelID = targets[0]
+		m.selectChain(targets[0])
+	}
+	switch dir {
+	case "left":
+		// Parent: the in-set dependency in an earlier column; prefer the
+		// deepest one (the immediate parent when a node has several).
+		var best string
+		bestDepth := -1
+		for _, dep := range cv.rows[i].deps {
+			p, ok := g.idx[dep]
+			if !ok || g.depth[p] >= g.depth[i] {
+				continue
+			}
+			if g.depth[p] > bestDepth {
+				bestDepth = g.depth[p]
+				best = dep
+			}
+		}
+		pick([]string{best})
+	case "right":
+		// Child: any in-set row that depends on this one, preferring the
+		// nearest column.
+		var best string
+		bestDepth := 1 << 30
+		for j, r := range cv.rows {
+			for _, dep := range r.deps {
+				if dep != cur {
+					continue
+				}
+				d := g.depth[j]
+				if d > g.depth[i] && d < bestDepth {
+					bestDepth = d
+					best = r.id
+				}
+			}
+		}
+		pick([]string{best})
+	case "up", "down":
+		// Nearest node vertically: same column first, then any column, so the
+		// cursor never gets stuck when a column has one node.
+		col, row := g.depth[i], g.top[i]
+		best := ""
+		bestDist := 1 << 30
+		for j, r := range cv.rows {
+			if j == i || g.depth[j] != col {
+				continue
+			}
+			dy := g.top[j] - row
+			if (dir == "up" && dy >= 0) || (dir == "down" && dy <= 0) {
+				continue
+			}
+			if dy < 0 {
+				dy = -dy
+			}
+			if dy < bestDist {
+				bestDist = dy
+				best = r.id
+			}
+		}
+		if best == "" {
+			for j, r := range cv.rows {
+				if j == i {
+					continue
+				}
+				dy := g.top[j] - row
+				if (dir == "up" && dy >= 0) || (dir == "down" && dy <= 0) {
+					continue
+				}
+				if dy < 0 {
+					dy = -dy
+				}
+				if dy < bestDist {
+					bestDist = dy
+					best = r.id
+				}
+			}
+		}
+		if best == "" {
+			// No node in this tile is vertically past the cursor: move to the
+			// next/previous tile, which is how the grid of small chains is
+			// walked (24 independent one-node tiles are a grid, not a column).
+			best = m.adjacentTileNode(cur, dir)
+		}
+		pick([]string{best})
+	}
+}
+
+// adjacentTileNode returns the first node of the tile after (dir == "down")
+// or before (dir == "up") the tile holding cur, in display order, or "" at an
+// end. Matched by the cursor id: gridFor rebuilds the grid each call, so the
+// tile pointer from chainGeometry is not the one in the fresh grid.
+func (m *tuiModel) adjacentTileNode(cur, dir string) string {
+	grid := m.gridFor()
+	if grid == nil {
+		return ""
+	}
+	ti := -1
+	for i, t := range grid.tiles {
+		for _, id := range t.ids {
+			if id == cur {
+				ti = i
+				break
+			}
+		}
+		if ti >= 0 {
+			break
+		}
+	}
+	if ti < 0 {
+		return ""
+	}
+	next := ti + 1
+	if dir == "up" {
+		next = ti - 1
+	}
+	if next < 0 || next >= len(grid.tiles) {
+		return ""
+	}
+	ids := grid.tiles[next].ids
+	if len(ids) == 0 {
+		return ""
+	}
+	return ids[0]
+}
+
+// chainGeometry returns the tile that holds the chain cursor, its block-diagram
+// geometry at the current terminal size, and the cursor's id — or a nil
+// geometry when the tile is drawn as the compact row list instead.
+func (m *tuiModel) chainGeometry() (*chainView, *chainGeom, string) {
+	grid := m.gridFor()
+	if grid == nil {
+		return nil, nil, ""
+	}
+	cur, ok := m.chainSelected(grid)
+	if !ok {
+		return nil, nil, ""
+	}
+	f := newFrame(m.width, m.height, m.theme)
+	w, h := f.innerWidth(), f.bodyHeight()
+	for _, tile := range grid.tiles {
+		for _, id := range tile.ids {
+			if id != cur {
+				continue
+			}
+			nw := m.tileNaturalWidth(tile, w)
+			return tile, m.layoutChainTile(tile, nw, h), cur
+		}
+	}
+	return nil, nil, ""
+}
+
 // moveChain shifts the cursor and follows the selection: moving onto a node
 // tracks it, so `current` previews what the cursor is on (k9s semantics — the
 // selection IS the focus everywhere).
@@ -884,9 +1062,13 @@ func (m *tuiModel) chainKey(k tea.KeyMsg) bool {
 	}
 	switch {
 	case matchesAny(k, m.keys.Up):
-		m.moveChain(-1)
+		m.moveChainDir("up")
 	case matchesAny(k, m.keys.Down):
-		m.moveChain(+1)
+		m.moveChainDir("down")
+	case matchesAny(k, m.keys.Left):
+		m.moveChainDir("left")
+	case matchesAny(k, m.keys.Right):
+		m.moveChainDir("right")
 	case matchesAny(k, m.keys.Open):
 		// Enter opens the node as a PUSHED page, exactly as a queue row does:
 		// the tab bar keeps `home` marked and esc returns to the grid. Switching

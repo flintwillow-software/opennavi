@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **The home chain diagram is a canvas you walk with the arrow keys (NAVI-742)** — ←/→ move along dependency edges (parent / child) and ↑/↓ to the nearest node in the same column (then the adjacent tile), instead of walking a flat list of node ids. The chain geometry is shared with the renderer (`layoutChainTile`), so the cursor and the picture cannot disagree, and a terminal too narrow for boxes still falls back to the linear move.
+
+### Fixed
+- **Folded boxes in the chain diagram are connected (NAVI-742)** — when a deep chain is folded onto the last column (NAVI-741), a parent and child share a column and the edge loop skipped them (`depth[i] <= depth[p]`), leaving the whole folded tail unconnected. The folded edge now runs vertically in the column's right gutter, out of the parent and into the child's left edge. — `Semver: minor`
+
 ## [0.10.1] - 2026-12-22
 
 ### Fixed

@@ -3,11 +3,11 @@
                                                                                                                         
  keybinds · home                                                                                                        
                                                                                                                         
- j/k        move     1-4        tabs                                                                                    
- j/k        move     ctrl+a     actions                                                                                 
- enter      open     ?          help                                                                                    
-                     q          quit                                                                                    
-                                                                                                                        
+ j/k        move          1-4        tabs                                                                               
+ j/k        move          ctrl+a     actions                                                                            
+ ←/→        parent/child  ?          help                                                                               
+ ←/→        parent/child  q          quit                                                                               
+ enter      open                                                                                                        
                                                                                                                         
                                                                                                                         
                                                                                                                         

@@ -37,8 +37,12 @@ type keyMap struct {
 	Debug   key.Binding
 
 	// Navigation (list).
-	Up     key.Binding
-	Down   key.Binding
+	Up   key.Binding
+	Down key.Binding
+	// Left/Right walk dependency edges on the home chain canvas (NAVI-741):
+	// left to the parent, right to a child.
+	Left   key.Binding
+	Right  key.Binding
 	Open   key.Binding
 	Types  key.Binding
 	New    key.Binding
@@ -99,6 +103,8 @@ func defaultKeyMap() keyMap {
 
 		Up:     key.NewBinding(key.WithKeys("up", "k"), key.WithHelp("j/k", "move")),
 		Down:   key.NewBinding(key.WithKeys("down", "j"), key.WithHelp("j/k", "move")),
+		Left:   key.NewBinding(key.WithKeys("left"), key.WithHelp("←/→", "parent/child")),
+		Right:  key.NewBinding(key.WithKeys("right"), key.WithHelp("←/→", "parent/child")),
 		Open:   key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "open")),
 		Types:  key.NewBinding(key.WithKeys("t"), key.WithHelp("t", "type")),
 		New:    key.NewBinding(key.WithKeys("n"), key.WithHelp("n", "new")),
@@ -190,13 +196,13 @@ type chainKeys struct{ km keyMap }
 
 func (c chainKeys) ShortHelp() []key.Binding {
 	return []key.Binding{
-		c.km.Up, c.km.Open, c.km.Tabs, c.km.Help,
+		c.km.Up, c.km.Left, c.km.Open, c.km.Tabs, c.km.Help,
 	}
 }
 
 func (c chainKeys) FullHelp() [][]key.Binding {
 	return [][]key.Binding{
-		{c.km.Up, c.km.Down, c.km.Open},
+		{c.km.Up, c.km.Down, c.km.Left, c.km.Right, c.km.Open},
 		{c.km.Tabs, c.km.Actions, c.km.Help, c.km.Quit},
 	}
 }
