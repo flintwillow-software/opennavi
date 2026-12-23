@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **A multi-line prompt no longer scrolls the TUI's chrome off the top (NAVI-743)** — a thought's prompt is multi-line prose (a continuation carries `READ FIRST …\n\n…` blocks) and the home chain rows fed it raw to `fit()`, which hands the string to lipgloss: an embedded newline renders as a second physical line, so the frame grew past the terminal height, the alt screen scrolled, and the tab bar + rule scrolled off — home looked like a bare list. Chain labels (and the fallback list's prompt) are now sanitized to one line. — `Semver: patch`
+
 ## [0.11.0] - 2026-12-22
 
 ### Added
