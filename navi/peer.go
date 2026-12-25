@@ -254,3 +254,21 @@ func WithPeers(peers ...*Peer) Option {
 
 // validatePeer is the collection's shape check.
 func validatePeer(p *Peer) error { return p.Validate() }
+
+// WithPeerRelays declares the relays this navi registers presence with and
+// pulls held mail from (NAVI-412, ADR 0059): libp2p multiaddrs that name the
+// relay's PeerID (e.g. "/ip4/relay.example/udp/7300/quic-v1/p2p/<peerID>",
+// so the transport authenticates it and the address can be pinned). A navi
+// with no relays runs the peer protocol directly only.
+func WithPeerRelays(addrs ...string) Option {
+	return func(n *Navi) { n.peerRelays = append(n.peerRelays, addrs...) }
+}
+
+// WithPeerScopes declares the scopes THIS navi publishes to (ADR 0042
+// decision 6): its discoverability decision. The scopes are what its
+// presence assertion asserts and what a presence query names. A navi that
+// declares no scopes publishes to nothing — reachable, but not listed
+// (ADR 0031 decision 3, fail closed).
+func WithPeerScopes(scopes ...string) Option {
+	return func(n *Navi) { n.peerScopeList = append(n.peerScopeList, scopes...) }
+}

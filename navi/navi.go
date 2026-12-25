@@ -155,6 +155,16 @@ type Navi struct {
 	peerHost     *peerHost
 	peerHostErr  error
 
+	// peerRelays / peerScopeList are the peer-link declarations (NAVI-412,
+	// ADR 0059): the relays to register presence with and pull mail from,
+	// and the scopes THIS navi publishes to. Empty = no peer protocol runs.
+	peerRelays    []string
+	peerScopeList []string
+	peerLink      *peerLink
+	// peerSendLive is the egress gate navi_send was built through
+	// (PeerSendTool); the peer link flips it at Start/Stop.
+	peerSendLive *connector.Live[*peerLink]
+
 	// shortTermMemory records the WithShortTermMemory declaration.
 	shortTermMemory bool
 	// longMemory is the searched long-term memory tier (ADR 0037 decision 2),
@@ -928,6 +938,32 @@ func (n *Navi) serve(ctx context.Context) error {
 			started = append(started, func() {
 				if err := ph.Stop(); err != nil {
 					n.log.Error("peer host stop", "host", name, "err", err)
+				}
+			})
+		}
+	}
+
+	// The peer link (NAVI-412, ADR 0059) starts AFTER the peer host: it is
+	// the protocol half of the same peer transport, speaking on the host's
+	// connections. It runs when the navi declared relays or a roster; a
+	// declaration without a host is recorded as a start failure (there is
+	// nothing to speak the protocol on).
+	if link, err := n.peerLinkFor(); err != nil {
+		n.log.Error("peer link not started; continuing", "err", err)
+		health = append(health, ConnectorHealth{Name: "peer-link", State: ConnectorFailed,
+			Reason: err.Error()})
+	} else if link != nil {
+		if err := link.Start(ctx, cdeps); err != nil {
+			n.log.Error("peer link start failed; continuing", "err", err)
+			health = append(health, ConnectorHealth{Name: "peer-link", State: ConnectorFailed,
+				Reason: err.Error()})
+		} else {
+			n.peerLink = link
+			health = append(health, ConnectorHealth{Name: "peer-link", State: ConnectorOK,
+				Addr: fmt.Sprintf("%d relays, %d peers", len(n.peerRelays), n.peerList.Len())})
+			started = append(started, func() {
+				if err := link.Stop(); err != nil {
+					n.log.Error("peer link stop", "err", err)
 				}
 			})
 		}
