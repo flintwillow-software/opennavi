@@ -1,7 +1,7 @@
 ---
 status: accepted
 date: '2026-12-25'
-supersedes: []
+supersedes: [0046]
 amends:
   - ./0031-navi-peer-network.md
   - ./0041-go-libp2p-as-the-peer-transport-dependency.md
@@ -36,6 +36,14 @@ decision 4). Webhook semantics — forward and answer 2xx — are explicitly
 not the peer protocol (ADR 0024 decision 8). Delivery must survive offline
 peers. A signed timestamp is load-bearing, so clock agreement has a
 concrete rule.
+
+**This record supersedes ADR 0046.** ADR 0046 was proposed for this same
+issue — the envelope, delivery, and outbox NAVI-412 scopes — and it decided
+the outbox *durably* (a new `peer_outbox` datastore aggregate, its decision
+7), which decision 3 below reverses: the outbox ships in memory and the
+durable aggregate is the explicit deferral this record owes. Where 0046 and
+this record differ, **this record governs**; 0046 is marked superseded so the
+two no longer both claim NAVI-412.
 
 ## Decision
 
