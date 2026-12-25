@@ -129,7 +129,7 @@ func TestConcurrentHomeTracksOneThoughtCoherently(t *testing.T) {
 	}
 	// The chat renders `current`'s thought (NAVI-661); point it there.
 	m.currentID = tracked
-	m.goTab(tabCurrent)
+	m.goTab(tabChats)
 	drain(m)
 	if !strings.Contains(transcriptText(m.chat.turns), "TRACKED-TEXT") {
 		t.Fatalf("current chat does not show the tracked thought's content")

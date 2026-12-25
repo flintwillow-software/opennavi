@@ -60,7 +60,7 @@ func TestQueueActivityDoesNotBreakChrome(t *testing.T) {
 				t.Errorf("activity preview still carries control characters: %q", m.active)
 			}
 			// The tab bar and footer stay on their own lines.
-			if !strings.Contains(lines[0], "queue [3]") {
+			if !strings.Contains(lines[0], "queue [4]") {
 				t.Errorf("tab bar corrupted: %q", lines[0])
 			}
 			if !strings.Contains(lines[len(lines)-1], "keybinds") {

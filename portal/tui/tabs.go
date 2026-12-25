@@ -18,12 +18,16 @@ import (
 // The labels are a package constant rather than a model field because they do
 // not depend on the navi: a remote client and an in-process one show the same
 // four tabs. What varies per navi is the NAME in the footer, not the tabs.
-var tabLabels = []string{"home", "current", "queue", "settings"}
+var tabLabels = []string{"home", "navis", "chats", "queue", "settings"}
 
-// Tab indices, named so the dispatch does not count positions.
+// Tab indices, named so the dispatch does not count positions. The tab bar is
+// fixed and always visible, in this order, selected by 1-5 (ADR 0058; UX doc
+// "The five tabs"): home is index 0 so `1` is always "home"; `current` became
+// **chats**, and **navis** is new.
 const (
 	tabHome = iota
-	tabCurrent
+	tabNavis
+	tabChats
 	tabQueue
 	tabSettings
 )
@@ -35,7 +39,9 @@ const (
 func (m *tuiModel) activeTab() int {
 	switch m.mode {
 	case ModeCurrent:
-		return tabCurrent
+		return tabChats
+	case ModeNavis:
+		return tabNavis
 	case ModeLive:
 		// A conversation opened from a row is a PUSHED page, not the `current`
 		// tab: it keeps the tab it came from highlighted, so "open this thought"
@@ -43,7 +49,7 @@ func (m *tuiModel) activeTab() int {
 		if m.tabFrom >= 0 {
 			return m.tabFrom
 		}
-		return tabCurrent
+		return tabChats
 	case ModeSettings:
 		return tabSettings
 	case ModeDetail, ModeInput:
@@ -97,7 +103,12 @@ func (m *tuiModel) goTab(i int) {
 		m.dagFocus = true
 		// Re-derive the chain cursor: the queue may have moved.
 		m.trackRunning("")
-	case tabCurrent:
+	case tabNavis:
+		m.mode = ModeNavis
+		m.inputFocused = false
+		m.dagFocus = false
+		m.loadPeers()
+	case tabChats:
 		m.mode = ModeCurrent
 		m.inputFocused = true
 		m.dagFocus = false
@@ -208,10 +219,12 @@ func (m *tuiModel) tabKey(k tea.KeyMsg) bool {
 	case '1':
 		m.goTab(tabHome)
 	case '2':
-		m.goTab(tabCurrent)
+		m.goTab(tabNavis)
 	case '3':
-		m.goTab(tabQueue)
+		m.goTab(tabChats)
 	case '4':
+		m.goTab(tabQueue)
+	case '5':
 		m.goTab(tabSettings)
 	default:
 		return false
