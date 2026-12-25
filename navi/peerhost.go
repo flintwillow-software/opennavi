@@ -211,3 +211,21 @@ func (h *peerHost) String() string {
 	}
 	return fmt.Sprintf("peers(%s)", h.addr)
 }
+
+// PeerHost returns the navi's running libp2p host, or nil when the navi runs
+// no host. It is the seam a CONNECTOR uses to reach the peer network through
+// the navi rather than building a host of its own (ADR 0004): a component
+// borrows the navi's transport identity, it does not own one. The service
+// connector takes this as its Config.Host, so the outbound service stream
+// speaks on the navi's own PeerID — the identity a provider pins.
+//
+// Nil before serve has built the host (WithPeerHost) or when none was declared,
+// which is exactly the fail-closed default: a connector with no host to speak
+// on fails its Start rather than opening a socket of its own.
+func (n *Navi) PeerHost() host.Host {
+	ph := n.runningPeerHost()
+	if ph == nil {
+		return nil
+	}
+	return ph.Host()
+}
