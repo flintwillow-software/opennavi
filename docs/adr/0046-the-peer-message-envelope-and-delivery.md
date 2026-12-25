@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: superseded
 date: '2026-11-23'
 supersedes: []
 amends:
@@ -51,6 +51,14 @@ What exists to build on, as of NAVI-629:
 What does **not** exist: the envelope, ACK/retry, dedupe, ordering, presence,
 the store-and-forward outbox, and the navi-side connector. This record settles
 the first six as design; NAVI-412 implements them.
+
+**Superseded by [ADR 0059](./0059-peer-delivery-envelope-relay-and-presence.md).**
+ADR 0059 settles the same scope — the envelope, delivery, presence, and the
+outbox — and its decision 3 reverses this record's decision 7: the outbox
+ships **in memory**, and the durable `peer_outbox` aggregate this record
+proposed is the explicit deferral 0059 owes. The rest of this design is
+carried forward into 0059; where the two differ, **0059 governs**. This
+record stays for its reasoning, not as a live decision.
 
 **The constraints that shape it.**
 
