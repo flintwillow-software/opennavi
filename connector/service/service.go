@@ -33,7 +33,6 @@ package service
 import (
 	"context"
 	"crypto/ed25519"
-	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -42,12 +41,8 @@ import (
 	"github.com/flintwillow-software/opennavi/principal"
 	svc "github.com/flintwillow-software/opennavi/service"
 	"github.com/flintwillow-software/opennavi/tool"
+	"github.com/libp2p/go-libp2p/core/host"
 )
-
-// ErrNotImplemented is returned by the skeleton's unimplemented seams. Stage 2
-// (the wire) removes it; it exists so the scaffold compiles and fails loudly
-// rather than silently serving nothing.
-var ErrNotImplemented = errors.New("connector/service: not implemented yet (stage 1 scaffold)")
 
 // Config declares the connector at build time (ADR 0013).
 type Config struct {
@@ -61,17 +56,28 @@ type Config struct {
 	// (e.g. "/ip4/203.0.113.7/udp/4001/quic-v1/p2p/<peerid>"). REQUIRED.
 	Peer string
 
+	// Host returns the navi's libp2p host the outbound stream is opened from.
+	// It is a PROVIDER, not a host value, because the navi builds its peer
+	// host at serve — after this connector is constructed at assembly — so the
+	// host does not exist yet when Config is written. Wire it to the navi's
+	// own accessor (`Host: n.PeerHost`). REQUIRED: the connector reaches the
+	// peer network through the navi's host, never by building one of its own
+	// (ADR 0004 — a component does not own a transport identity).
+	Host func() host.Host
+
 	// Identity is the caller's principal keypair — the navi's own Ed25519
 	// identity (navi.Identity). Its Ref is the call's Caller and its key signs
 	// the call (ADR 0032 decision 4). REQUIRED.
 	Identity Identity
 
-	// IdleTimeout bounds a stalled stream. Zero = svc.DefaultMaxFrame-adjacent
-	// default in client.go.
+	// IdleTimeout bounds a stalled stream. Zero = DefaultIdleTimeout.
 	IdleTimeout time.Duration
 
 	// MaxFrame bounds one frame's payload. Zero = svc.DefaultMaxFrame.
 	MaxFrame int
+
+	// CallTimeout bounds one call end to end. Zero = defaultCallTimeout.
+	CallTimeout time.Duration
 
 	// Log is the connector's logger. Nil = slog.DiscardHandler.
 	Log *slog.Logger
@@ -110,12 +116,77 @@ func (c *Connector) Name() string { return c.cfg.Declaration.ServiceName() }
 // served declaration still carries the declared operations, and publishes the
 // live client so a tool bound at authoring time can reach it.
 //
-// STAGE 1 SCAFFOLD: the wire is not implemented yet, so Start fails with
-// ErrNotImplemented rather than pretending to serve. Stage 2 replaces the body.
+// The dial and the probe handshake happen HERE rather than at the first call so
+// a provider that is unreachable or that no longer serves the declared contract
+// is a Start failure — reported through the same health path as every other
+// door (NAVI-329) — rather than a surprise the model hits mid-task. The
+// published client keeps the resolved peer and the navi's host; a later call
+// reuses the host's connection.
 func (c *Connector) Start(ctx context.Context, deps connector.Deps) error {
 	_ = ctx
-	_ = deps
-	return fmt.Errorf("connector/service: %s: %w", c.cfg.Declaration.ServiceName(), ErrNotImplemented)
+	if err := c.cfg.Declaration.Validate(); err != nil {
+		return err
+	}
+	if c.cfg.Host == nil {
+		return fmt.Errorf("connector/service: %s: Host is required (the navi's peer host)", c.cfg.Declaration.ServiceName())
+	}
+	if c.cfg.Identity == nil {
+		return fmt.Errorf("connector/service: %s: Identity is required (the caller's principal key)", c.cfg.Declaration.ServiceName())
+	}
+	h := c.cfg.Host()
+	if h == nil {
+		return fmt.Errorf("connector/service: %s: the navi runs no peer host (declare WithPeerHost)", c.cfg.Declaration.ServiceName())
+	}
+	ai, err := resolvePeer(c.cfg.Peer)
+	if err != nil {
+		return err
+	}
+
+	log := c.cfg.Log
+	if log == nil {
+		if deps.Log != nil {
+			log = deps.Log
+		} else {
+			log = slog.New(slog.DiscardHandler)
+		}
+	}
+	idle := c.cfg.IdleTimeout
+	if idle <= 0 {
+		idle = DefaultIdleTimeout
+	}
+	maxFrame := c.cfg.MaxFrame
+	if maxFrame <= 0 {
+		maxFrame = svc.DefaultMaxFrame
+	}
+
+	cl := &client{
+		host:        h,
+		peer:        ai,
+		proto:       svc.ProtocolID,
+		ref:         c.cfg.Identity.Ref(),
+		pub:         c.cfg.Identity.PublicKey(),
+		sign:        c.cfg.Identity.Sign,
+		decl:        c.cfg.Declaration,
+		idle:        idle,
+		maxFrame:    maxFrame,
+		callTimeout: c.cfg.CallTimeout,
+		now:         time.Now,
+	}
+
+	// Probe the provider once: connect, negotiate, and verify the served
+	// declaration. A provider that fails this is not serving what the navi
+	// declared, and Start fails rather than publishing a client whose first
+	// call would.
+	if err := cl.probe(ctx); err != nil {
+		return err
+	}
+
+	c.live.Set(cl)
+	log.Info("service connector started",
+		"service", c.cfg.Declaration.ServiceName(),
+		"peer", ai.ID.String(),
+		"operations", len(c.cfg.Declaration.Operations))
+	return nil
 }
 
 // Stop releases the client, so a call after Stop fails the same way a call
@@ -128,7 +199,7 @@ func (c *Connector) Stop() error {
 // SendTools returns the connector's egress tools for the author to add
 // explicitly:
 //
-//	svcConn := service.New(service.Config{Declaration: decl, Peer: addr, Identity: id})
+//	svcConn := service.New(service.Config{Declaration: decl, Peer: addr, Host: n.PeerHost, Identity: n.Identity()})
 //	n.Connectors.Add(svcConn)
 //	for _, t := range mustTools(svcConn.SendTools()) { n.Tools.Add(t) }
 //
