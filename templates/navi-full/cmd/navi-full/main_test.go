@@ -211,10 +211,10 @@ func TestExternalWritesDefaultToDenied(t *testing.T) {
 	}
 }
 
-// TestPresentation pins the presentation rules. The local playground runs the
-// TUI in-process when a terminal is watching; a headless run with a gateway
-// address declares the served portal (navi.WithPortal — one portal that owns
-// the control portal and the gateway); a pipe gets no alt-screen program.
+// TestPresentation pins the presentation rule (ADR 0058 decision 4): a navi
+// serves a portal when an address is configured (navi.WithPortal — one served
+// portal that owns the control portal and the gateway), there is no in-process
+// TUI, and no gateway address declares no portal.
 func TestPresentation(t *testing.T) {
 	composePortals := func(t *testing.T) int {
 		t.Helper()
@@ -230,35 +230,18 @@ func TestPresentation(t *testing.T) {
 		baseEnv(t)
 		t.Setenv("NAVI_PORTAL_ADDR", "127.0.0.1:0")
 		// WithPortal declares one served portal (it owns the control portal and
-		// the gateway), and no TUI because stdout is not a terminal here.
+		// the gateway); there is no in-process TUI any more.
 		if got := composePortals(t); got != 1 {
 			t.Fatalf("portals = %d, want 1 (the served portal)", got)
 		}
 	})
 
-	t.Run("headless is empty without an address", func(t *testing.T) {
+	t.Run("no portal without an address", func(t *testing.T) {
 		baseEnv(t)
-		t.Setenv("NAVI_DAEMON", "1")
 		if got := composePortals(t); got != 0 {
-			t.Fatalf("portals = %d, want 0 (headless, no gateway)", got)
+			t.Fatalf("portals = %d, want 0 (no gateway address)", got)
 		}
 	})
-}
-
-// TestHeadless pins the NAVI_DAEMON spellings.
-func TestHeadless(t *testing.T) {
-	for _, v := range []string{"1", "true", "TRUE", "yes", "on", " on "} {
-		t.Setenv("NAVI_DAEMON", v)
-		if !headless() {
-			t.Errorf("headless(%q) = false, want true", v)
-		}
-	}
-	for _, v := range []string{"", "0", "false", "no", "off", "maybe"} {
-		t.Setenv("NAVI_DAEMON", v)
-		if headless() {
-			t.Errorf("headless(%q) = true, want false", v)
-		}
-	}
 }
 
 // TestEmbedderIsLocal pins that the embedder points at Ollama and needs no

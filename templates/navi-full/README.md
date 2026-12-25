@@ -58,7 +58,7 @@ readers:
 | **Execution** | `WithWorkers`, `WithQueueConfig` (durable reconciliation on, one reserved foreground slot), `WithPlanCloseCheck` |
 | **Observability** | `WithHealthRecorder`, `WithLogger`, `WithDatastoreFlushInterval` |
 | **Ingress** | `WithWebhooks` (one shared listener; `NAVI_WEBHOOK_ADDR`) |
-| **Portals** | control + gateway (when `NAVI_PORTAL_ADDR` is set), and the in-process TUI when `NAVI_FULL_TUI=1` and stdout is a TTY |
+| **Portals** | the served portal (`navi.WithPortal` — control + gateway) when `NAVI_PORTAL_ADDR` is set; attach with `opennavi portal tui` |
 
 ## Conversations, planning, and the mutable queue
 
@@ -109,8 +109,6 @@ systems, read/write on the navi's own aggregates**.
 | `NAVI_QUEUE_RECONCILE` | store-reconcile cadence | `1s` |
 | `NAVI_WEBHOOK_ADDR` | shared webhook listener address | unset (no webhook ingress) |
 | `NAVI_PORTAL_ADDR` | portal gateway listen address (headless front door) | unset |
-| `NAVI_DAEMON` | force the headless presentation even on a TTY | unset (off) |
-| `NAVI_FULL_TUI` | opt in to the in-process TUI (also needs a TTY; `just run-navi-full` sets it) | unset (off) |
 | `HULY_URL` | Huly instance root | `https://huly.flintwillow.software` |
 | `HULY_WORKSPACE` | Huly workspace slug (inbound off when unset) | unset |
 | `HULY_TOKEN` | Huly credential **reference** | `HULY_TOKEN` |
@@ -201,28 +199,30 @@ a real limitation. Making the memory tools declarable is tracked as **NAVI-607**
 
 ## Run
 
-The playground, in the foreground with its TUI (no trust store, no daemon —
-the TUI is hosted in-process, opt-in via `NAVI_FULL_TUI=1` plus a TTY;
-the recipe sets it):
+The playground, in the foreground as a headless service serving its portal
+(ADR 0058 decision 4 — a navi is a portal *server*; there is no in-process
+TUI):
 
 ```bash
-just run-navi-full
+just run-navi-full          # starts headless on 127.0.0.1:8091, prints the attach line
+just run-navi-full-headless # the same, detached, with a dev trust store
 ```
 
 That builds the template into `var/bin/`, starts it against a **fresh**
-`var/data/navi-full.db` with a local Ollama, and drops you into the TUI.
-Press `n` to queue a thought, `q` to quit. The memory tiers work against the
-local embedder — `nomic-embed-text` on the same Ollama.
+`var/data/navi-full.db` with a local Ollama, and prints the line that attaches
+the operator's terminal portal:
 
-From inside the template directory, the equivalent is:
+```bash
+./var/bin/opennavi portal tui --url http://127.0.0.1:8091
+```
+
+The memory tiers work against the local embedder — `nomic-embed-text` on the
+same Ollama. From inside the template directory, the equivalent is:
 
 ```bash
 go build -o navi-full ./cmd/navi-full
-OLLAMA_HOST=http://localhost:11434 NAVI_FULL_TUI=1 ./navi-full run
+OLLAMA_HOST=http://localhost:11434 NAVI_PORTAL_ADDR=127.0.0.1:8091 ./navi-full run
 ```
-
-Hosting defaults to headless (`navi-full run` with no `NAVI_FULL_TUI`
-opens no TUI, and a pipe or redirect never gets an alt-screen program).
 
 ### Headless, as a service would run it
 
@@ -231,12 +231,11 @@ just run-navi-full-headless   # starts detached, prints the connect command
 just stop-navi-full           # stop it
 ```
 
-This variant runs the navi with `NAVI_DAEMON=1` and a portal gateway, and
-generates an Ed25519 key plus a development trust store on first run. A
-**remote** front-end must authenticate (a signed request as `service:cli`
-against a trust store, ADR 0021 decision 6) — which is why the local playground
-prefers the in-process TUI, and why this path exists only to exercise the
-headless deployment shape.
+This variant runs the navi with a portal gateway, and generates an Ed25519 key
+plus a development trust store on first run. A **remote** front-end must
+authenticate (a signed request as `service:cli` against a trust store, ADR 0021
+decision 6); `opennavi portal tui --url … --principal service:cli --key … --key-id tui-1`
+attaches.
 
 In-repo (from the repository root), the templates share a workspace:
 
