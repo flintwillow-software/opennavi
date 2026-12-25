@@ -160,8 +160,8 @@ datastore/sqlite      public  SQLite backend (thoughts, transcripts, stateful st
 object/               public  typed-object contract (types, objects, Surface) — ADR 0017
 navi/                 public  composition root; imports the above
 internal/             private runtime: agent loop, providers, bridge, config, ops
-cmd/navi/             reference navi (was the only runnable binary)
-templates/            starter navi modules (guardrail)
+cmd/opennavi/         operator CLI: portal commands (portal tui/gui) + client roles
+templates/            starter navi modules (guardrail): navi-standard (reference example), navi-full (kitchen sink)
 internal/testdata/    synthetic out-of-repo modules (CI fixtures)
 ```
 
@@ -203,7 +203,7 @@ ships as the `connector/cron` connector, and portals observe queue and
 running-agent events through the bounded `portal.Observation` interface
 (NAVI-352). Durable thoughts persist their mode.
 
-`cmd/navi` is the reference navi: `run` assembles through `navi.New` with
+`templates/navi-standard` is the reference navi example: `run` assembles through `navi.New` with
 durable stores, the catalog, configured providers (with the fallback chain),
 cron, and portals; `daemon` mode serves the HTTP portal
 gateway so remote front-ends attach and control across processes. `navi-code`

@@ -21,7 +21,7 @@ are written against the public component packages. Durable design lives in
   `datastore/inmem` is the reference backend, `datastore/sqlite` the durable one
 - `internal/` — runtime wiring (agent loop, providers, bridge, config, cron,
   context, ops)
-- `cmd/navi/` — the reference navi; `templates/` — starter navi modules
+- `cmd/opennavi/` — the operator CLI (portal commands + client roles); `templates/navi-standard/` — the reference navi example; `templates/navi-full/` — the nested-module kitchen sink
 - `internal/testdata/external-*` — synthetic out-of-repo modules for the CI guardrail
 - `docs/architecture/`, `docs/adr/` — durable design; `CHANGELOG.md` — release history
 
@@ -42,7 +42,7 @@ The `justfile` recipes match the CI gates. Don't hand-roll `go build` /
 `go test` invocations.
 
 ```bash
-just build      # compile the reference navi → var/bin/navi
+just build      # compile the operator CLI → var/bin/opennavi
 just ci         # build + vet + fmt-check + test-race (all CI merge gates)
 just test       # unit tests
 just vet        # go vet

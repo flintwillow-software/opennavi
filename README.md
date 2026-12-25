@@ -57,9 +57,7 @@ The SDK provides:
 - **Tool system** (`tool/`) — the `Tool` type, the registry and bridge, and
   the shipped catalog: builtins (`file_read`, `shell_exec`) plus the todo,
   note, time, http, and thoughts tools.
-- **Starter modules** (`templates/`) — `navi-code` (a CLI coding agent),
-  `navi-daemon` (an always-on daemon), and `navi-sqlite` (state in one SQLite
-  file).
+- **Starter modules** (`templates/`) — `navi-full` (the nested-module kitchen sink) and `navi-standard` (the reference example navi, formerly `cmd/navi`).
 
 ## Architecture
 
@@ -81,7 +79,8 @@ Work and planning are tracked in Huly; durable design lives in this repo.
 
 ```
 opennavi/
-├── cmd/navi/       # reference navi binary (run, enqueue, health)
+├── cmd/opennavi/   # operator CLI: portals (portal tui/gui) + client roles
+├── templates/navi-standard/  # the reference navi example (was cmd/navi); templates/navi-full/ the kitchen sink
 ├── navi/           # composition root
 ├── hub/            # the operator hub's own config: OS-convention dirs, peers.yaml, settings.yaml, trust.yaml
 ├── tool/ thought/ connector/ portal/ model/ skill/   # public component packages
@@ -97,7 +96,7 @@ opennavi/
 ## Development
 
 ```bash
-just build   # compile the reference navi → var/bin/navi
+just build   # compile the operator CLI → var/bin/opennavi
 just test    # unit tests
 just ci      # build + vet + gofmt-check + race tests (same gates as CI)
 ```

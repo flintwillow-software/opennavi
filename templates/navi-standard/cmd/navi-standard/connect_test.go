@@ -13,7 +13,7 @@ func TestDispatchHelpOnNoArgs(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit code = %d, want 0", code)
 	}
-	for _, want := range []string{"navi run", "navi portal", "navi thought", "navi health"} {
+	for _, want := range []string{"navi-standard run", "navi-standard portal", "navi-standard thought", "navi-standard health"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("usage missing %q:\n%s", want, out)
 		}

@@ -14,7 +14,7 @@ import (
 func baseEnv(t *testing.T) {
 	t.Helper()
 	t.Setenv("NAVI_CONFIG", "")
-	t.Setenv("NAVI_DB", filepath.Join(t.TempDir(), "navi-standard.db"))
+	t.Setenv("NAVI_DB", filepath.Join(t.TempDir(), "navi-full.db"))
 	t.Setenv("NAVI_NAME", "")
 	t.Setenv("NAVI_PORTAL_ADDR", "")
 	t.Setenv("NAVI_DAEMON", "")
@@ -374,7 +374,7 @@ func TestPeerRosterDerivesTheCeiling(t *testing.T) {
 }
 
 // TestHeadlessAttachPrincipalCanConnect is the regression guard for NAVI-630:
-// `just run-navi-standard-headless` generates a trust store whose principal is
+// `just run-navi-full-headless` generates a trust store whose principal is
 // in group:readers, and the printed `navi connect` command attaches as it. A
 // trust store pins a KEY and supplies GROUP MEMBERSHIP but grants nothing, so
 // if no role held by group:readers granted `connect`, the principal would
@@ -398,7 +398,7 @@ func TestHeadlessAttachPrincipalCanConnect(t *testing.T) {
 	}
 
 	// The principal the generated trust store supplies: service:cli, placed in
-	// group:readers (see the `run-navi-standard-headless` recipe).
+	// group:readers (see the `run-navi-full-headless` recipe).
 	who, err := navi.NewResolvedPrincipal(
 		principal.MustParse("service:cli"),
 		nil,
