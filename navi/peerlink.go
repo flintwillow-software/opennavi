@@ -1052,3 +1052,17 @@ func (l *peerLink) targetPeerIDString(ref string) string {
 // ── compile-time check ──────────────────────────────────────────────────
 
 var _ connector.Connector = (*peerLink)(nil)
+
+// setPeerLink / runningPeerLink guard the link field: serve writes it from
+// the run goroutine while a test (or a diagnostic) may read it concurrently.
+func (n *Navi) setPeerLink(l *peerLink) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.peerLink = l
+}
+
+func (n *Navi) runningPeerLink() *peerLink {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.peerLink
+}

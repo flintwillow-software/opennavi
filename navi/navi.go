@@ -958,7 +958,7 @@ func (n *Navi) serve(ctx context.Context) error {
 			health = append(health, ConnectorHealth{Name: "peer-link", State: ConnectorFailed,
 				Reason: err.Error()})
 		} else {
-			n.peerLink = link
+			n.setPeerLink(link)
 			health = append(health, ConnectorHealth{Name: "peer-link", State: ConnectorOK,
 				Addr: fmt.Sprintf("%d relays, %d peers", len(n.peerRelays), n.peerList.Len())})
 			started = append(started, func() {

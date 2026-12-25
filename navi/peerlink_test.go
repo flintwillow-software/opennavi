@@ -438,7 +438,7 @@ func waitLink(t *testing.T, n *Navi) *peerLink {
 	t.Helper()
 	deadline := time.Now().Add(15 * time.Second)
 	for {
-		if l := n.peerLink; l != nil {
+		if l := n.runningPeerLink(); l != nil {
 			return l
 		}
 		if time.Now().After(deadline) {
