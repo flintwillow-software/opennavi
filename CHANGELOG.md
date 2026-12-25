@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Documentation
+- **ADR 0058 — portals are commands of one SDK binary, and the hub UX design** (NAVI-740; proposed). Records the split: a navi is a portal server (`portal.Server` + `navi.WithPortal`, imported by the navi so its import graph is the capability surface), and the operator's client is one SDK binary — `cmd/opennavi`, with `opennavi portal tui` / `opennavi portal gui` as commands and the `navi/cli` roles (`thought`, `health`, `enqueue`) — while the in-process TUI, `navi.PortalDefs`, per-navi `portal` subcommands and `cli.PortalDef`-in-a-navi are removed. The names move with the split: the `cmd/navi` example navi becomes the `navi-standard` template and the current kitchen-sink `navi-standard` becomes `navi-full`. The hub dials a peer list read from the OS config dir (`peers.yaml` — `navi` and `relay` peers; `settings.yaml` — favourites, default peer/credential, theme, keymap, refresh, telemetry; optional `trust.yaml`), verifies a relay's signed presence assertions against that trust store, and dials a discovered navi over the p2p portal binding. The relay forwards between principals and is not a trust authority: the navi validates the requester's identity and must allow the relay as a peer before it forwards streams for p2p clients. A relay scope query may use `*` for everything the calling principal may see. Multi-tier relays are deferred at low priority. `docs/design/navi-tui-ux.md` carries the five-tab hub design (home · navis · chats · queue · settings, the navi page, the peer/settings/trust files). Docs only — no code. — `Semver: patch`
+
 ## [0.11.1] - 2026-12-22
 
 ### Fixed
