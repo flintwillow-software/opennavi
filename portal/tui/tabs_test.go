@@ -47,7 +47,7 @@ func currentFixture(t *testing.T) *tuiModel {
 func TestCurrentTabShowsTheRunningThought(t *testing.T) {
 	m := currentFixture(t)
 	m.currentID = "done" // pretending the tab had been left on a finished thought
-	m.goTab(tabCurrent)
+	m.goTab(tabChats)
 	if m.currentID != "live" {
 		t.Fatalf("current shows %q, want the running thought live", m.currentID)
 	}
@@ -57,7 +57,7 @@ func TestCurrentTabShowsTheRunningThought(t *testing.T) {
 // thought hands over to the next runner.
 func TestCurrentTabFollowsTurnover(t *testing.T) {
 	m := currentFixture(t)
-	m.goTab(tabCurrent)
+	m.goTab(tabChats)
 	if m.currentID != "live" {
 		t.Fatalf("precondition: current shows %q, want live", m.currentID)
 	}
@@ -76,7 +76,7 @@ func TestCurrentTabFollowsTurnover(t *testing.T) {
 // conversation stays readable rather than blanking to an empty state.
 func TestCurrentTabKeepsTheLastThoughtWhenIdle(t *testing.T) {
 	m := currentFixture(t)
-	m.goTab(tabCurrent)
+	m.goTab(tabChats)
 	m.setBadge("live", func(b *badge) { b.status = "complete" })
 	m.refreshList()
 	m.trackRunning("live")
