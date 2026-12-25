@@ -1,4 +1,4 @@
-module example.com/navi-standard
+module example.com/navi-full
 
 go 1.26.0
 

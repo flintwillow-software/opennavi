@@ -75,12 +75,13 @@ jobs:
 
           use (
           	.
-          	./templates/navi-standard
+          	./templates/navi-full
           )
 
           replace github.com/flintwillow-software/opennavi v0.1.0 => .
           EOF
-          (cd templates/navi-standard && go build ./... && go vet ./... && go test ./...)
+          (cd templates/navi-full && go build ./... && go vet ./... && go test ./...)
+          go build ./templates/navi-standard/... && go vet ./templates/navi-standard/... && go test ./templates/navi-standard/...
 
   external-consumer:
     name: external modules — out-of-repo navi + component + backend

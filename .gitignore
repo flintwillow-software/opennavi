@@ -5,13 +5,15 @@
 /templates/navi-daemon/navi-daemon
 /templates/navi-sqlite/navi-sqlite
 /templates/navi-fleet/navi-fleet
-/templates/navi-standard/navi-standard
+/templates/navi-full/navi-full
 # a `go build ./templates/...` from the repo root drops the binary here
 /navi-standard
-/cmd/navi/navi.db
-/cmd/navi/navi.log
-/cmd/navi/navi.health.json
-/cmd/navi/state/
+/templates/navi-standard/cmd/navi.db
+/templates/navi-standard/cmd/navi.db-wal
+/templates/navi-standard/cmd/navi.db-shm
+/templates/navi-standard/cmd/navi.log
+/templates/navi-standard/cmd/navi.health.json
+/templates/navi-standard/cmd/state/
 /internal/testdata/external-navi/external-navi
 /internal/testdata/external-component/check
 /navi.db

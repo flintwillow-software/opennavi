@@ -14,9 +14,9 @@ default:
 
 # --- build ---------------------------------------------------------------
 
-# Build the navi CLI into bin/
+# Build the operator CLI (opennavi) into bin/
 build:
-    go build -o var/bin/navi ./cmd/navi
+    go build -o var/bin/opennavi ./cmd/opennavi
 
 # Create the go.work the starter templates need
 workspace:
@@ -28,19 +28,21 @@ workspace:
     # so this is safe to run repeatedly and never commits anything.
     set -euo pipefail
     go work init . 2>/dev/null || true
-    go work use ./templates/navi-standard
+    go work use ./templates/navi-full
     go work edit -replace=github.com/flintwillow-software/opennavi@v0.1.0=.
 
-# Build the complete navi-standard template into bin/
-build-navi-standard: workspace
-    cd templates/navi-standard && go build -o ../../var/bin/navi-standard ./cmd/navi-standard
+# Build the complete navi-full template into bin/
+build-navi-full: workspace
+    cd templates/navi-full && go build -o ../../var/bin/navi-full ./cmd/navi-full
 
-# Build, vet, and test the starter template (what CI's template job runs)
+# Build, vet, and test the starter templates (what CI's template job runs)
 templates: workspace
     #!/usr/bin/env bash
     set -euo pipefail
-    echo "--- navi-standard"
-    (cd templates/navi-standard && go build ./... && go vet ./... && go test ./...)
+    echo "--- navi-standard (the in-tree example navi)"
+    go build ./templates/navi-standard/... && go vet ./templates/navi-standard/... && go test ./templates/navi-standard/...
+    echo "--- navi-full (the nested-module kitchen sink)"
+    (cd templates/navi-full && go build ./... && go vet ./... && go test ./...)
 
 # Build, vet, gofmt-check, and race-test the root module
 ci: build vet fmt-check test-race
@@ -117,48 +119,48 @@ health *args:
 enqueue *args:
     ./var/bin/navi enqueue -db var/data/navi.db "$@"
 
-# --- navi-standard playground ---------------------------------------------
+# --- navi-full playground ---------------------------------------------
 #
 # The complete single-navi template, run locally against a fresh SQLite file
 # and a local Ollama. No external services, no trust store: the TUI runs
 # IN-PROCESS (it is the same binary, so it is trusted structurally — ADR 0021
 # decision 9), which is the simplest thing that works for a playground.
 
-# Run navi-standard in the foreground with its TUI (fresh DB; local Ollama)
-run-navi-standard: build-navi-standard
+# Run navi-full in the foreground with its TUI (fresh DB; local Ollama)
+run-navi-full: build-navi-full
     #!/usr/bin/env bash
     # A FRESH database each run, so the playground starts from a known state
-    # and a bad thought never wedges the next run. Delete var/data/navi-standard.db
+    # and a bad thought never wedges the next run. Delete var/data/navi-full.db
     # by hand to keep state across runs.
     set -euo pipefail
     mkdir -p var/data
-    rm -f var/data/navi-standard.db var/data/navi-standard.db-wal var/data/navi-standard.db-shm
-    echo "navi-standard: default provider ${NAVI_DEFAULT_PROVIDER:-ollama} · ollama at ${OLLAMA_HOST:-http://localhost:11434}"
-    echo "navi-standard: database var/data/navi-standard.db (fresh)"
-    echo "navi-standard: starting the TUI in-process — 1-4 switch tabs, n queues a thought, q quits"
+    rm -f var/data/navi-full.db var/data/navi-full.db-wal var/data/navi-full.db-shm
+    echo "navi-full: default provider ${NAVI_DEFAULT_PROVIDER:-ollama} · ollama at ${OLLAMA_HOST:-http://localhost:11434}"
+    echo "navi-full: database var/data/navi-full.db (fresh)"
+    echo "navi-full: starting the TUI in-process — 1-4 switch tabs, n queues a thought, q quits"
     export OLLAMA_HOST="${OLLAMA_HOST:-http://localhost:11434}"
-    export NAVI_DB="$PWD/var/data/navi-standard.db"
-    # Opt IN to the in-process TUI: `navi-standard run` is a hosting role and
+    export NAVI_DB="$PWD/var/data/navi-full.db"
+    # Opt IN to the in-process TUI: `navi-full run` is a hosting role and
     # starts headless by default, so the playground asks for the screen.
-    export NAVI_STANDARD_TUI=1
-    exec ./var/bin/navi-standard run
+    export NAVI_FULL_TUI=1
+    exec ./var/bin/navi-full run
 
-# Start navi-standard headless, detached, and print the TUI connect command
-run-navi-standard-headless: build-navi-standard
+# Start navi-full headless, detached, and print the TUI connect command
+run-navi-full-headless: build-navi-full
     #!/usr/bin/env bash
     # The remote-attach variant: the navi runs as a service (no terminal) and
     # a TUI attaches over the portal gateway. A REMOTE front-end must
     # authenticate, so this generates an Ed25519 key and a trust store on
-    # first run. Prefer `run-navi-standard` (in-process) for local play; this
+    # first run. Prefer `run-navi-full` (in-process) for local play; this
     # exists to exercise the headless deployment shape.
     set -euo pipefail
     mkdir -p var/data
-    DB="$PWD/var/data/navi-standard.db"
+    DB="$PWD/var/data/navi-full.db"
     PORT="${NAVI_PORTAL_PORT:-8091}"
-    LOG="$PWD/var/data/navi-standard.log"
-    PIDFILE="$PWD/var/data/navi-standard.pid"
-    KEY="$PWD/var/data/navi-standard-tui-key.pem"
-    TRUST="$PWD/var/data/navi-standard-trust.yaml"
+    LOG="$PWD/var/data/navi-full.log"
+    PIDFILE="$PWD/var/data/navi-full.pid"
+    KEY="$PWD/var/data/navi-full-tui-key.pem"
+    TRUST="$PWD/var/data/navi-full-trust.yaml"
 
     # Stop any previous instance.
     if [[ -f "$PIDFILE" ]]; then kill "$(cat "$PIDFILE")" 2>/dev/null || true; rm -f "$PIDFILE"; fi
@@ -167,7 +169,7 @@ run-navi-standard-headless: build-navi-standard
     # A development trust store with one service:cli principal holding an
     # Ed25519 key (ADR 0021 decision 6). Generated once and reused.
     #
-    # The principal is placed in group:readers, which navi-standard's `reader`
+    # The principal is placed in group:readers, which navi-full's `reader`
     # role holds: a trust store pins a KEY and supplies GROUP MEMBERSHIP, but
     # grants nothing by itself, so a principal with no group would authenticate
     # and then be refused (403). `reader` grants connect plus reads of the
@@ -189,36 +191,36 @@ run-navi-standard-headless: build-navi-standard
             > "$TRUST"
     fi
 
-    echo "navi-standard: starting headless on 127.0.0.1:$PORT (log: $LOG)"
+    echo "navi-full: starting headless on 127.0.0.1:$PORT (log: $LOG)"
     export NAVI_DAEMON=1
     export NAVI_PORTAL_ADDR="127.0.0.1:$PORT"
     export NAVI_DB="$DB"
     export NAVI_TRUST_STORE="$TRUST"
     export OLLAMA_HOST="${OLLAMA_HOST:-http://localhost:11434}"
-    setsid ./var/bin/navi-standard > "$LOG" 2>&1 < /dev/null &
+    setsid ./var/bin/navi-full > "$LOG" 2>&1 < /dev/null &
     echo $! > "$PIDFILE"
 
     for _ in $(seq 1 30); do
         ss -ltn 2>/dev/null | grep -q ":$PORT" && break
         sleep 1
     done
-    ss -ltn 2>/dev/null | grep -q ":$PORT" || { echo "navi-standard failed to start:" >&2; tail -20 "$LOG" >&2; exit 1; }
-    echo "navi-standard: up (pid $(cat "$PIDFILE"))"
+    ss -ltn 2>/dev/null | grep -q ":$PORT" || { echo "navi-full failed to start:" >&2; tail -20 "$LOG" >&2; exit 1; }
+    echo "navi-full: up (pid $(cat "$PIDFILE"))"
     echo
     echo "Connect a TUI with:"
     echo "  ./var/bin/navi connect --principal service:cli --key \"$KEY\" --key-id tui-1 http://127.0.0.1:$PORT"
 
-# Stop the headless navi-standard started by run-navi-standard-headless
-stop-navi-standard:
+# Stop the headless navi-full started by run-navi-full-headless
+stop-navi-full:
     #!/usr/bin/env bash
     set -euo pipefail
-    PIDFILE="$PWD/var/data/navi-standard.pid"
+    PIDFILE="$PWD/var/data/navi-full.pid"
     if [[ -f "$PIDFILE" ]]; then
         kill "$(cat "$PIDFILE")" 2>/dev/null || true
         rm -f "$PIDFILE"
     fi
-    pkill -f 'var/bin/navi-standard$' 2>/dev/null || true
-    echo "navi-standard: stopped"
+    pkill -f 'var/bin/navi-full$' 2>/dev/null || true
+    echo "navi-full: stopped"
 
 # --- cleanup ---------------------------------------------------------------
 

@@ -1,4 +1,4 @@
-// Command navi-standard is the reference for what a COMPLETE navi looks like:
+// Command navi-full is the reference for what a COMPLETE navi looks like:
 // every option the framework offers, declared in one legible file, over one
 // SQLite file and a local Ollama. It runs as a local playground with no
 // external services, and it is the source a future onboarding CLI will
@@ -25,7 +25,7 @@
 // address, so a deployment that wants only the roster pays nothing for a
 // socket (ADR 0044 decision 4). The peer PROTOCOL — envelope, streams, pubsub,
 // store-and-forward — is still a later slice (NAVI-412); the navi-fleet
-// template is the connector test bed today, and navi-standard stays the single
+// template is the connector test bed today, and navi-full stays the single
 // complete navi.
 package main
 
@@ -61,14 +61,14 @@ import (
 	"github.com/flintwillow-software/opennavi/tool/todo"
 )
 
-const usage = `navi-standard — the reference navi template
+const usage = `navi-full — the reference navi template
 
-  navi-standard                  this help
-  navi-standard run              host this navi (headless service)
-  navi-standard portal           list available portals
-  navi-standard portal <name>    connect to a portal on a running navi
-  navi-standard thought          manage the thought queue
-  navi-standard health [flags]   probe a navi
+  navi-full                  this help
+  navi-full run              host this navi (headless service)
+  navi-full portal           list available portals
+  navi-full portal <name>    connect to a portal on a running navi
+  navi-full thought          manage the thought queue
+  navi-full health [flags]   probe a navi
 `
 
 func main() {
@@ -90,14 +90,14 @@ func dispatch(args []string) int {
 	case "health":
 		return fail(cli.Health(args[1:]))
 	default:
-		fmt.Fprintf(os.Stderr, "navi-standard: unknown command %q\n\n%s", args[0], usage)
+		fmt.Fprintf(os.Stderr, "navi-full: unknown command %q\n\n%s", args[0], usage)
 		return 2
 	}
 }
 
 func portalDefs() []cli.PortalDef {
 	return []cli.PortalDef{
-		{Name: "tui", Description: "Terminal UI portal"},
+		{Name: "tui", Description: "Terminal UI portal", Run: tui.RunAttached},
 	}
 }
 
@@ -105,7 +105,7 @@ func fail(err error) int {
 	if err == nil {
 		return 0
 	}
-	fmt.Fprintln(os.Stderr, "navi-standard:", err)
+	fmt.Fprintln(os.Stderr, "navi-full:", err)
 	return 1
 }
 
@@ -203,7 +203,7 @@ func declareIdentity() (*navi.Navi, error) {
 		// overwritten — a malformed key fails the run rather than silently
 		// minting a new identity and changing the navi's PeerID. NAVI_IDENTITY
 		// names the path; the default sits beside the database under var/.
-		navi.WithIdentity(envOr("NAVI_IDENTITY", filepath.Join("var", "navi-standard-identity.pem"))),
+		navi.WithIdentity(envOr("NAVI_IDENTITY", filepath.Join("var", "navi-full-identity.pem"))),
 
 		// ── the peer host (ADR 0041 decision 1, ADR 0044) ────────────────
 		// The navi's one libp2p host: QUIC + TCP, built from the identity
@@ -373,13 +373,13 @@ func declareIdentity() (*navi.Navi, error) {
 	// address declares no portal — a navi that serves none links no gateway.
 	opts = append(opts, navi.WithPortal(envOr("NAVI_PORTAL_ADDR", "")))
 
-	return navi.New(envOr("NAVI_NAME", "navi-standard"), opts...), nil
+	return navi.New(envOr("NAVI_NAME", "navi-full"), opts...), nil
 }
 
 // personality is the navi's compiled identity. Its CAPABILITY is the tool and
 // connector set declared below, not this prose (ADR 0014 decision 5): the
 // prompt orients, the declarations constrain.
-const personality = "You are navi-standard, a complete reference navi. You keep durable " +
+const personality = "You are navi-full, a complete reference navi. You keep durable " +
 	"notes about the work and the people you work with, act only through the tools you " +
 	"have been given, and say plainly when something is outside your reach. Keep answers " +
 	"terse and your reasoning visible."
@@ -399,7 +399,7 @@ func declareDatastore(n *navi.Navi, dbPath string) error {
 // directory. NAVI_DB names the file; NAVI_SESSION_KEY, if set, encrypts
 // transcript bodies at rest.
 func openDatastore() (*sqlite.Store, string, error) {
-	dbPath := envOr("NAVI_DB", filepath.Join("var", "navi-standard.db"))
+	dbPath := envOr("NAVI_DB", filepath.Join("var", "navi-full.db"))
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
 		return nil, "", err
 	}
@@ -834,7 +834,7 @@ func declarePolicy(n *navi.Navi) error {
 //
 // For a LOCAL playground the TUI runs IN-PROCESS: it is the same binary, so it
 // is trusted structurally and needs no key material or trust store. That is
-// the simplest thing that works, and it is what `just run-navi-standard`
+// the simplest thing that works, and it is what `just run-navi-full`
 // relies on. A REMOTE front-end must authenticate (a signed request as
 // service:cli with an Ed25519 key against a trust store) — that path is not
 // needed locally and is deliberately not configured here.
@@ -848,16 +848,16 @@ func declarePortals(n *navi.Navi) error {
 	// The IN-PROCESS TUI. Without this the template has no local front-end at
 	// all: `tui` is only a declaration above, so the only way to see a screen
 	// would be the remote-attach flow (gateway + credentials). Registering the
-	// portal is what makes `just run-navi-standard` show the TUI directly, and
+	// portal is what makes `just run-navi-full` show the TUI directly, and
 	// it is what the template is FOR — a complete navi you can look at while
 	// developing the SDK's presentation layer.
 	//
 	// It is added only when the run is EXPLICITLY asked for a TUI: hosting is a
-	// service role, so `navi-standard run` starts the daemon and nothing else.
+	// service role, so `navi-full run` starts the daemon and nothing else.
 	// A terminal alone is not consent — starting a full-screen program because
 	// stdout happened to be a TTY made `run` do something different depending on
-	// where it was invoked from. NAVI_STANDARD_TUI=1 opts in; `just
-	// run-navi-standard` sets it.
+	// where it was invoked from. NAVI_FULL_TUI=1 opts in; `just
+	// run-navi-full` sets it.
 	if !headless() && stdoutIsTTY() && tuiRequested() {
 		if err := n.Portals.Add(tui.NewPortal()); err != nil {
 			return err
@@ -953,7 +953,7 @@ func logWriter() io.Writer {
 	if headless() || !stdoutIsTTY() || !tuiRequested() {
 		return os.Stderr
 	}
-	path := envOr("NAVI_LOG_FILE", filepath.Join("var", "navi-standard.log"))
+	path := envOr("NAVI_LOG_FILE", filepath.Join("var", "navi-full.log"))
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return os.Stderr
 	}
@@ -967,7 +967,7 @@ func logWriter() io.Writer {
 // tuiRequested reports whether the operator asked for the in-process TUI.
 // Hosting defaults to headless, so this is an explicit opt-in.
 func tuiRequested() bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv("NAVI_STANDARD_TUI"))) {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("NAVI_FULL_TUI"))) {
 	case "1", "true", "yes", "on":
 		return true
 	}
