@@ -83,6 +83,7 @@ Work and planning are tracked in Huly; durable design lives in this repo.
 opennavi/
 ├── cmd/navi/       # reference navi binary (run, enqueue, health)
 ├── navi/           # composition root
+├── hub/            # the operator hub's own config: OS-convention dirs, peers.yaml, settings.yaml, trust.yaml
 ├── tool/ thought/ connector/ portal/ model/ skill/   # public component packages
 ├── tool/           # the tool system: Tool type, registry, catalog
 ├── datastore/      # public persistence contract + backends (inmem, sqlite)
