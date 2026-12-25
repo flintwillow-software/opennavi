@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -87,17 +88,46 @@ func keyedVerifier(ref principal.Ref, pub ed25519.PublicKey) service.CallerVerif
 	}
 }
 
+// recordingBackend records what the server dispatched. Call runs on the
+// server's handler goroutine while the test goroutine reads the record, so the
+// mutable fields are guarded by a mutex and read back through accessors —
+// without this the race detector (which CI runs) flags the test itself.
 type recordingBackend struct {
-	calls    int
-	lastOp   string
-	lastArgs map[string]any
+	mu     sync.Mutex
+	nCalls int
+	op     string
+	args   map[string]any
 }
 
 func (b *recordingBackend) Call(_ context.Context, _ principal.Ref, op string, args map[string]any) (string, error) {
-	b.calls++
-	b.lastOp = op
-	b.lastArgs = args
+	b.mu.Lock()
+	b.nCalls++
+	b.op = op
+	b.args = args
+	b.mu.Unlock()
 	return "result:" + op, nil
+}
+
+func (b *recordingBackend) calls() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.nCalls
+}
+
+func (b *recordingBackend) lastOp() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.op
+}
+
+func (b *recordingBackend) lastArgs() map[string]any {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	cp := make(map[string]any, len(b.args))
+	for k, v := range b.args {
+		cp[k] = v
+	}
+	return cp
 }
 
 type fixture struct {
@@ -220,11 +250,11 @@ func TestDeclaredOperationRoundTripsOverLibp2p(t *testing.T) {
 	if answer.Re != call.ID {
 		t.Fatalf("result names call %q, want %q", answer.Re, call.ID)
 	}
-	if f.backend.calls != 1 || f.backend.lastOp != "search" {
-		t.Fatalf("backend saw %d calls, op %q", f.backend.calls, f.backend.lastOp)
+	if f.backend.calls() != 1 || f.backend.lastOp() != "search" {
+		t.Fatalf("backend saw %d calls, op %q", f.backend.calls(), f.backend.lastOp())
 	}
-	if f.backend.lastArgs["q"] != "hello" {
-		t.Fatalf("backend args = %+v", f.backend.lastArgs)
+	if f.backend.lastArgs()["q"] != "hello" {
+		t.Fatalf("backend args = %+v", f.backend.lastArgs())
 	}
 }
 
@@ -249,8 +279,8 @@ func TestUnknownVersionIsRefusedOverLibp2p(t *testing.T) {
 		t.Fatalf("refusal = %+v, want an error frame with code %q", frame, service.CodeVersion)
 	}
 	// The refusal is at the handshake: no call was ever dispatched.
-	if f.backend.calls != 0 {
-		t.Fatalf("backend was called %d times for a refused handshake", f.backend.calls)
+	if f.backend.calls() != 0 {
+		t.Fatalf("backend was called %d times for a refused handshake", f.backend.calls())
 	}
 }
 
@@ -281,8 +311,8 @@ func TestManyCallsOnOneStream(t *testing.T) {
 			t.Fatalf("answer %d = %+v, want a result for %q", i, answer, call.ID)
 		}
 	}
-	if f.backend.calls != 3 {
-		t.Fatalf("backend saw %d calls, want 3", f.backend.calls)
+	if f.backend.calls() != 3 {
+		t.Fatalf("backend saw %d calls, want 3", f.backend.calls())
 	}
 }
 
