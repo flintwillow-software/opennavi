@@ -213,7 +213,8 @@ func TestExternalWritesDefaultToDenied(t *testing.T) {
 
 // TestPresentation pins the presentation rules. The local playground runs the
 // TUI in-process when a terminal is watching; a headless run with a gateway
-// address declares control + gateway; a pipe gets no alt-screen program.
+// address declares the served portal (navi.WithPortal — one portal that owns
+// the control portal and the gateway); a pipe gets no alt-screen program.
 func TestPresentation(t *testing.T) {
 	composePortals := func(t *testing.T) int {
 		t.Helper()
@@ -228,9 +229,10 @@ func TestPresentation(t *testing.T) {
 	t.Run("gateway when an address is configured", func(t *testing.T) {
 		baseEnv(t)
 		t.Setenv("NAVI_PORTAL_ADDR", "127.0.0.1:0")
-		// control + gateway, and no TUI because stdout is not a terminal here.
-		if got := composePortals(t); got != 2 {
-			t.Fatalf("portals = %d, want 2 (control + gateway)", got)
+		// WithPortal declares one served portal (it owns the control portal and
+		// the gateway), and no TUI because stdout is not a terminal here.
+		if got := composePortals(t); got != 1 {
+			t.Fatalf("portals = %d, want 1 (the served portal)", got)
 		}
 	})
 

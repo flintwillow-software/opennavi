@@ -28,7 +28,6 @@ import (
 	"github.com/flintwillow-software/opennavi/model"
 	"github.com/flintwillow-software/opennavi/navi"
 	"github.com/flintwillow-software/opennavi/portal"
-	"github.com/flintwillow-software/opennavi/portal/gateway"
 	"github.com/flintwillow-software/opennavi/principal"
 	"github.com/flintwillow-software/opennavi/thought"
 	"github.com/flintwillow-software/opennavi/tool"
@@ -140,6 +139,13 @@ func serveReferenceNavi(p runParams) error {
 	if addr := strings.TrimSpace(rc.WebhookAddr); addr != "" {
 		opts = append(opts, navi.WithWebhooks(addr))
 	}
+	// The portal this navi serves is declared through the one-line helper
+	// (ADR 0058 decision 3): WithPortal mounts the control portal and the
+	// gateway and wires the navi's own auth/trust. An empty address declares
+	// no portal.
+	if p.portalAddr != "" {
+		opts = append(opts, navi.WithPortal(p.portalAddr))
+	}
 
 	// The compiled policy (ADR 0021 decisions 3-5). connector:github may
 	// enqueue work — its inbound events become thoughts — but call no tools and
@@ -211,9 +217,6 @@ func serveReferenceNavi(p runParams) error {
 		return err
 	}
 	if err := addMetrics(n, rc); err != nil {
-		return err
-	}
-	if err := addPortals(n, p, n); err != nil {
 		return err
 	}
 
@@ -419,21 +422,10 @@ func addMetrics(n *navi.Navi, rc config.RuntimeConfig) error {
 	return n.Connectors.Add(metrics.New(addr))
 }
 
-// addPortals wires the TUI (in-process) and, when configured, the HTTP
-// gateway with a control portal so remote front-ends can observe and
-// control (queue thoughts, steer) across processes.
-func addPortals(n *navi.Navi, p runParams, auth portal.Authorizer) error {
-	if p.portalAddr != "" {
-		control := portal.NewControl(auth)
-		if err := n.Portals.Add(control); err != nil {
-			return err
-		}
-		if err := n.Portals.Add(gateway.New(p.portalAddr, control)); err != nil {
-			return err
-		}
-	}
-	return nil
-}
+// The served portal is declared through navi.WithPortal in the options slice
+// (ADR 0058 decision 3): the helper mounts the control portal and the gateway
+// and wires the navi's own auth/trust, so composition no longer mounts them by
+// hand.
 
 // referenceDoors is the reference navi's operator-facing connector
 // health view (NAVI-329): the doors a human checks with `navi health`.

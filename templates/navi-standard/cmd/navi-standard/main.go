@@ -52,7 +52,6 @@ import (
 	"github.com/flintwillow-software/opennavi/navi"
 	"github.com/flintwillow-software/opennavi/navi/cli"
 	"github.com/flintwillow-software/opennavi/portal"
-	"github.com/flintwillow-software/opennavi/portal/gateway"
 	"github.com/flintwillow-software/opennavi/portal/tui"
 	"github.com/flintwillow-software/opennavi/principal"
 	"github.com/flintwillow-software/opennavi/thought"
@@ -368,6 +367,11 @@ func declareIdentity() (*navi.Navi, error) {
 		roster = append(roster, p)
 	}
 	opts = append(opts, navi.WithPeers(roster...))
+
+	// The served portal (ADR 0058 decision 3): declared with the one-line helper
+	// rather than mounting portal.NewControl plus gateway.New by hand. An empty
+	// address declares no portal — a navi that serves none links no gateway.
+	opts = append(opts, navi.WithPortal(envOr("NAVI_PORTAL_ADDR", "")))
 
 	return navi.New(envOr("NAVI_NAME", "navi-standard"), opts...), nil
 }
@@ -860,16 +864,10 @@ func declarePortals(n *navi.Navi) error {
 		}
 	}
 
-	addr := strings.TrimSpace(os.Getenv("NAVI_PORTAL_ADDR"))
-	if addr != "" {
-		control := portal.NewControl(n)
-		if err := n.Portals.Add(control); err != nil {
-			return err
-		}
-		if err := n.Portals.Add(gateway.New(addr, control)); err != nil {
-			return err
-		}
-	}
+	// The served portal is declared through navi.WithPortal in declareIdentity
+	// (ADR 0058 decision 3): the helper mounts the control portal and the
+	// gateway and wires the navi's own auth/trust, so there is nothing left to
+	// add here beyond the portal declaration above.
 	return nil
 }
 
