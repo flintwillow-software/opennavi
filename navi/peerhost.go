@@ -180,20 +180,22 @@ func (n *Navi) peerHostFor() (*peerHost, error) {
 // which is the fact to pin out of band before trusting the peer (ADR 0042
 // decision 3).
 func (n *Navi) PeerHostID() string {
-	if n.peerHost == nil {
+	ph := n.runningPeerHost()
+	if ph == nil {
 		return ""
 	}
-	return n.peerHost.PeerID()
+	return ph.PeerID()
 }
 
 // PeerHostAddrs reports the addresses the running peer host is listening on,
 // or nil when the navi runs no host. A declared address of port 0 is resolved
 // here to the port actually bound, which is what a test needs.
 func (n *Navi) PeerHostAddrs() []string {
-	if n.peerHost == nil {
+	ph := n.runningPeerHost()
+	if ph == nil {
 		return nil
 	}
-	return n.peerHost.ListenAddrs()
+	return ph.ListenAddrs()
 }
 
 // compile-time checks.
