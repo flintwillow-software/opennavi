@@ -97,7 +97,7 @@ func TestProgramDrawsTheChrome(t *testing.T) {
 	tm, _ := newTestProgram(t, 120, 40)
 
 	opening := drawUntil(t, tm, nil)
-	for _, want := range []string{"home", "current", "queue", "settings"} {
+	for _, want := range []string{"home", "navis", "chats", "queue", "settings"} {
 		if !strings.Contains(opening, want) {
 			t.Errorf("program did not draw tab %q; got:\n%s", want, opening)
 		}
@@ -112,19 +112,25 @@ func TestProgramSwitchesTabs(t *testing.T) {
 
 	_ = drawUntil(t, tm, nil) // settle the opening frame
 
-	// 3 selects the queue tab. Assert on the TABLE's own text, not the tab
-	// bar's label: the capture is incremental and the bar's row can land in a
-	// different write than the body it follows.
-	key3 := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'3'}}
-	if out := drawUntil(t, tm, &key3); !strings.Contains(out, "Prompt") && !strings.Contains(out, "Status") {
-		t.Errorf("`3` did not draw the queue table; got:\n%s", out)
+	// 2 selects the navis tab (ADR 0058; UX doc §2): the fleet directory.
+	key2 := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'2'}}
+	if out := drawUntil(t, tm, &key2); !strings.Contains(out, "navis") {
+		t.Errorf("`2` did not draw the navis tab; got:\n%s", out)
 	}
 
-	// 4 selects settings, which shows the navi_config values when the surface
-	// exposes the type (NAVI-705) and says so plainly when it does not.
+	// 4 selects the queue tab. Assert on the TABLE's own text, not the tab
+	// bar's label: the capture is incremental and the bar's row can land in a
+	// different write than the body it follows.
 	key4 := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'4'}}
-	if out := drawUntil(t, tm, &key4); !strings.Contains(out, "settings") || !strings.Contains(out, "navi_config") {
-		t.Errorf("`4` did not draw the settings tab; got:\n%s", out)
+	if out := drawUntil(t, tm, &key4); !strings.Contains(out, "Prompt") && !strings.Contains(out, "Status") {
+		t.Errorf("`4` did not draw the queue table; got:\n%s", out)
+	}
+
+	// 5 selects settings, which shows the navi_config values when the surface
+	// exposes the type (NAVI-705) and says so plainly when it does not.
+	key5 := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'5'}}
+	if out := drawUntil(t, tm, &key5); !strings.Contains(out, "settings") || !strings.Contains(out, "navi_config") {
+		t.Errorf("`5` did not draw the settings tab; got:\n%s", out)
 	}
 
 	// 1 returns home, which draws the chain grid as a block diagram: boxes,

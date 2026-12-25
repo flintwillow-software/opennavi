@@ -36,7 +36,7 @@ func awaitingModel(t *testing.T) (*tuiModel, *thought.Queue, *multiSurface) {
 	}
 	m := newMultiModel(t, q, s)
 	m.refreshList()
-	m.goTab(tabCurrent)
+	m.goTab(tabChats)
 	return m, q, s
 }
 
@@ -296,7 +296,7 @@ func runningConversationModel(t *testing.T) (*tuiModel, *thought.Queue, *multiSu
 	}
 	m := newMultiModel(t, q, s)
 	m.refreshList()
-	m.goTab(tabCurrent)
+	m.goTab(tabChats)
 	return m, q, s
 }
 

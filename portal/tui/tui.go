@@ -234,6 +234,11 @@ const (
 	// ModeSettings is the `settings` tab: declared and honest about being empty
 	// until there is something to configure.
 	ModeSettings ModeKind = "settings"
+	// ModeNavis is the `navis` tab (ADR 0058; UX doc §2): the fleet directory —
+	// every configured peer, its kind, status, queue/memory facts, how it was
+	// reached (local / relay:<name>), and its endpoint. It is a HUB screen, not
+	// a per-navi one: it names many peers.
+	ModeNavis ModeKind = "navis"
 	// ModeDetail and ModeLive are pushed screens reached from a tab (a
 	// non-chat object's detail, and a thought opened from an outer tile or the
 	// queue). They are not tabs themselves.
@@ -322,6 +327,13 @@ type tuiModel struct {
 	// configLoaded records that a navi_config fetch was attempted, so the
 	// settings page does not re-query a surface without the type every frame.
 	configLoaded bool
+	// The navis tab (UX doc §2): the fleet directory the hub peers supply. peers
+	// is the current rows; navisSel is the selected row index; peersFn pulls
+	// them and peersRefresh triggers the hub's refresh (SetPeers installs them).
+	peers        []PeerRow
+	navisSel     int
+	peersFn      func() []PeerRow
+	peersRefresh func()
 	// configMissing is true when the surface exposes no navi_config type (as
 	// opposed to a read that failed, which lands in configErr).
 	configMissing bool
@@ -1427,6 +1439,14 @@ func (m *tuiModel) key(k tea.KeyMsg) bool {
 		return m.chainKey(k)
 	}
 
+	// The navis tab (ADR 0058; UX doc §2) is a plain table with no text field:
+	// the arrows / jk walk the fleet rows, `r` re-dials (hub refresh), `f`
+	// toggles the local favourite pin. It is checked before the generic
+	// dispatch so `r`/`f` do not collide with other actions.
+	if m.mode == ModeNavis {
+		return m.navisKey(k)
+	}
+
 	// The conversation screens (current, live) carry a persistent input. While it
 	// has focus every printable rune is text: a reader steering a thought
 	// writes prose, and swallowing `s` to pause would make the input unusable —
@@ -2442,7 +2462,7 @@ func bar(pct int) string {
 // it is showing, so the frame says where you are without a separate header.
 func (m *tuiModel) panelLabel() string {
 	switch m.mode {
-	case ModeHome, ModeCurrent, ModeSettings:
+	case ModeHome, ModeCurrent, ModeSettings, ModeNavis:
 		// No title. These are the TAB SCREENS: the tab bar above already names
 		// them, and repeating it in a header put a second label between the tabs
 		// and the rule. What is left is the subtitle (a count, a lifecycle, the
@@ -2553,6 +2573,8 @@ func (m *tuiModel) bodyLines(f frame) []string {
 		return m.bodyCurrent(f)
 	case ModeSettings:
 		return m.bodySettings(f)
+	case ModeNavis:
+		return m.bodyNavis(f)
 	case ModeLive:
 		return m.bodyLive(f)
 	case ModeInput:

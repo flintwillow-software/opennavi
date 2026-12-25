@@ -20,12 +20,13 @@ func TestTabsSwitchFromEveryTab(t *testing.T) {
 		tab  int
 	}{
 		{"home", tabHome},
-		{"current", tabCurrent},
+		{"navis", tabNavis},
+		{"chats", tabChats},
 		{"queue", tabQueue},
 		{"settings", tabSettings},
 	} {
 		for key, want := range map[rune]int{
-			'1': tabHome, '2': tabCurrent, '3': tabQueue, '4': tabSettings,
+			'1': tabHome, '2': tabNavis, '3': tabChats, '4': tabQueue, '5': tabSettings,
 		} {
 			m, _, _ := runningModel(t)
 			m.goTab(start.tab)
@@ -69,7 +70,7 @@ func TestDigitStaysDataInTheEnqueueFlow(t *testing.T) {
 // stale transcript.
 func TestTranscriptIsNotDuplicated(t *testing.T) {
 	m, _, _ := runningModel(t)
-	m.goTab(tabCurrent)
+	m.goTab(tabChats)
 	if m.currentID == "" {
 		t.Fatal("current has no thought to steer")
 	}
@@ -233,7 +234,7 @@ func TestSteerBoxWrapsIntoItsInterior(t *testing.T) {
 	m, _, _ := runningModel(t)
 	m.theme = newThemeFor(false)
 	resize(m, 80, 24)
-	m.goTab(tabCurrent)
+	m.goTab(tabChats)
 
 	const msg = "please focus on the failing tests and tell me why the datastore write is slow"
 	keyRunes(t, m, msg)
@@ -272,7 +273,7 @@ func TestHelpOverlayNeverClipsADescription(t *testing.T) {
 		m, _, _ := runningModel(t)
 		m.theme = newThemeFor(false)
 		resize(m, w, 40)
-		for _, tab := range []int{tabHome, tabCurrent, tabQueue, tabSettings} {
+		for _, tab := range []int{tabHome, tabNavis, tabChats, tabQueue, tabSettings} {
 			m.goTab(tab)
 			m.helpOpen = true
 			view := m.View()

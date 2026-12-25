@@ -95,7 +95,7 @@ func TestHomeIsTheDefaultScreen(t *testing.T) {
 	}
 
 	// The conversation and the steer box are the `current` tab's.
-	m.goTab(tabCurrent)
+	m.goTab(tabChats)
 	if m.currentID != "h1" {
 		t.Fatalf("current shows %q, want the running thought h1", m.currentID)
 	}
@@ -164,7 +164,7 @@ func TestHomeSteerAckLandsInTheTranscript(t *testing.T) {
 		t.Fatalf("home tracks %q, want a1", m.homeID)
 	}
 	// The steer box and the transcript are `current`'s (NAVI-661).
-	m.goTab(tabCurrent)
+	m.goTab(tabChats)
 
 	keyRunes(t, m, "please continue")
 	keyEnter(m)
@@ -193,7 +193,7 @@ func TestHomeEmptyStateEnqueues(t *testing.T) {
 		t.Fatalf("home does not show its empty fallback:\n%s", m.View())
 	}
 	// The enqueue input is `current`'s.
-	m.goTab(tabCurrent)
+	m.goTab(tabChats)
 	if !m.inputFocused {
 		t.Fatal("current did not focus its input on arrival")
 	}
@@ -269,7 +269,7 @@ func TestHomeFollowsTheRunningThought(t *testing.T) {
 	// The header that names the followed thought is `current`'s (NAVI-661);
 	// home is a grid, so follow it there.
 	m.currentID = m.homeID
-	m.goTab(tabCurrent)
+	m.goTab(tabChats)
 	if m.currentID != "second" {
 		t.Errorf("current did not re-derive onto the next running thought: showing %q", m.currentID)
 	}
@@ -285,7 +285,7 @@ func TestHomeFollowsTheRunningThought(t *testing.T) {
 	if m.homeID != "second" {
 		t.Fatalf("home tracks %q, want second kept on screen after it completed", m.homeID)
 	}
-	m.goTab(tabCurrent)
+	m.goTab(tabChats)
 	if m.currentID != "second" {
 		t.Errorf("current lost the finished thought: showing %q", m.currentID)
 	}
@@ -328,7 +328,7 @@ func TestHomeKeepsTheTranscriptWhenTheThoughtCompletes(t *testing.T) {
 	// A streamed assistant turn lands in the conversation.
 	// The conversation is `current`'s (NAVI-661).
 	m.currentID = "done1"
-	m.goTab(tabCurrent)
+	m.goTab(tabChats)
 	observe(broker, "done1", agent.AgentEvent{
 		Type:    agent.AgentEventContentDelta,
 		Message: &agent.AgentMessage{Role: agent.RoleAssistant, Content: "the answer is 42"},
@@ -349,7 +349,7 @@ func TestHomeKeepsTheTranscriptWhenTheThoughtCompletes(t *testing.T) {
 	}
 	// The header that names the thought is `current`'s (NAVI-661).
 	m.currentID = "done1"
-	m.goTab(tabCurrent)
+	m.goTab(tabChats)
 	if m.currentID != "done1" {
 		t.Errorf("current stopped showing the thought: %q", m.currentID)
 	}
@@ -378,7 +378,7 @@ func TestHomeKeepsTheSteerBufferAcrossATrackedThoughtChange(t *testing.T) {
 		t.Fatalf("home tracks %q, want old", m.homeID)
 	}
 	// The steer box is `current`'s (NAVI-661).
-	m.goTab(tabCurrent)
+	m.goTab(tabChats)
 
 	// The reader is part-way through a message when the thought completes and
 	// a new one takes its place.
@@ -403,7 +403,7 @@ func TestHomeKeepsTheSteerBufferAcrossATrackedThoughtChange(t *testing.T) {
 	// The target is visible, not silent — on `current`, which is where the
 	// steer box lives (NAVI-661).
 	m.currentID = m.homeID
-	m.goTab(tabCurrent)
+	m.goTab(tabChats)
 	if m.currentID != "new" {
 		t.Errorf("current did not re-target: showing %q", m.currentID)
 	}
@@ -435,7 +435,7 @@ func TestActionsWorkFromHome(t *testing.T) {
 		t.Fatalf("precondition: home should track act, got %q", m.homeID)
 	}
 	// The steer box is `current`'s (NAVI-661).
-	m.goTab(tabCurrent)
+	m.goTab(tabChats)
 	if m.mode != ModeCurrent || !m.inputFocused {
 		t.Fatalf("precondition: current should have the focused input, got %q", m.mode)
 	}
@@ -653,7 +653,7 @@ func TestHomeDoesNotLoseTurnsFromAgentEvents(t *testing.T) {
 	drain(m)
 
 	m.currentID = "d1"
-	m.goTab(tabCurrent)
+	m.goTab(tabChats)
 	observe(broker, "d1", agent.AgentEvent{
 		Type:    agent.AgentEventContentDelta,
 		Message: &agent.AgentMessage{Role: agent.RoleAssistant, Content: "streamed into the conversation"},
