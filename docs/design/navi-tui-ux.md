@@ -286,7 +286,9 @@ The hub owns two config documents and one optional trust document, all YAML
 (the same `snake_case` document style the trust store already uses — ADR 0021
 decision 6 — so an operator who has read one has read all of them). They live
 in the **operator's config area**, resolved by OS convention rather than a
-hard-coded path:
+hard-coded path. The `hub/` package owns this config (dirs, `peers.yaml`,
+`settings.yaml`, `trust.yaml`): loaders with validation, defaults, and a
+round-trip write for settings.
 
 | OS | config dir | state/cache dir |
 |---|---|---|
