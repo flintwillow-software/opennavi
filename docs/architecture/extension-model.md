@@ -166,7 +166,7 @@ func main() {
     n.Connectors.Add(cron.New(cron.Config{Schedules: []cron.Schedule{
         {Name: "health", Expr: "*/30 * * * *", Prompt: "Report runtime health."},
     }}))
-    n.Portals.Add(tui.NewPortal())
+    navi.WithPortal(os.Getenv("NAVI_PORTAL_ADDR")) // serve a portal; attach with `opennavi portal tui`
     if err := n.Run(context.Background()); err != nil {
         log.Fatal(err)
     }

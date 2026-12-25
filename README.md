@@ -27,7 +27,7 @@ n.Skills.Add(skill.Skill{
 n.Tools.Add(issueReadTool())                 // a tool.Tool descriptor + handler
 n.Models.Add(model.Ollama("qwen3.8:27b", model.Default()))
 n.Connectors.Add(cron.New(cron.Config{...})) // inbound work as a thought factory
-n.Portals.Add(tui.NewPortal())
+navi.WithPortal(os.Getenv("NAVI_PORTAL_ADDR")) // serve a portal; attach with `opennavi portal tui`
 
 return n.Run(ctx) // validate, freeze, assemble, serve
 ```

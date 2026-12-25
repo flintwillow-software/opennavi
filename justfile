@@ -122,11 +122,13 @@ enqueue *args:
 # --- navi-full playground ---------------------------------------------
 #
 # The complete single-navi template, run locally against a fresh SQLite file
-# and a local Ollama. No external services, no trust store: the TUI runs
-# IN-PROCESS (it is the same binary, so it is trusted structurally — ADR 0021
-# decision 9), which is the simplest thing that works for a playground.
+# and a local Ollama. No external services. A navi is a portal SERVER (ADR 0058
+# decision 4): there is no in-process TUI, so the playground serves its portal
+# on NAVI_PORTAL_ADDR and prints the `opennavi portal tui` line that attaches
+# to it (a dev gateway with no trust store accepts the unauthenticated local
+# attach; a deployment declares a trust store).
 
-# Run navi-full in the foreground with its TUI (fresh DB; local Ollama)
+# Run navi-full in the foreground as a headless service, serving its portal
 run-navi-full: build-navi-full
     #!/usr/bin/env bash
     # A FRESH database each run, so the playground starts from a known state
@@ -135,24 +137,23 @@ run-navi-full: build-navi-full
     set -euo pipefail
     mkdir -p var/data
     rm -f var/data/navi-full.db var/data/navi-full.db-wal var/data/navi-full.db-shm
+    PORT="${NAVI_PORTAL_PORT:-8091}"
     echo "navi-full: default provider ${NAVI_DEFAULT_PROVIDER:-ollama} · ollama at ${OLLAMA_HOST:-http://localhost:11434}"
     echo "navi-full: database var/data/navi-full.db (fresh)"
-    echo "navi-full: starting the TUI in-process — 1-4 switch tabs, n queues a thought, q quits"
+    echo "navi-full: serving its portal on 127.0.0.1:$PORT — attach with:"
+    echo "  ./var/bin/opennavi portal tui --url http://127.0.0.1:$PORT"
     export OLLAMA_HOST="${OLLAMA_HOST:-http://localhost:11434}"
     export NAVI_DB="$PWD/var/data/navi-full.db"
-    # Opt IN to the in-process TUI: `navi-full run` is a hosting role and
-    # starts headless by default, so the playground asks for the screen.
-    export NAVI_FULL_TUI=1
+    export NAVI_PORTAL_ADDR="127.0.0.1:$PORT"
     exec ./var/bin/navi-full run
 
 # Start navi-full headless, detached, and print the TUI connect command
 run-navi-full-headless: build-navi-full
     #!/usr/bin/env bash
-    # The remote-attach variant: the navi runs as a service (no terminal) and
+    # The authenticated variant: the navi runs as a service (no terminal) and
     # a TUI attaches over the portal gateway. A REMOTE front-end must
     # authenticate, so this generates an Ed25519 key and a trust store on
-    # first run. Prefer `run-navi-full` (in-process) for local play; this
-    # exists to exercise the headless deployment shape.
+    # first run.
     set -euo pipefail
     mkdir -p var/data
     DB="$PWD/var/data/navi-full.db"
@@ -192,7 +193,6 @@ run-navi-full-headless: build-navi-full
     fi
 
     echo "navi-full: starting headless on 127.0.0.1:$PORT (log: $LOG)"
-    export NAVI_DAEMON=1
     export NAVI_PORTAL_ADDR="127.0.0.1:$PORT"
     export NAVI_DB="$DB"
     export NAVI_TRUST_STORE="$TRUST"
@@ -208,7 +208,7 @@ run-navi-full-headless: build-navi-full
     echo "navi-full: up (pid $(cat "$PIDFILE"))"
     echo
     echo "Connect a TUI with:"
-    echo "  ./var/bin/navi connect --principal service:cli --key \"$KEY\" --key-id tui-1 http://127.0.0.1:$PORT"
+    echo "  ./var/bin/opennavi portal tui --url http://127.0.0.1:$PORT --principal service:cli --key \"$KEY\" --key-id tui-1"
 
 # Stop the headless navi-full started by run-navi-full-headless
 stop-navi-full:

@@ -122,7 +122,7 @@ for _, t := range builtins {
 n.Tools.Add(todo.Tools(naviID, ds.Stateful()))
 n.Models.Add(model.Ollama("qwen3.8:27b", model.Default()))
 n.Connectors.Add(cron.New(cron.Config{Schedules: schedules}, cron.WithDatastore(ds)))
-n.Portals.Add(tui.NewPortal())
+navi.WithPortal(os.Getenv("NAVI_PORTAL_ADDR")) // serve a portal; attach with `opennavi portal tui`
 n.Modes.Add(navi.PlanMode)
 
 if err := n.Run(ctx); err != nil {

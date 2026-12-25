@@ -51,8 +51,6 @@ import (
 	"github.com/flintwillow-software/opennavi/model/tokenizer"
 	"github.com/flintwillow-software/opennavi/navi"
 	"github.com/flintwillow-software/opennavi/navi/cli"
-	"github.com/flintwillow-software/opennavi/portal"
-	"github.com/flintwillow-software/opennavi/portal/tui"
 	"github.com/flintwillow-software/opennavi/principal"
 	"github.com/flintwillow-software/opennavi/thought"
 	"github.com/flintwillow-software/opennavi/tool"
@@ -65,8 +63,6 @@ const usage = `navi-full — the reference navi template
 
   navi-full                  this help
   navi-full run              host this navi (headless service)
-  navi-full portal           list available portals
-  navi-full portal <name>    connect to a portal on a running navi
   navi-full thought          manage the thought queue
   navi-full health [flags]   probe a navi
 `
@@ -83,8 +79,6 @@ func dispatch(args []string) int {
 	switch args[0] {
 	case "run":
 		return fail(run())
-	case "portal":
-		return fail(cli.Portal(args[1:], portalDefs()))
 	case "thought":
 		return fail(cli.Thought(args[1:]))
 	case "health":
@@ -92,12 +86,6 @@ func dispatch(args []string) int {
 	default:
 		fmt.Fprintf(os.Stderr, "navi-full: unknown command %q\n\n%s", args[0], usage)
 		return 2
-	}
-}
-
-func portalDefs() []cli.PortalDef {
-	return []cli.PortalDef{
-		{Name: "tui", Description: "Terminal UI portal", Run: tui.RunAttached},
 	}
 }
 
@@ -821,53 +809,15 @@ func declarePolicy(n *navi.Navi) error {
 	return n.Groups.Add(peers)
 }
 
-// ── portals (ADR 0002, ADR 0017, ADR 0022) ───────────────────────────────
+// ── portals (ADR 0002, ADR 0017, ADR 0022, ADR 0058) ─────────────────────
 
-// declarePortals wires the presentation. Three portals are declared:
-//
-//   - control  — the in-process control surface a gateway (or the TUI) needs.
-//   - gateway  — the HTTP observation + control surface, declared when
-//     NAVI_PORTAL_ADDR is set. This is how a headless navi is driven.
-//   - tui      — the interactive terminal, added only when a terminal is
-//     actually watching (a pipe, a redirect, or a systemd journal never gets
-//     an alt-screen program).
-//
-// For a LOCAL playground the TUI runs IN-PROCESS: it is the same binary, so it
-// is trusted structurally and needs no key material or trust store. That is
-// the simplest thing that works, and it is what `just run-navi-full`
-// relies on. A REMOTE front-end must authenticate (a signed request as
-// service:cli with an Ed25519 key against a trust store) — that path is not
-// needed locally and is deliberately not configured here.
-func declarePortals(n *navi.Navi) error {
-	// Portal declarations: compile-time metadata for CLI enumeration.
-	n.PortalDefs.Register(portal.Def{
-		Name:        "tui",
-		Description: "Terminal UI portal",
-	})
-
-	// The IN-PROCESS TUI. Without this the template has no local front-end at
-	// all: `tui` is only a declaration above, so the only way to see a screen
-	// would be the remote-attach flow (gateway + credentials). Registering the
-	// portal is what makes `just run-navi-full` show the TUI directly, and
-	// it is what the template is FOR — a complete navi you can look at while
-	// developing the SDK's presentation layer.
-	//
-	// It is added only when the run is EXPLICITLY asked for a TUI: hosting is a
-	// service role, so `navi-full run` starts the daemon and nothing else.
-	// A terminal alone is not consent — starting a full-screen program because
-	// stdout happened to be a TTY made `run` do something different depending on
-	// where it was invoked from. NAVI_FULL_TUI=1 opts in; `just
-	// run-navi-full` sets it.
-	if !headless() && stdoutIsTTY() && tuiRequested() {
-		if err := n.Portals.Add(tui.NewPortal()); err != nil {
-			return err
-		}
-	}
-
-	// The served portal is declared through navi.WithPortal in declareIdentity
-	// (ADR 0058 decision 3): the helper mounts the control portal and the
-	// gateway and wires the navi's own auth/trust, so there is nothing left to
-	// add here beyond the portal declaration above.
+// declarePortals wires the presentation. A navi is a portal SERVER (ADR 0058
+// decision 3): the served portal is declared through navi.WithPortal in
+// declareIdentity — it mounts the control portal and the gateway and wires the
+// navi's own auth/trust. There is no in-process TUI: the only TUI is the one
+// `opennavi portal tui` runs against the served portal, and no navi lists or
+// embeds portals (ADR 0058 decision 4).
+func declarePortals(_ *navi.Navi) error {
 	return nil
 }
 
@@ -931,9 +881,6 @@ func ollamaEndpoint() string {
 	return model.DefaultOllamaEndpoint
 }
 
-// headless reports whether the run is explicitly non-interactive. NAVI_DAEMON
-// mirrors cmd/navi's --daemon: it forces the headless presentation even when a
-// terminal is attached.
 // newLogger builds the navi's logger AND installs it as the process default.
 // Components that reach for slog.Default() rather than the injected logger
 // (start-up diagnostics, provider probes) would otherwise still write to the
@@ -946,50 +893,11 @@ func newLogger() *slog.Logger {
 	return lg
 }
 
-// logWriter is where the structured log goes. A TUI run writes to a file
-// because anything on the terminal corrupts the screen; a headless run keeps the
-// terminal, where the log IS the output.
+// logWriter is where the structured log goes: stderr. A navi is a headless
+// service (ADR 0058) — there is no in-process TUI frame to protect, so the log
+// IS the terminal output.
 func logWriter() io.Writer {
-	if headless() || !stdoutIsTTY() || !tuiRequested() {
-		return os.Stderr
-	}
-	path := envOr("NAVI_LOG_FILE", filepath.Join("var", "navi-full.log"))
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return os.Stderr
-	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-	if err != nil {
-		return os.Stderr
-	}
-	return f
-}
-
-// tuiRequested reports whether the operator asked for the in-process TUI.
-// Hosting defaults to headless, so this is an explicit opt-in.
-func tuiRequested() bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv("NAVI_FULL_TUI"))) {
-	case "1", "true", "yes", "on":
-		return true
-	}
-	return false
-}
-
-func headless() bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv("NAVI_DAEMON"))) {
-	case "1", "true", "yes", "on":
-		return true
-	}
-	return false
-}
-
-// stdoutIsTTY reports whether stdout is an interactive terminal — the basis
-// for choosing the TUI.
-func stdoutIsTTY() bool {
-	fi, err := os.Stdout.Stat()
-	if err != nil {
-		return false
-	}
-	return fi.Mode()&os.ModeCharDevice != 0
+	return os.Stderr
 }
 
 // recordHealth prints the start-time connector-health view. A deployment would

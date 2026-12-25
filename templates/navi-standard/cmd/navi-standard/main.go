@@ -3,8 +3,6 @@
 //
 //	navi-standard                  print this help
 //	navi-standard run [flags]      host a navi (queue, workers, portals)
-//	navi-standard portal           list declared portals
-//	navi-standard portal {name}    connect to a portal on a running navi
 //	navi-standard thought ...      manage the thought queue
 //	navi-standard health [flags]   probe a navi
 package main
@@ -14,15 +12,12 @@ import (
 	"os"
 
 	"github.com/flintwillow-software/opennavi/navi/cli"
-	"github.com/flintwillow-software/opennavi/portal/tui"
 )
 
 const usage = `navi-standard — the reference navi example
 
   navi-standard                  this help
   navi-standard run [flags]      host a navi: queue, workers, and its portals
-  navi-standard portal           list available portals
-  navi-standard portal <name>    connect to a portal on a running navi
   navi-standard thought          manage the thought queue (list/create/get/update/delete)
   navi-standard health [flags]   probe a navi
 
@@ -44,8 +39,6 @@ func dispatch(args []string) int {
 	switch args[0] {
 	case "run":
 		return fail(runHost(args[1:]))
-	case "portal":
-		return fail(cli.Portal(args[1:], portalDefs()))
 	case "thought":
 		return fail(cli.Thought(args[1:]))
 	case "health":
@@ -53,13 +46,6 @@ func dispatch(args []string) int {
 	default:
 		fmt.Fprintf(os.Stderr, "navi-standard: unknown command %q\n\n%s", args[0], usage)
 		return 2
-	}
-}
-
-// portalDefs returns the compile-time portal declarations for this binary.
-func portalDefs() []cli.PortalDef {
-	return []cli.PortalDef{
-		{Name: "tui", Description: "Terminal UI portal", Run: tui.RunAttached},
 	}
 }
 

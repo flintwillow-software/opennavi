@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/flintwillow-software/opennavi/portal"
 	"github.com/flintwillow-software/opennavi/portal/gateway"
@@ -92,6 +93,7 @@ type portalServer struct {
 	transport string
 	channel   string
 
+	mu      sync.Mutex
 	control portal.Portal
 	server  portal.Server
 }
@@ -106,10 +108,13 @@ func (s *portalServer) Addr() string { return s.addr }
 
 // BoundAddr reports the address the served portal actually bound after Start.
 func (s *portalServer) BoundAddr() string {
-	if s.server == nil {
+	s.mu.Lock()
+	srv := s.server
+	s.mu.Unlock()
+	if srv == nil {
 		return ""
 	}
-	return s.server.BoundAddr()
+	return srv.BoundAddr()
 }
 
 // Start mounts the control portal and the gateway and starts both. It builds
@@ -130,24 +135,28 @@ func (s *portalServer) Start(ctx context.Context, deps portal.Deps) error {
 		_ = control.Stop()
 		return fmt.Errorf("navi: portal: gateway start: %w", err)
 	}
+	s.mu.Lock()
 	s.control = control
 	s.server = gw
+	s.mu.Unlock()
 	return nil
 }
 
 // Stop shuts the served portal down: the gateway first, then the control
 // portal it delegates to.
 func (s *portalServer) Stop() error {
+	s.mu.Lock()
+	srv, ctl := s.server, s.control
+	s.server, s.control = nil, nil
+	s.mu.Unlock()
 	var err error
-	if s.server != nil {
-		err = s.server.Stop()
-		s.server = nil
+	if srv != nil {
+		err = srv.Stop()
 	}
-	if s.control != nil {
-		if cerr := s.control.Stop(); cerr != nil && err == nil {
+	if ctl != nil {
+		if cerr := ctl.Stop(); cerr != nil && err == nil {
 			err = cerr
 		}
-		s.control = nil
 	}
 	return err
 }
@@ -156,10 +165,13 @@ func (s *portalServer) Stop() error {
 // (or after Stop) there is no control portal to delegate to, so the action is
 // refused loudly rather than silently dropped.
 func (s *portalServer) delegate(fn func(portal.Portal) error) error {
-	if s.control == nil {
+	s.mu.Lock()
+	ctl := s.control
+	s.mu.Unlock()
+	if ctl == nil {
 		return fmt.Errorf("%w: portal is not serving", portal.ErrUnauthorized)
 	}
-	return fn(s.control)
+	return fn(ctl)
 }
 
 // Attach authorizes a verified actor for the portal attachment.
