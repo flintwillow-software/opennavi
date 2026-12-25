@@ -16,7 +16,7 @@ module and composes itself through `navi.New` — see
 
 ```
 navi-standard/
-└── cmd/            # the navi definition and entry point (package main)
+└── cmd/navi-standard/   # the navi definition and entry point (package main)
     ├── main.go     # the `navi-standard` CLI: run, portal, thought, health
     ├── host.go     # the `run` role: flags, log routing, and serving
     ├── reference.go# the navi's composition: options, connectors, portals

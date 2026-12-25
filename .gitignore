@@ -8,12 +8,12 @@
 /templates/navi-full/navi-full
 # a `go build ./templates/...` from the repo root drops the binary here
 /navi-standard
-/templates/navi-standard/cmd/navi.db
-/templates/navi-standard/cmd/navi.db-wal
-/templates/navi-standard/cmd/navi.db-shm
-/templates/navi-standard/cmd/navi.log
-/templates/navi-standard/cmd/navi.health.json
-/templates/navi-standard/cmd/state/
+/templates/navi-standard/cmd/navi-standard/navi.db
+/templates/navi-standard/cmd/navi-standard/navi.db-wal
+/templates/navi-standard/cmd/navi-standard/navi.db-shm
+/templates/navi-standard/cmd/navi-standard/navi.log
+/templates/navi-standard/cmd/navi-standard/navi.health.json
+/templates/navi-standard/cmd/navi-standard/state/
 /internal/testdata/external-navi/external-navi
 /internal/testdata/external-component/check
 /navi.db
