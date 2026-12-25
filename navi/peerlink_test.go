@@ -337,15 +337,16 @@ func TestPeerAcceptOrdersAndRefuses(t *testing.T) {
 		return sealed
 	}
 
+	lb := waitLink(t, beta.n)
 	// seq 2 arrives first: buffered, no thought.
-	if _, err := beta.n.peerLink.accept(seal(env2), "test"); err != nil {
+	if _, err := lb.accept(seal(env2), "test"); err != nil {
 		t.Fatalf("accept seq2: %v", err)
 	}
 	if _, err := beta.n.Thoughts.GetThought("peer-alpha-" + env2.ID); err == nil {
 		t.Fatal("an out-of-order envelope was delivered before its predecessor")
 	}
 	// seq 1 arrives: both deliver, in order.
-	if _, err := beta.n.peerLink.accept(seal(env1), "test"); err != nil {
+	if _, err := lb.accept(seal(env1), "test"); err != nil {
 		t.Fatalf("accept seq1: %v", err)
 	}
 	waitThought(t, beta.n, "peer-alpha-"+env1.ID)
@@ -365,7 +366,7 @@ func TestPeerAcceptOrdersAndRefuses(t *testing.T) {
 	if err != nil {
 		t.Fatalf("seal envG: %v", err)
 	}
-	if _, err := beta.n.peerLink.accept(sealedG, "test"); err == nil {
+	if _, err := lb.accept(sealedG, "test"); err == nil {
 		t.Fatal("a non-roster sender's envelope was accepted")
 	}
 }

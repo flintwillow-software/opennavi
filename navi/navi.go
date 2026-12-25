@@ -933,7 +933,7 @@ func (n *Navi) serve(ctx context.Context) error {
 			n.log.Error("peer host start failed; continuing", "host", name, "err", err)
 			health = append(health, ConnectorHealth{Name: name, State: ConnectorFailed, Addr: addr, Reason: err.Error()})
 		} else {
-			n.peerHost = ph
+			n.setPeerHost(ph)
 			health = append(health, ConnectorHealth{Name: name, State: ConnectorOK, Addr: ph.PeerID()})
 			started = append(started, func() {
 				if err := ph.Stop(); err != nil {

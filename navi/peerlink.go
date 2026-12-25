@@ -1066,3 +1066,17 @@ func (n *Navi) runningPeerLink() *peerLink {
 	defer n.mu.Unlock()
 	return n.peerLink
 }
+
+// setPeerHost / runningPeerHost guard the host field the same way
+// setPeerLink does: serve assigns it from the run goroutine.
+func (n *Navi) setPeerHost(ph *peerHost) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.peerHost = ph
+}
+
+func (n *Navi) runningPeerHost() *peerHost {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.peerHost
+}
