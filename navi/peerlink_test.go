@@ -394,9 +394,18 @@ func TestPeerRefusesWireGarbage(t *testing.T) {
 	}
 	defer outsider.Close()
 
-	betaAddrs := beta.n.PeerHostAddrs()
-	if len(betaAddrs) == 0 {
-		t.Fatal("beta's host reports no addresses")
+	// The host binds during serve; wait for it to report addresses.
+	var betaAddrs []string
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		betaAddrs = beta.n.PeerHostAddrs()
+		if len(betaAddrs) > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("beta's host never reported addresses")
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 	maddr, err := multiaddr.NewMultiaddr(betaAddrs[0])
 	if err != nil {
