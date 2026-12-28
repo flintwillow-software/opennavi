@@ -23,10 +23,24 @@
 // The caller's identity is the navi's own Ed25519 key (navi.Identity) — the
 // same key that is its PeerID — supplied here as Config.Identity.
 //
+// # Both halves of one connector (ADR 0014 decision 1; ADR 0063 decision 4)
+//
+// This connector is BIDIRECTIONAL. The egress half (SendTools) exposes the
+// declared operations as tools; the INBOUND half (Config.Subscriptions) opens a
+// declared STREAM operation at Start and turns each chunk into a thought
+// through connector.Deps.ThoughtSystem — the same inbound path cron, huly and
+// discord use. The stream is a new SOURCE on that path, not a new component and
+// not a second seam beside connector.Deps.Webhooks: both halves share one
+// Config, one live client, one identity and one connection, and what a navi
+// consumes inbound is a build-time declaration visible in main.go the way its
+// tools are. See inbound.go for the subscription, the backpressure policy and
+// the clean stop.
+//
 // # Layout
 //
 //	connector/service/service.go  — this file: the connector and its lifecycle
-//	connector/service/client.go   — the live client: dial, handshake, call
+//	connector/service/client.go   — the live client: dial, handshake, call, stream
+//	connector/service/inbound.go  — the inbound half: subscriptions -> thoughts
 //	connector/service/tools.go    — declaration -> tool.Def mapping
 package service
 
@@ -35,6 +49,7 @@ import (
 	"crypto/ed25519"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/flintwillow-software/opennavi/connector"
@@ -79,6 +94,20 @@ type Config struct {
 	// CallTimeout bounds one call end to end. Zero = defaultCallTimeout.
 	CallTimeout time.Duration
 
+	// Subscriptions are the build-time INBOUND declarations (ADR 0063
+	// decision 4). Empty = the connector has no inbound half and Start
+	// launches no subscription. Each names a DECLARED STREAM operation this
+	// connector consumes; a subscription naming a request/response operation
+	// is refused at Start. The stream is a source on the connector's
+	// EXISTING inbound path (connector.Deps.ThoughtSystem), not a new
+	// component and not a second seam beside connector.Deps.Webhooks.
+	Subscriptions []Subscription
+
+	// ResubscribeBackoff is how long a supervisor waits before
+	// re-subscribing after a cut. Zero = defaultResubscribeBackoff. There is
+	// no resume: a re-subscription is a NEW call (ADR 0063 decision 3).
+	ResubscribeBackoff time.Duration
+
 	// Log is the connector's logger. Nil = slog.DiscardHandler.
 	Log *slog.Logger
 }
@@ -101,6 +130,12 @@ type Identity interface {
 type Connector struct {
 	cfg  Config
 	live *connector.Live[*client]
+
+	// subCancel / subWG control the inbound subscription supervisors (ADR
+	// 0063 decision 4). They are zero until Start launches the inbound half;
+	// Stop cancels and waits, so a stopped connector leaves no reader.
+	subCancel context.CancelFunc
+	subWG     sync.WaitGroup
 }
 
 // New builds the connector. It performs no I/O and dials nothing: the client
@@ -123,7 +158,6 @@ func (c *Connector) Name() string { return c.cfg.Declaration.ServiceName() }
 // published client keeps the resolved peer and the navi's host; a later call
 // reuses the host's connection.
 func (c *Connector) Start(ctx context.Context, deps connector.Deps) error {
-	_ = ctx
 	if err := c.cfg.Declaration.Validate(); err != nil {
 		return err
 	}
@@ -182,16 +216,31 @@ func (c *Connector) Start(ctx context.Context, deps connector.Deps) error {
 	}
 
 	c.live.Set(cl)
+
+	// Launch the inbound half (ADR 0063 decision 4). It runs AFTER the probe
+	// and the publish, so a subscription is only opened against a provider
+	// whose declaration the navi verified, and a Start that fails below
+	// releases the client the way the lifecycle contract requires.
+	if err := c.startInbound(ctx, deps); err != nil {
+		c.live.Clear()
+		return err
+	}
+
 	log.Info("service connector started",
 		"service", c.cfg.Declaration.ServiceName(),
 		"peer", ai.ID.String(),
-		"operations", len(c.cfg.Declaration.Operations))
+		"operations", len(c.cfg.Declaration.Operations),
+		"subscriptions", len(c.cfg.Subscriptions))
 	return nil
 }
 
-// Stop releases the client, so a call after Stop fails the same way a call
-// before Start does.
+// Stop stops the inbound half and releases the client, so a call after Stop
+// fails the same way a call before Start does. The subscription context is
+// cancelled and every supervisor is WAITED on, so a stopped connector leaves
+// no reader and no goroutine behind; there is no resume state to keep (ADR
+// 0063 decisions 3 and 4).
 func (c *Connector) Stop() error {
+	c.stopInbound()
 	c.live.Clear()
 	return nil
 }
