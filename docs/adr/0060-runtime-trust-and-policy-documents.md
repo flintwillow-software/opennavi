@@ -76,6 +76,35 @@ statement language and bounded by the compiled capability surface.
    policy store has an empty policy — **default zero trust**: a principal
    holds nothing until a statement grants it.
 
+2a. **Policy bundles are reusable and named, and that does NOT merge the trust
+   store with the policy engine.** A *bundle* is a named statement list (IAM's
+   managed policy); an *attachment* says which principals, groups, or claims
+   hold it. Both live in the policy document — the trust store stays the
+   identity directory (who exists, which group, which claims) and need not know
+   about bundles at all. The engine "acts as one" at decision time: resolve the
+   principal through the trust store, find the bundles attached to that
+   principal/groups/claims, evaluate their statements (deny-wins). The two
+   stores stay separate because their *authorities* differ: an IdP supplies
+   identity, the operator supplies policy (ADR 0021 decision 7) — and a trust
+   source can be a runtime OIDC provider that has no notion of our bundles.
+
+   ```yaml
+   bundles:
+     operator-full:
+       - effect: allow
+         actions: [read, call, act, connect, enqueue]
+         resources: ["/types/*", "/tools/*", "/portals/*", "/presence"]
+     reader:
+       - effect: allow
+         actions: [connect, read]
+         resources: ["/types/thought", "/presence"]
+   attachments:
+     - bundle: operator-full
+       principals: [group:operators]
+     - bundle: reader
+       principals: [group:readers, user:alice]
+   ```
+
 3. **Statements are IAM-shaped: effect, principal, action, resource,
    condition.** A policy document is a list of statements:
 
@@ -108,22 +137,43 @@ statement language and bounded by the compiled capability surface.
      transport) — the IAM condition block, reduced to what the context carries.
 
 4. **Resources are addressed by path; actions by verb.** Borrowing IAM's
-   resource paths (its one genuinely good ergonomic idea):
+   resource paths (its one genuinely good ergonomic idea). The grammar is
+   **kind-rooted with explicit sub-kinds**, so a path is unambiguous without
+   relying on the verb to disambiguate:
 
    ```
-   /tools/<tool-name>            a declared tool (call)
-   /types/<type>                 a type (read) — its fields/actions nest under it
-   /types/<type>/<field>         one field (read: the sensitive-field gate)
-   /types/<type>/<action>        one declared action (act)
-   /peers/<principal-ref>        a declared peer (send)
-   /topics/<scope>[/<topic>]     a topic namespace (pub / sub)
-   /presence                     the fleet presence (read) — see decision 7
+   /tools/<tool-name>                          a declared tool            (call)
+   /types/<type>                               a type                     (read)
+   /types/<type>/fields/<field>                one field (sensitive gate) (read)
+   /types/<type>/details/<detail>              a named detail collection  (read)
+   /types/<type>/actions/<action>              a declared action          (act)
+   /portals/<portal-name>                      a portal attachment        (connect)
+   /connectors/<connector-name>[/tools/<tool>] a connector and its tools  (call)
+   /peers/<principal-ref>                      a declared peer            (send)
+   /topics/<scope>[/<topic>]                   a topic namespace          (pub/sub)
+   /presence                                   the fleet presence         (read)
+   /queue                                      scheduling a thought       (enqueue)
    ```
 
-   A path is a **namespace**: `/tools/*` covers every tool, `/types/thought/*`
-   every field and action of that type. Wildcards expand **only over the
-   compiled set** (decision 5), so a wildcard can never name something the
-   binary does not have.
+   `/types/<type>/fields/<field>` vs `/types/<type>/actions/<action>` is
+   explicit rather than `/types/thought/prompt`, where a field and an action
+   could collide by name. A path is a **namespace** — `/tools/*` covers every
+   tool, `/types/thought/*` every field, detail, and action of that type,
+   `/connectors/discord/*` that connector's tools — and wildcards expand
+   **only over the compiled set** (decision 5), so a wildcard can never name
+   something the binary does not have.
+
+   - `connect` is the portal-attachment verb; portal *actions* (steer, pause,
+     cancel, …) are the `act` verb on the thought type, as they already are
+     (ADR 0022 decision 1).
+   - A connector path groups its tools; a tool is still addressable directly at
+     `/tools/<name>` (one resource, two ways to name it — the connector path is
+     a prefix that resolves to its declared tools at load).
+   - Row-level visibility (ADR 0025 scope: "this row is mine") stays the object
+     surface's rule, not a path: a path grants *which kinds* of read, a scope
+     narrows *which rows*.
+   - `<principal-ref>` contains a colon (`navi:bastilli`); it is one path
+     segment, never split on `:`.
 
 5. **The compiled capability surface is the ceiling, and the policy can only
    narrow it.** What exists — the declared tools, exposed types, fields, and
@@ -136,7 +186,7 @@ statement language and bounded by the compiled capability surface.
    a referential-validity clamp, not a policy decision: the binary states what
    exists; the policy states who may reach it.
 
-6. **The policy document is a read-only, integrity-checked input.** The navi
+6. **The policy document is a read-only input, guarded by the store's access control.** The navi
    only **reads** it — it never writes it. The write authority is the operator,
    and the two supported deployment shapes are both that:
 
@@ -146,12 +196,15 @@ statement language and bounded by the compiled capability surface.
    - **a database / key-value service** read with a credential reference
      (ADR 0008), the same way the trust store can be.
 
-   The document should carry an operator **signature** (or an equivalent
-   integrity check from the store); a navi that cannot verify it refuses to
-   load it and keeps the last valid document (or stays zero-trust if none ever
-   loaded). **Fail closed**: an unreadable or invalid policy is never "allow
-   all". Trust and policy mutation is **not a tool** — it is a portal capability
-   or an out-of-band operator edit (ADR 0042 decision 11 preserved).
+   **Integrity comes from the store's own access control, not a signature** —
+   signing the document is operational overhead the operator does not want: a
+   k8s ConfigMap is RBAC-guarded, a RO file is owned by a maintenance user,
+   a database is credentialed. The navi simply reads; whoever can write the
+   store is the authority. A navi that cannot read or parse the document
+   refuses to load it and keeps the last valid document (or stays zero-trust if
+   none ever loaded). **Fail closed**: an unreadable or invalid policy is never
+   "allow all". Trust and policy mutation is **not a tool** — it is a portal
+   capability or an out-of-band operator edit (ADR 0042 decision 11 preserved).
 
 7. **Presence gets its own read gate.** Visibility is a capability like any
    other, so "a principal can see that a navi exists but not what it offers"
@@ -161,11 +214,17 @@ statement language and bounded by the compiled capability surface.
    group holding `read`/`call`/`act` on `/types/*`, `/tools/*` — a grant, not a
    special case.
 
-8. **A change takes effect at the next load, and a revocation is narrowing.**
-   Reload on a TTL (the trust store's `DefaultTrustStoreReloadTTL` shape) so a
-   revoke lands without a restart; the trust store's own `ReloadTTL` already
-   does this for identity. A policy file that fails validation after a reload
-   leaves the previous valid policy in force and logs the refusal loudly.
+8. **Authorization is evaluated per request, so a policy change is picked up
+   on the next request it authorizes.** The engine answers each decision (a
+   portal attach, a read, a tool call) from the current policy, not from a
+   snapshot taken at assembly. The source is re-read when it changes (a file's
+   mtime, or a TTL like the trust store's `DefaultTrustStoreReloadTTL` — the
+   trust store already reloads this way for identity), and the next
+   authorization decision after that read sees the new policy. A revocation is
+   therefore narrowing: the first decision after the change refuses. A document
+   that fails validation after a reload leaves the previous valid policy in
+   force and logs the refusal loudly. A decision already in flight is not
+   retroactively refused — the change applies from the next decision.
 
 ## Consequences
 
@@ -212,22 +271,24 @@ statement language and bounded by the compiled capability surface.
 
 ## Open questions
 
-1. **Exact resource-path grammar** — the path set above is proposed; the
-   separator for a type's fields/actions (`/types/thought/fields/prompt` vs
-   `/types/thought/prompt`), and how `send` names a peer ref (`/peers/navi:bastilli`
-   contains a colon) need pinning.
-2. **Roles as named grant bundles** — whether a policy document may name
-   reusable policy bundles (IAM managed policies) or only inline statements,
-   and whether named roles live in the policy document or the trust store.
-3. **Condition vocabulary** — which `RequestContext` facts are usable
-   (claims, channel, transport), and whether time is a condition.
-4. **Signature / integrity** — whether the policy document is signed by an
-   operator key like peer assertions, or relies on the store's own access
-   control (a k8s ConfigMap is RBAC-guarded already).
-5. **Explicit deny** — confirm deny-wins (IAM's model) is wanted, over a
-   pure-allow union.
-6. **Hot reload semantics** — whether an edit takes effect on TTL or on a
-   portal "reload" action, and what a running thought sees mid-decision.
+1. **Condition vocabulary** — which `RequestContext` facts are usable
+   (principal claims, input channel, transport), and whether time is a
+   condition. The minimal set is claims + channel + transport; time can wait.
+2. **Connector→tool grouping** — a connector path (`/connectors/discord/tools/*`)
+   needs a declared mapping from connector to its tools. Today a connector
+   hands its tools to the navi with namespaced names (`discord_send`) but no
+   structural link; the options are a declared mapping in the composition or
+   treating `/connectors/<name>` as a naming-convention alias.
+3. **Wildcard semantics** — whether `*` matches one path segment or a subtree
+   (`/types/thought/*` vs `/tools/thought*`), and whether a prefix wildcard is
+   allowed inside a segment (IAM's `*` and `?`). The load-time clamp resolves
+   whichever rule against the compiled set either way.
+4. **Bundle nesting** — whether a bundle may reference another bundle (IAM
+   managed-policy composition) or only hold statements.
+5. **Trust store policy hooks** — whether the trust store may name a bundle on
+   a group (an attachment in the identity document) or attachments live only in
+   the policy document. The policy document is the default; the identity side
+   is an optional convenience, not a merge of the two.
 
 ## Related
 
