@@ -31,9 +31,12 @@ type defWire struct {
 	SourceInfo       tool.SourceInfo `json:"source_info"`
 }
 
-// opWire is the wire form of an Operation: a name and a flattened Def.
+// opWire is the wire form of an Operation: a name, its declared kind, and a
+// flattened Def. The kind rides the wire so the welcome's declaration tells a
+// consumer which operations stream (ADR 0063 decision 1).
 type opWire struct {
 	Name string  `json:"name"`
+	Kind OpKind  `json:"kind,omitempty"`
 	Def  defWire `json:"def"`
 }
 
@@ -42,6 +45,7 @@ type opWire struct {
 func (o Operation) MarshalJSON() ([]byte, error) {
 	return json.Marshal(opWire{
 		Name: o.Name,
+		Kind: o.Kind,
 		Def: defWire{
 			Name:             o.Def.Name,
 			Description:      o.Def.Description,
@@ -73,6 +77,7 @@ func (o *Operation) UnmarshalJSON(b []byte) error {
 	}
 	*o = Operation{
 		Name: w.Name,
+		Kind: w.Kind,
 		Def: tool.Def{
 			Name:             w.Def.Name,
 			Description:      w.Def.Description,

@@ -223,3 +223,95 @@ func TestSignCallRejectsAMismatchedCaller(t *testing.T) {
 		t.Fatal("SignCall accepted a call whose caller is not the signing identity")
 	}
 }
+
+// ── declared streams (ADR 0063 decision 1) ───────────────────────────────
+
+// TestOperationKindSurvivesJSON pins that the declared kind rides the wire, so
+// the handshake's welcome can tell a consumer which operations stream. An
+// empty kind must stay empty — every declaration written before streaming
+// existed is request/response and must not gain a new meaning.
+func TestOperationKindSurvivesJSON(t *testing.T) {
+	decl := service.Declaration{Name: "demo", Operations: []service.Operation{
+		{Name: "search", Def: tool.Def{Name: "demo_search", InputSchema: schema(t, `{"type":"object"}`)}},
+		{Name: "watch", Kind: service.OpKindStream, Def: tool.Def{Name: "demo_watch", InputSchema: schema(t, `{"type":"object"}`)}},
+		{Name: "read", Kind: service.OpKindResponse, Def: tool.Def{Name: "demo_read", InputSchema: schema(t, `{"type":"object"}`)}},
+	}}
+	body, err := jsonMarshal(decl)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var back service.Declaration
+	if err := jsonUnmarshal(body, &back); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if back.Operations[0].Kind != "" || back.Operations[0].Streams() {
+		t.Fatalf("an unset kind did not survive as empty: %q", back.Operations[0].Kind)
+	}
+	if back.Operations[1].Kind != service.OpKindStream || !back.Operations[1].Streams() {
+		t.Fatalf("a stream kind did not survive: %q", back.Operations[1].Kind)
+	}
+	if back.Operations[2].Kind != service.OpKindResponse || back.Operations[2].Streams() {
+		t.Fatalf("a response kind did not survive: %q", back.Operations[2].Kind)
+	}
+	// The unset kind must be OMITTED, so a pre-streaming declaration's JSON is
+	// unchanged (the wire is additive, never rewritten).
+	if strings.Contains(string(body), `"name":"search","kind"`) {
+		t.Fatalf("an unset kind was serialized: %s", body)
+	}
+}
+
+// TestValidateRefusesAnUnknownKind pins that the declaration is the contract:
+// an operation declaring a shape the protocol does not know is a composition
+// error, refused rather than guessed at dispatch.
+func TestValidateRefusesAnUnknownKind(t *testing.T) {
+	decl := service.Declaration{Name: "demo", Operations: []service.Operation{{
+		Name: "watch",
+		Kind: service.OpKind("chunks"),
+		Def:  tool.Def{Name: "demo_watch", InputSchema: schema(t, `{"type":"object"}`)},
+	}}}
+	if err := decl.Validate(); err == nil {
+		t.Fatal("Validate accepted an operation with an unknown kind")
+	}
+	// The two known kinds (and the empty default) are accepted.
+	for _, k := range []service.OpKind{"", service.OpKindResponse, service.OpKindStream} {
+		ok := service.Declaration{Name: "demo", Operations: []service.Operation{{
+			Name: "watch", Kind: k,
+			Def: tool.Def{Name: "demo_watch", InputSchema: schema(t, `{"type":"object"}`)},
+		}}}
+		if err := ok.Validate(); err != nil {
+			t.Fatalf("kind %q refused: %v", k, err)
+		}
+	}
+}
+
+// TestChunkAndEndFramesRoundTrip pins the two new frame types: they reuse the
+// existing frame fields — Re for the call/stream correlation, Result for the
+// chunk payload — so no new frame field and no second frame bound exist.
+func TestChunkAndEndFramesRoundTrip(t *testing.T) {
+	var buf bytes.Buffer
+	chunk := &service.Frame{Version: service.WireVersion, Type: service.FrameChunk, Re: "call-1", Result: "hello"}
+	end := &service.Frame{Version: service.WireVersion, Type: service.FrameEnd, Re: "call-1"}
+	for _, f := range []*service.Frame{chunk, end} {
+		if err := service.WriteFrame(&buf, f, 0); err != nil {
+			t.Fatalf("write %s: %v", f.Type, err)
+		}
+	}
+	for _, want := range []*service.Frame{chunk, end} {
+		got, err := service.ReadFrame(&buf, 0)
+		if err != nil {
+			t.Fatalf("read: %v", err)
+		}
+		if got.Type != want.Type || got.Re != want.Re || got.Result != want.Result {
+			t.Fatalf("round trip = %+v, want %+v", got, want)
+		}
+	}
+}
+
+// TestCodeForNotStreaming pins the refusal's machine-readable class, so a
+// consumer can tell "you called a stream op against a backend that cannot
+// stream" from any other refusal.
+func TestCodeForNotStreaming(t *testing.T) {
+	if got := service.CodeFor(service.ErrNotStreaming); got != service.CodeNotStreaming {
+		t.Fatalf("CodeFor(ErrNotStreaming) = %q, want %q", got, service.CodeNotStreaming)
+	}
+}

@@ -42,6 +42,31 @@ type Backend interface {
 	Call(ctx context.Context, caller principal.Ref, operation string, args map[string]any) (string, error)
 }
 
+// StreamSink receives one chunk of a declared stream operation's answer. It is
+// the ONLY path to a chunk frame: a backend calls it once per chunk, and the
+// call blocks on the transport's own flow control when the consumer is not
+// reading (ADR 0063 decision 2 — no credit or window frames exist). A sink
+// error (the stream is broken, or the chunk exceeds the frame bound) is
+// returned to the backend, which is expected to stop.
+type StreamSink func(chunk string) error
+
+// StreamBackend is a backend that can serve a declared STREAM operation (ADR
+// 0063 decision 1). It is OPTIONAL and SEPARATE from Backend rather than a
+// widening of it: an ordinary request/response backend keeps implementing
+// Backend alone, and a service that declares a stream operation but whose
+// backend does not implement StreamBackend is refused at dispatch with
+// ErrNotStreaming rather than silently answering nothing.
+//
+// Stream yields the subscription's chunks through sink and returns when the
+// subscription ends. An error means the stream was CUT — the server writes an
+// error frame and then an end frame (ADR 0063 decision 3: error-then-end), so
+// the consumer always sees a terminal frame and never mistakes a fault for a
+// clean finish. There is no resumption and no server-side subscription state:
+// a dropped stream ends the subscription, and a re-subscription is a new call.
+type StreamBackend interface {
+	Stream(ctx context.Context, caller principal.Ref, operation string, args map[string]any, sink StreamSink) error
+}
+
 // BackendFunc adapts a function to a Backend.
 type BackendFunc func(ctx context.Context, caller principal.Ref, operation string, args map[string]any) (string, error)
 
@@ -241,6 +266,16 @@ func (s *Server) handleCall(ctx context.Context, rw io.ReadWriter, negotiated in
 		return s.writeError(rw, call.ID, fmt.Errorf("%w: %q arguments: %v", service.ErrMalformedFrame, call.Operation, err))
 	}
 
+	// Dispatch on the DECLARED kind (ADR 0063 decision 1): the declaration is
+	// what decides whether a call is answered by one result frame or by a
+	// sequence of chunks. A non-streaming operation has no chunk path at all —
+	// handleStream is the only place a chunk frame is written, and it is
+	// reached only through a declared stream — so "a non-streaming operation
+	// cannot emit chunks" is structural, not a convention.
+	if op.Streams() {
+		return s.handleStream(ctx, rw, negotiated, call, caller)
+	}
+
 	result, err := s.backend.Call(ctx, caller, call.Operation, call.Args)
 	if err != nil {
 		// The backend's error is the service's decision (ADR 0032 d5): pass
@@ -252,6 +287,45 @@ func (s *Server) handleCall(ctx context.Context, rw io.ReadWriter, negotiated in
 		Type:    service.FrameResult,
 		Re:      call.ID,
 		Result:  result,
+	}, s.maxFrame)
+}
+
+// handleStream serves one call for a DECLARED stream operation (ADR 0063
+// decisions 1 and 3). It requires a StreamBackend; a backend that cannot
+// stream is refused with ErrNotStreaming rather than answered with a result
+// frame, and it writes one chunk frame per sink call followed by an end frame.
+// A backend error after chunks is written as an error frame and THEN an end
+// frame, so the consumer always sees a terminal frame and can tell a cut from
+// a clean end.
+//
+// The server keeps NO per-subscription state: nothing here survives the call,
+// so a dropped stream ends the subscription and a re-subscription is a new
+// call. Backpressure is the transport's own flow control — the sink writes
+// synchronously and blocks when the consumer is not reading (decision 2).
+func (s *Server) handleStream(ctx context.Context, rw io.ReadWriter, negotiated int, call *service.Call, caller principal.Ref) error {
+	streamer, ok := s.backend.(StreamBackend)
+	if !ok {
+		return s.writeError(rw, call.ID, fmt.Errorf("%w: %q", service.ErrNotStreaming, call.Operation))
+	}
+	sink := func(chunk string) error {
+		return service.WriteFrame(rw, &service.Frame{
+			Version: negotiated,
+			Type:    service.FrameChunk,
+			Re:      call.ID,
+			Result:  chunk,
+		}, s.maxFrame)
+	}
+	if err := streamer.Stream(ctx, caller, call.Operation, call.Args, sink); err != nil {
+		// A cut stream is SIGNALLED (decision 3): an error frame, then a
+		// terminal end frame. The end frame is written even when the error
+		// frame's own write failed, so the consumer is never left without a
+		// terminal frame when the stream is still writable.
+		_ = s.writeError(rw, call.ID, fmt.Errorf("%w: %v", service.ErrCallerRefused, err))
+	}
+	return service.WriteFrame(rw, &service.Frame{
+		Version: negotiated,
+		Type:    service.FrameEnd,
+		Re:      call.ID,
 	}, s.maxFrame)
 }
 

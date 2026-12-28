@@ -203,7 +203,11 @@ func (c *client) exchange(rw *idleStream, operation string, args map[string]any)
 
 // verifyServedDeclaration confirms the provider still serves the contract the
 // navi declared: the same service name and, for every declared operation, an
-// operation of the same name whose tool name and argument schema are unchanged.
+// operation of the same name whose tool name, declared KIND and argument schema
+// are unchanged. The kind is checked because it is what the welcome DECLARES
+// (ADR 0063 decision 1): a provider that quietly turned a request/response
+// operation into a stream (or back) has changed the contract, and the navi
+// learns it at Start rather than from a frame it did not expect.
 // A provider that has dropped or renamed an operation fails here, at Start,
 // rather than at the first call — and an operation the navi did NOT declare is
 // ignored: the handshake verifies, it never widens (ADR 0032 decision 8).
@@ -221,6 +225,10 @@ func verifyServedDeclaration(declared, served svc.Declaration) error {
 		if servedOp.Def.Name != op.Def.Name {
 			return fmt.Errorf("connector/service: %s: operation %q tool name changed: served %q, declared %q",
 				declared.ServiceName(), op.Name, servedOp.Def.Name, op.Def.Name)
+		}
+		if servedOp.Kind != op.Kind {
+			return fmt.Errorf("connector/service: %s: operation %q declared kind changed: served %q, declared %q",
+				declared.ServiceName(), op.Name, servedOp.Kind, op.Kind)
 		}
 		if string(servedOp.Def.InputSchema.Raw()) != string(op.Def.InputSchema.Raw()) {
 			return fmt.Errorf("connector/service: %s: operation %q argument schema changed since it was declared",

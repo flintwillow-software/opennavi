@@ -353,3 +353,164 @@ func TestStopRemovesTheHandler(t *testing.T) {
 		t.Fatal("a stopped adapter must accept no stream on the service protocol")
 	}
 }
+
+// ── declared streams over a real libp2p stream (ADR 0063) ────────────────
+
+// streamBackend is a Backend that also streams, so the same fixture serves
+// both shapes.
+type streamBackend struct {
+	*recordingBackend
+	chunks []string
+	cut    error
+}
+
+func (b *streamBackend) Stream(_ context.Context, _ principal.Ref, _ string, _ map[string]any, sink server.StreamSink) error {
+	for _, c := range b.chunks {
+		if err := sink(c); err != nil {
+			return err
+		}
+	}
+	return b.cut
+}
+
+// streamDeclaration declares one request/response operation and one stream.
+func streamDeclaration(t *testing.T) service.Declaration {
+	t.Helper()
+	schema, err := tool.ParseSchema([]byte(`{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}`))
+	if err != nil {
+		t.Fatalf("parse schema: %v", err)
+	}
+	op := func(name, toolName string, kind service.OpKind) service.Operation {
+		return service.Operation{Name: name, Kind: kind, Def: tool.Def{
+			Name: toolName, Description: "demo.", InputSchema: schema,
+			OutputFormat: "text", Access: tool.AccessReadOnly, Recovery: "none",
+		}}
+	}
+	return service.Declaration{
+		Name: "demo", Version: "1.2.3",
+		Operations: []service.Operation{
+			op("search", "demo_search", service.OpKindResponse),
+			op("watch", "demo_watch", service.OpKindStream),
+		},
+	}
+}
+
+// newStreamFixture stands up the adapter over a backend that serves both
+// shapes, on the stream declaration.
+func newStreamFixture(t *testing.T) (*fixture, *streamBackend) {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("keygen: %v", err)
+	}
+	ref, err := principal.New(principal.KindNavi, "caller")
+	if err != nil {
+		t.Fatalf("principal: %v", err)
+	}
+	be := &streamBackend{recordingBackend: &recordingBackend{}}
+	srv, err := server.New(server.Config{
+		Declaration: streamDeclaration(t),
+		Backend:     be,
+		Verify:      keyedVerifier(ref, pub),
+	})
+	if err != nil {
+		t.Fatalf("new server: %v", err)
+	}
+	h := testHost(t)
+	a, err := p2p.New(h, srv)
+	if err != nil {
+		t.Fatalf("new adapter: %v", err)
+	}
+	a.Start()
+	t.Cleanup(a.Stop)
+	return &fixture{adapter: a, host: h, ref: ref, priv: priv, backend: be.recordingBackend}, be
+}
+
+// TestStreamRoundTripsOverLibp2p pins that the declared stream rides the REAL
+// libp2p adapter unchanged: the welcome declares which operation streams, the
+// call is answered by chunk frames then a terminal end frame, and each chunk
+// is correlated to the call.
+func TestStreamRoundTripsOverLibp2p(t *testing.T) {
+	f, be := newStreamFixture(t)
+	be.chunks = []string{"one", "two"}
+	caller := testHost(t)
+	s := dial(t, caller, f.host)
+	defer s.Close()
+
+	if err := service.WriteFrame(s, &service.Frame{Version: service.WireVersion, Type: service.FrameHello}, 0); err != nil {
+		t.Fatalf("write hello: %v", err)
+	}
+	welcome, err := service.ReadFrame(s, 0)
+	if err != nil {
+		t.Fatalf("read welcome: %v", err)
+	}
+	watch, ok := welcome.Declaration.Operation("watch")
+	if !ok || !watch.Streams() {
+		t.Fatalf("welcome did not declare watch as a stream: %+v", welcome.Declaration.Operations)
+	}
+	search, _ := welcome.Declaration.Operation("search")
+	if search.Streams() {
+		t.Fatalf("welcome declared search as a stream: %+v", search)
+	}
+
+	call := f.signedCall(t, "watch", map[string]any{"q": "x"})
+	if err := service.WriteFrame(s, &service.Frame{Version: service.WireVersion, Type: service.FrameCall, Call: call}, 0); err != nil {
+		t.Fatalf("write call: %v", err)
+	}
+	for i, want := range []string{"one", "two"} {
+		frame, err := service.ReadFrame(s, 0)
+		if err != nil {
+			t.Fatalf("read chunk %d: %v", i, err)
+		}
+		if frame.Type != service.FrameChunk || frame.Result != want || frame.Re != call.ID {
+			t.Fatalf("chunk %d = %+v, want %q correlated to %q", i, frame, want, call.ID)
+		}
+	}
+	end, err := service.ReadFrame(s, 0)
+	if err != nil {
+		t.Fatalf("read end: %v", err)
+	}
+	if end.Type != service.FrameEnd || end.Re != call.ID {
+		t.Fatalf("terminal frame = %+v, want an end correlated to %q", end, call.ID)
+	}
+}
+
+// TestCutStreamIsSignalledOverLibp2p pins decision 3 across the adapter: a
+// stream the provider cuts is SIGNALLED — an error frame then a terminal end
+// frame — never left looking like a clean end.
+func TestCutStreamIsSignalledOverLibp2p(t *testing.T) {
+	f, be := newStreamFixture(t)
+	be.chunks = []string{"one"}
+	be.cut = errors.New("upstream gone")
+	caller := testHost(t)
+	s := dial(t, caller, f.host)
+	defer s.Close()
+
+	if err := service.WriteFrame(s, &service.Frame{Version: service.WireVersion, Type: service.FrameHello}, 0); err != nil {
+		t.Fatalf("write hello: %v", err)
+	}
+	if _, err := service.ReadFrame(s, 0); err != nil {
+		t.Fatalf("read welcome: %v", err)
+	}
+	call := f.signedCall(t, "watch", map[string]any{"q": "x"})
+	if err := service.WriteFrame(s, &service.Frame{Version: service.WireVersion, Type: service.FrameCall, Call: call}, 0); err != nil {
+		t.Fatalf("write call: %v", err)
+	}
+	if frame, err := service.ReadFrame(s, 0); err != nil || frame.Type != service.FrameChunk {
+		t.Fatalf("first frame = %+v (err %v), want a chunk", frame, err)
+	}
+	errFrame, err := service.ReadFrame(s, 0)
+	if err != nil {
+		t.Fatalf("read error frame: %v", err)
+	}
+	if errFrame.Type != service.FrameError || !strings.Contains(errFrame.Error, "upstream gone") {
+		t.Fatalf("cut was not signalled: %+v", errFrame)
+	}
+	end, err := service.ReadFrame(s, 0)
+	if err != nil {
+		t.Fatalf("read end: %v", err)
+	}
+	if end.Type != service.FrameEnd {
+		t.Fatalf("terminal frame = %q, want an end after the error", end.Type)
+	}
+}

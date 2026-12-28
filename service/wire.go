@@ -39,6 +39,17 @@ const (
 	FrameResult FrameType = "result"
 	// FrameError carries a refusal. Either side may send it.
 	FrameError FrameType = "error"
+	// FrameChunk carries one chunk of a declared stream operation's answer
+	// (ADR 0063 decision 1). It reuses Re as the call/stream correlation field
+	// (the call id the chunk belongs to, exactly as a result frame does) and
+	// Result as the chunk payload — no new frame fields, so a chunk is bounded
+	// by the same frame bound as any other frame.
+	FrameChunk FrameType = "chunk"
+	// FrameEnd terminates a declared stream operation's answer (ADR 0063
+	// decision 3). A clean end is this EXPLICIT frame, so a consumer can tell
+	// "the provider finished the subscription" from "the transport dropped":
+	// the frame that never arrives is the signal, not an ambiguous EOF.
+	FrameEnd FrameType = "end"
 )
 
 // Errors reported by this package. Callers test with errors.Is.
@@ -65,6 +76,11 @@ var (
 	// supplies no policy (ADR 0032 decision 5); this is how a service's own
 	// gate reports its own refusal.
 	ErrCallerRefused = errors.New("service: caller refused by the service")
+	// ErrNotStreaming is a stream frame where none may appear, or a call for a
+	// declared stream operation the backend cannot stream (ADR 0063 decision
+	// 1). It makes "a non-streaming operation cannot emit chunks" a refusal a
+	// caller can test with errors.Is rather than a convention.
+	ErrNotStreaming = errors.New("service: operation is not a stream")
 )
 
 // Frame is one wire frame. The zero fields of a frame's type are unused; the
@@ -84,13 +100,14 @@ type Frame struct {
 	// Re names the call id a result or error frame answers, so a client can
 	// match an answer to its call. Empty when the frame answers no call.
 	Re string `json:"re,omitempty"`
-	// Result is set on a result frame: the operation's rendered result.
+	// Result is set on a result frame: the operation's rendered result. On a
+	// chunk frame it carries the chunk payload (ADR 0063 decision 1).
 	Result string `json:"result,omitempty"`
 	// Error is set on an error frame: a human-readable refusal.
 	Error string `json:"error,omitempty"`
 	// Code is the machine-readable refusal class on an error frame
 	// ("version", "unknown_operation", "unverified", "expired", "refused",
-	// "malformed", "too_large", "internal").
+	// "malformed", "too_large", "not_streaming", "internal").
 	Code string `json:"code,omitempty"`
 }
 
@@ -103,6 +120,7 @@ const (
 	CodeRefused          = "refused"
 	CodeMalformed        = "malformed"
 	CodeTooLarge         = "too_large"
+	CodeNotStreaming     = "not_streaming"
 	CodeInternal         = "internal"
 )
 
@@ -123,6 +141,8 @@ func CodeFor(err error) string {
 		return CodeMalformed
 	case errors.Is(err, ErrFrameTooLarge):
 		return CodeTooLarge
+	case errors.Is(err, ErrNotStreaming):
+		return CodeNotStreaming
 	default:
 		return CodeInternal
 	}
