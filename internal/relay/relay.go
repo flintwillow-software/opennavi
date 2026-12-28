@@ -19,6 +19,14 @@
 //     peer; the peer fetches and acknowledges on reconnect. The relay sees
 //     ciphertext and routing metadata only.
 //
+//   - Service rendezvous (/navi/service/1, ADR 0061): a provider PUSHES a
+//     signed service record — the same opaque blob discipline as presence,
+//     indexed by the service name and the scope list the publisher declares
+//     in the clear BESIDE the blob. A querier asks for a scope and a name and
+//     receives the stored blobs back. The relay never parses the record: it
+//     holds a label, not a rule, and verifying a provider is the querier's job
+//     against keys it already pins.
+//
 // State is deliberately ephemeral: a restart loses warmth (registrations,
 // undelivered mail) but never correctness — a cold boot re-registers and
 // re-asks (ADR 0042, "The relay is disposable").
@@ -28,6 +36,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"time"
 
@@ -38,6 +47,8 @@ import (
 
 	libp2pquic "github.com/libp2p/go-libp2p/p2p/transport/quic"
 	"github.com/libp2p/go-libp2p/p2p/transport/tcp"
+
+	"github.com/flintwillow-software/opennavi/service/rendezvous"
 )
 
 // Protocol identifiers. A peer speaks exactly these; a bump is a new
@@ -47,6 +58,12 @@ const (
 	ProtocolPresence = "/navi/presence/1"
 	// ProtocolMailbox is the store-and-forward mailbox protocol.
 	ProtocolMailbox = "/navi/mailbox/1"
+	// ProtocolService is the service-rendezvous protocol (register + query,
+	// ADR 0061 decision 1). It takes the RELAY's namespace, not
+	// /opennavi/service/…: that prefix is the provider<->consumer protocol
+	// (ADR 0032 decision 1), and a second ID under it would read as the same
+	// protocol at another version.
+	ProtocolService = rendezvous.ProtocolID
 )
 
 // Limits bound what a relay will hold, so a misbehaving peer cannot make the
@@ -64,6 +81,10 @@ const (
 	MinAssertionTTL = time.Minute
 	// MaxAssertionTTL is the longest TTL a registration may carry.
 	MaxAssertionTTL = 24 * time.Hour
+	// MaxServiceRecords bounds how many service registrations a relay holds. It
+	// is the per-relay cap on an answer, mirroring MaxMailboxMessages: a relay
+	// can refuse rather than grow without bound (ADR 0042 decision 9).
+	MaxServiceRecords = 1024
 )
 
 // Frame prefixes: one byte per verb, then length-prefixed frames.
@@ -88,15 +109,17 @@ func WithNow(now func() time.Time) Option {
 }
 
 // Relay is the relay role's server half: an authenticated libp2p host that
-// answers presence queries and holds a mailbox. It authorizes nothing.
+// answers presence queries, holds a mailbox, and holds service registrations.
+// It authorizes nothing.
 type Relay struct {
 	opts []libp2p.Option
 
-	mu     sync.Mutex
-	seen   map[string]record   // PeerID string -> latest assertion
-	scopes map[string][]string // PeerID string -> the scopes its assertion declares
-	mail   map[string][]mailboxEntry
-	now    func() time.Time
+	mu       sync.Mutex
+	seen     map[string]record         // PeerID string -> latest assertion
+	scopes   map[string][]string       // PeerID string -> the scopes its assertion declares
+	mail     map[string][]mailboxEntry // PeerID string -> held mail
+	services map[string]serviceEntry   // PeerID string -> latest service registration
+	now      func() time.Time
 
 	h host.Host
 }
@@ -104,6 +127,17 @@ type Relay struct {
 type record struct {
 	assertion []byte
 	expires   time.Time
+}
+
+// serviceEntry is one stored service registration: the OPAQUE signed blob the
+// publisher made, plus the labels it declared in the clear BESIDE the blob —
+// the service name, the scope list, and an expiry. The relay indexes by those
+// labels and never parses the record (ADR 0061 decision 3).
+type serviceEntry struct {
+	record  []byte
+	name    string
+	scopes  []string
+	expires time.Time
 }
 
 type mailboxEntry struct {
@@ -121,10 +155,11 @@ type mailboxEntry struct {
 // hop. opts adjusts relay behavior (the injected clock).
 func New(libp2pOpts []libp2p.Option, opts ...Option) (*Relay, error) {
 	r := &Relay{
-		seen:   map[string]record{},
-		scopes: map[string][]string{},
-		mail:   map[string][]mailboxEntry{},
-		now:    time.Now,
+		seen:     map[string]record{},
+		scopes:   map[string][]string{},
+		mail:     map[string][]mailboxEntry{},
+		services: map[string]serviceEntry{},
+		now:      time.Now,
 	}
 	for _, o := range opts {
 		if o != nil {
@@ -147,11 +182,12 @@ func New(libp2pOpts []libp2p.Option, opts ...Option) (*Relay, error) {
 // Host reports the relay's libp2p host (its PeerID and addresses).
 func (r *Relay) Host() host.Host { return r.h }
 
-// Start serves the presence and mailbox protocols until the host closes
-// (Stop, or the process's own context).
+// Start serves the presence, mailbox, and service-rendezvous protocols until
+// the host closes (Stop, or the process's own context).
 func (r *Relay) Start() {
 	r.h.SetStreamHandler(ProtocolPresence, func(s network.Stream) { r.servePresence(s) })
 	r.h.SetStreamHandler(ProtocolMailbox, func(s network.Stream) { r.serveMailbox(s) })
+	r.h.SetStreamHandler(ProtocolService, func(s network.Stream) { r.serveService(s) })
 }
 
 // Stop stops the relay and discards its ephemeral state.
@@ -402,6 +438,111 @@ func decodeMailboxEntry(entry []byte) (id string, blob []byte, expires time.Time
 	expires = time.Unix(int64(binary.BigEndian.Uint64(entry[2+idLen:2+idLen+8])), 0).UTC()
 	blob = entry[2+idLen+8:]
 	return id, blob, expires, nil
+}
+
+// ── service rendezvous (ADR 0061 decisions 1, 3, 5) ─────────────────────
+
+// serveService answers one rendezvous stream. The wire is a one-byte verb
+// followed by length-prefixed frames — the codec is service/rendezvous, the
+// same bytes a provider SDK and a navi client speak:
+//
+//	register: 0x01 <u16 scopeCount>{<scope>} <u32 ttlSecs> <name> <record>
+//	          → submit ack: one frame, [0x01] = stored, [0x00] = refused
+//	query:    0x02 <scope> <name>
+//	          → each matching record as one frame, then an empty frame (end)
+//
+// A registration is stored under the CALLER's PeerID with the TTL the frame
+// declares, indexed by the service name and the scope list the publisher
+// declared in the clear beside the blob. The relay NEVER parses the record: it
+// holds a label, not a rule (ADR 0042 decision 6, ADR 0061 decision 3). A query
+// answers with the unexpired blobs whose declared labels match; verifying them
+// is the querier's job, against keys it already pins.
+//
+// A registration the relay cannot hold — an oversize record, a TTL outside the
+// bounds, more scopes than allowed — is answered with a refusal ack and the
+// stream closed, because the frame is unreadable at that point and the stream
+// is desynchronized. A refusal a publisher can act on beats a dropped
+// connection it cannot see.
+func (r *Relay) serveService(s network.Stream) {
+	defer s.Close()
+	who := s.Conn().RemotePeer().String()
+
+	verb := make([]byte, 1)
+	for {
+		if _, err := io.ReadFull(s, verb); err != nil {
+			return
+		}
+		switch verb[0] {
+		case rendezvous.VerbRegister:
+			reg, err := rendezvous.ReadRegisterBody(s)
+			if err != nil {
+				_ = rendezvous.WriteAck(s, false)
+				return
+			}
+			r.mu.Lock()
+			_, known := r.services[who]
+			if !known && len(r.services) >= MaxServiceRecords {
+				r.mu.Unlock()
+				_ = rendezvous.WriteAck(s, false)
+				return
+			}
+			r.services[who] = serviceEntry{
+				record:  append([]byte(nil), reg.Record...),
+				name:    strings.TrimSpace(reg.Name),
+				scopes:  append([]string(nil), reg.Scopes...),
+				expires: r.now().Add(reg.TTL),
+			}
+			r.mu.Unlock()
+			// Submit ack: the push is synchronous, so the publisher knows at
+			// once whether it is listed.
+			_ = rendezvous.WriteAck(s, true)
+		case rendezvous.VerbQuery:
+			scope, name, err := rendezvous.ReadQueryBody(s)
+			if err != nil {
+				return
+			}
+			for _, blob := range r.servicesFor(scope, name) {
+				if err := rendezvous.WriteFrame(s, blob); err != nil {
+					return
+				}
+			}
+			if err := rendezvous.WriteEnd(s); err != nil { // end marker
+				return
+			}
+		default:
+			return
+		}
+	}
+}
+
+// servicesFor returns the unexpired records whose publisher-declared labels
+// match. An empty name matches every name in the scope; an empty scope matches
+// everything the relay holds. A record registered to no scope is listed to
+// nobody — the publisher's own discoverability decision (ADR 0042 decision 6).
+//
+// The blobs come back byte for byte as they were stored: the relay never
+// re-signs, edits, or interprets a record, so what a querier verifies is what
+// the publisher signed (ADR 0061 decision 3).
+func (r *Relay) servicesFor(scope, name string) [][]byte {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := r.now()
+	want := strings.TrimSpace(name)
+	out := [][]byte{}
+	for id, entry := range r.services {
+		if now.After(entry.expires) {
+			delete(r.services, id)
+			continue
+		}
+		if want != "" && entry.name != want {
+			continue
+		}
+		if !scopeAnswers(entry.scopes, scope) {
+			continue
+		}
+		out = append(out, entry.record)
+	}
+	return out
 }
 
 // ── frame helpers ───────────────────────────────────────────────────────

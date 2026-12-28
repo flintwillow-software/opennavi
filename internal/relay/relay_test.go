@@ -12,6 +12,8 @@ import (
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/protocol"
+
+	"github.com/flintwillow-software/opennavi/service/rendezvous"
 	"github.com/multiformats/go-multiaddr"
 
 	libp2pquic "github.com/libp2p/go-libp2p/p2p/transport/quic"
@@ -373,4 +375,277 @@ func init() {
 	// The relay acks each assert and each deliver with a one-byte submit
 	// ack; the tests' client reads it after every push/put so the next
 	// operation on the same or another stream sees committed state.
+}
+
+// ── service rendezvous (ADR 0061) ────────────────────────────────────────
+
+// The relay's half of the rendezvous contract: a registration is stored under
+// the connecting peer with the labels the publisher declared, a scoped query
+// answers with the blob BYTE-IDENTICAL (the relay never parses or edits it), a
+// name/scope mismatch answers nothing, TTL expiry removes it, and a frame the
+// relay cannot hold is refused rather than dropped silently.
+
+// register pushes one registration on a fresh stream and returns the relay's
+// submit ack.
+func register(t *testing.T, h host.Host, relayAddr string, reg rendezvous.Registration) bool {
+	t.Helper()
+	s := dial(t, h, relayAddr, ProtocolService)
+	if err := rendezvous.WriteRegister(s, reg); err != nil {
+		t.Fatalf("write register: %v", err)
+	}
+	stored, err := rendezvous.ReadAck(s)
+	if err != nil {
+		t.Fatalf("read ack: %v", err)
+	}
+	return stored
+}
+
+// query asks the relay for a scope and a name and returns the raw answer.
+func query(t *testing.T, h host.Host, relayAddr, scope, name string) [][]byte {
+	t.Helper()
+	s := dial(t, h, relayAddr, ProtocolService)
+	if err := rendezvous.WriteQuery(s, scope, name); err != nil {
+		t.Fatalf("write query: %v", err)
+	}
+	blobs, err := rendezvous.ReadRecords(s)
+	if err != nil {
+		t.Fatalf("read records: %v", err)
+	}
+	return blobs
+}
+
+func TestServiceRegisterAndQueryReturnsTheBlobUnmodified(t *testing.T) {
+	_, relayAddr := testRelay(t)
+	publisher := testHost(t)
+
+	// The blob is deliberately NOT valid JSON and NOT a real record: the relay
+	// must pass it through without ever looking at it (ADR 0061 decision 3).
+	blob := []byte("\x00\x01opaque signed bytes the relay never parses\xff")
+	reg := rendezvous.Registration{
+		Name:   "demo",
+		Scopes: []string{"team/alpha"},
+		TTL:    time.Hour,
+		Record: blob,
+	}
+	if !register(t, publisher, relayAddr, reg) {
+		t.Fatal("the relay refused a legal registration")
+	}
+
+	got := query(t, publisher, relayAddr, "team/alpha", "demo")
+	if len(got) != 1 {
+		t.Fatalf("query answered %d records, want 1", len(got))
+	}
+	if !bytes.Equal(got[0], blob) {
+		t.Fatalf("the relay modified the blob:\n got %q\nwant %q", got[0], blob)
+	}
+
+	// An empty name means every name in the scope; an empty scope means
+	// everything the relay holds.
+	if all := query(t, publisher, relayAddr, "team/alpha", ""); len(all) != 1 {
+		t.Fatalf("empty name answered %d records, want 1", len(all))
+	}
+	if all := query(t, publisher, relayAddr, "", ""); len(all) != 1 {
+		t.Fatalf("empty scope answered %d records, want 1", len(all))
+	}
+}
+
+func TestServiceQueryFiltersByScopeAndName(t *testing.T) {
+	_, relayAddr := testRelay(t)
+	// One publisher per record: the store is keyed by the connecting PeerID,
+	// so a second registration from the same host replaces the first (the
+	// "latest registration wins" of a presence-style push).
+	alpha := testHost(t)
+	beta := testHost(t)
+
+	if !register(t, alpha, relayAddr, rendezvous.Registration{
+		Name: "demo", Scopes: []string{"team/alpha"}, TTL: time.Hour, Record: []byte("demo-in-alpha"),
+	}) {
+		t.Fatal("registration refused")
+	}
+	if !register(t, beta, relayAddr, rendezvous.Registration{
+		Name: "other", Scopes: []string{"team/beta"}, TTL: time.Hour, Record: []byte("other-in-beta"),
+	}) {
+		t.Fatal("registration refused")
+	}
+
+	// A different scope answers nothing: the scope a publisher chose IS its
+	// discoverability decision.
+	if got := query(t, alpha, relayAddr, "team/gamma", ""); len(got) != 0 {
+		t.Fatalf("a scope nobody published to answered %d records", len(got))
+	}
+	// A different name answers nothing.
+	if got := query(t, alpha, relayAddr, "team/alpha", "other"); len(got) != 0 {
+		t.Fatalf("a name not in the scope answered %d records", len(got))
+	}
+	// The right pair answers exactly the one record.
+	got := query(t, alpha, relayAddr, "team/alpha", "demo")
+	if len(got) != 1 || string(got[0]) != "demo-in-alpha" {
+		t.Fatalf("wrong answer: %q", got)
+	}
+	// The other publisher's record is answerable in its own scope.
+	other := query(t, alpha, relayAddr, "team/beta", "other")
+	if len(other) != 1 || string(other[0]) != "other-in-beta" {
+		t.Fatalf("wrong answer for beta: %q", other)
+	}
+}
+
+func TestServiceReRegisterReplacesTheLatestUnderOnePeer(t *testing.T) {
+	_, relayAddr := testRelay(t)
+	publisher := testHost(t)
+
+	if !register(t, publisher, relayAddr, rendezvous.Registration{
+		Name: "demo", Scopes: []string{"team/alpha"}, TTL: time.Hour, Record: []byte("first"),
+	}) {
+		t.Fatal("registration refused")
+	}
+	// The same peer re-registers: the newest push wins, exactly as presence's
+	// assertion is replaced (a refresh is not a second listing).
+	if !register(t, publisher, relayAddr, rendezvous.Registration{
+		Name: "demo", Scopes: []string{"team/alpha"}, TTL: time.Hour, Record: []byte("second"),
+	}) {
+		t.Fatal("registration refused")
+	}
+	got := query(t, publisher, relayAddr, "team/alpha", "demo")
+	if len(got) != 1 || string(got[0]) != "second" {
+		t.Fatalf("re-registration did not replace: %q", got)
+	}
+}
+func TestServiceRegisteredToNoScopeIsListedToNobody(t *testing.T) {
+	_, relayAddr := testRelay(t)
+	publisher := testHost(t)
+
+	if !register(t, publisher, relayAddr, rendezvous.Registration{
+		Name: "demo", TTL: time.Hour, Record: []byte("unlisted"),
+	}) {
+		t.Fatal("registration refused")
+	}
+	// A record registered to no scope is listed to nobody (ADR 0042 d6), but
+	// the relay still holds it: an everything-query finds it, because the
+	// relay is answering what it holds, not deciding who may see it.
+	if got := query(t, publisher, relayAddr, "team/alpha", ""); len(got) != 0 {
+		t.Fatalf("an unscoped record answered a scoped query: %q", got)
+	}
+	if got := query(t, publisher, relayAddr, "", ""); len(got) != 1 {
+		t.Fatalf("an everything-query answered %d records, want 1", len(got))
+	}
+}
+
+func TestServiceTTLExpiryRemovesTheRecord(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	_, relayAddr := testRelay(t, WithNow(func() time.Time { return now }))
+	publisher := testHost(t)
+
+	if !register(t, publisher, relayAddr, rendezvous.Registration{
+		Name: "demo", Scopes: []string{"team/alpha"}, TTL: time.Minute, Record: []byte("record"),
+	}) {
+		t.Fatal("registration refused")
+	}
+	if got := query(t, publisher, relayAddr, "team/alpha", ""); len(got) != 1 {
+		t.Fatalf("before expiry: %d records", len(got))
+	}
+
+	now = now.Add(2 * time.Minute)
+	if got := query(t, publisher, relayAddr, "team/alpha", ""); len(got) != 0 {
+		t.Fatalf("an expired registration was still answerable: %q", got)
+	}
+}
+
+func TestServiceRegistrationIsStoredUnderTheConnectingPeer(t *testing.T) {
+	_, relayAddr := testRelay(t)
+	first := testHost(t)
+	second := testHost(t)
+
+	if !register(t, first, relayAddr, rendezvous.Registration{
+		Name: "demo", Scopes: []string{"team/alpha"}, TTL: time.Hour, Record: []byte("first"),
+	}) {
+		t.Fatal("registration refused")
+	}
+	// A second publisher registering the SAME name and scope does not displace
+	// the first: the store is keyed by the connecting PeerID, so two providers
+	// of one name coexist and the querier verifies each against its own pin.
+	if !register(t, second, relayAddr, rendezvous.Registration{
+		Name: "demo", Scopes: []string{"team/alpha"}, TTL: time.Hour, Record: []byte("second"),
+	}) {
+		t.Fatal("registration refused")
+	}
+	got := query(t, first, relayAddr, "team/alpha", "demo")
+	if len(got) != 2 {
+		t.Fatalf("two publishers answered %d records, want 2", len(got))
+	}
+	seen := map[string]bool{}
+	for _, blob := range got {
+		seen[string(blob)] = true
+	}
+	if !seen["first"] || !seen["second"] {
+		t.Fatalf("both registrations should be answerable: %q", got)
+	}
+}
+
+func TestServiceRefusesWhatItCannotHold(t *testing.T) {
+	_, relayAddr := testRelay(t)
+	publisher := testHost(t)
+
+	// A TTL below the minimum, a TTL above the maximum, and an oversize record
+	// are all refused with an ack rather than silently dropped — the publisher
+	// learns what to fix.
+	cases := map[string]rendezvous.Registration{
+		"ttl too short": {Name: "demo", TTL: time.Second, Record: []byte("record")},
+		"ttl too long":  {Name: "demo", TTL: 48 * time.Hour, Record: []byte("record")},
+		"record too big": {Name: "demo", TTL: time.Hour,
+			Record: make([]byte, rendezvous.MaxRecordSize+1)},
+		"too many scopes": {Name: "demo", TTL: time.Hour, Record: []byte("record"),
+			Scopes: make([]string, rendezvous.MaxScopes+1)},
+	}
+	for name, reg := range cases {
+		// The client refuses these before they reach the wire (it validates
+		// too); the relay's own refusal is exercised below.
+		if err := reg.Validate(); err == nil {
+			t.Fatalf("%s: the client should refuse this registration", name)
+		}
+	}
+
+	// The relay's own refusal, on a hand-written frame the client would not
+	// send: a valid frame shape carrying an oversize record.
+	s := dial(t, publisher, relayAddr, ProtocolService)
+	raw := new(bytes.Buffer)
+	raw.Write([]byte{rendezvous.VerbRegister})
+	if err := rendezvous.WriteStringList(raw, []string{"team/alpha"}); err != nil {
+		t.Fatalf("scopes: %v", err)
+	}
+	raw.Write([]byte{0x00, 0x00, 0x0e, 0x10}) // 1h TTL
+	if err := rendezvous.WriteString(raw, "demo"); err != nil {
+		t.Fatalf("name: %v", err)
+	}
+	var head [4]byte
+	binary.BigEndian.PutUint32(head[:], uint32(rendezvous.MaxRecordSize+1))
+	raw.Write(head[:])
+	raw.Write(make([]byte, rendezvous.MaxRecordSize+1))
+	if _, err := s.Write(raw.Bytes()); err != nil {
+		t.Fatalf("write oversize register: %v", err)
+	}
+	stored, err := rendezvous.ReadAck(s)
+	if err != nil {
+		t.Fatalf("read ack: %v", err)
+	}
+	if stored {
+		t.Fatal("the relay stored an oversize registration")
+	}
+	if got := query(t, publisher, relayAddr, "team/alpha", ""); len(got) != 0 {
+		t.Fatalf("a refused registration was stored: %q", got)
+	}
+}
+
+func TestServiceGarbageVerbClosesTheStream(t *testing.T) {
+	_, relayAddr := testRelay(t)
+	publisher := testHost(t)
+
+	// An unknown verb ends the stream rather than being guessed at.
+	s := dial(t, publisher, relayAddr, ProtocolService)
+	if _, err := s.Write([]byte{0x7f}); err != nil {
+		t.Fatalf("verb: %v", err)
+	}
+	buf := make([]byte, 1)
+	if _, err := s.Read(buf); err == nil {
+		t.Fatal("the relay answered an unknown verb")
+	}
 }
