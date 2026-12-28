@@ -296,9 +296,11 @@ statement language and bounded by the compiled capability surface.
 
 ## Open questions
 
-1. **Condition vocabulary** — which `RequestContext` facts are usable
-   (principal claims, input channel, transport), and whether time is a
-   condition. The minimal set is claims + channel + transport; time can wait.
+1. **Condition vocabulary** — the AND/OR grouping form is settled (bare map is
+   AND, list value is OR, `all:` / `any:` lists). What is still open is *which*
+   `RequestContext` facts are usable: principal claims, input channel,
+   transport — and whether time is a condition. The minimal set is claims +
+   channel + transport; time can wait.
 2. **Connector→tool grouping** — `navi/<navi>/connectors/discord/tools/*`
    needs a declared mapping from connector to its tools. Today a connector
    hands its tools to the navi with namespaced names (`discord_send`) but no
