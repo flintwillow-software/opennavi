@@ -91,6 +91,8 @@ func (m *tuiModel) goTab(i int) {
 	// Leaving a pushed screen: clear the transient state the tabs do not own.
 	m.menuOpen = false
 	m.actionMenu = nil
+	m.pendingConfirm = nil
+	m.confirmID = ""
 	m.helpOpen = false
 	m.filtering = false
 	m.detail = nil
@@ -210,6 +212,12 @@ func (m *tuiModel) tabKey(k tea.KeyMsg) bool {
 	// the tab bar is unreachable from `current`, which is where a reader spends
 	// most of their time.
 	if m.mode == ModeInput {
+		return false
+	}
+	// A confirmation is a modal decision: the digits are not tabs while it is
+	// up (the overlay answers y/n), so a stray `4` cannot silently dismiss it
+	// and land on the queue with the action dropped.
+	if m.pendingConfirm != nil {
 		return false
 	}
 	if len(k.Runes) != 1 {
@@ -408,12 +416,10 @@ func (m *tuiModel) bodyCurrent(f frame) []string {
 	// frame is borderless now, so a screen with no left pad would start text at
 	// the terminal's first column while the tab bar and footer start at the
 	// second — the misalignment is what made the old layout read as stray text.
-	m.chat.setSize(f.innerWidth(), f.bodyHeight())
-	out := make([]string, 0, f.bodyHeight())
-	for _, l := range m.chat.view(m.theme) {
-		out = append(out, " "+truncate(l, f.innerWidth(), "…"))
-	}
-	return out
+	//
+	// `current` is a thought's conversation PLUS its declared detail fields
+	// (ADR 0038 decision 5, NAVI-591): the same chat component, one pane wider.
+	return m.conversationBody(f, m.currentID)
 }
 
 // currentStatusLine is the footer's status text for the `current` tab: the

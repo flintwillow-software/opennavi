@@ -1,18 +1,18 @@
  home [1] │ navis [2] │ chats [3] │ queue [4] │ settings [5]                                                            
  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── 
  chat · t-run                                                                                                           
-▌ you                                                                                                                   
-▌ summarise the release notes                                                                                           
-                                                                                                                        
-▌ thinking                                                                                                              
-▌ the user wants the highlights, not every commit                                                                       
-                                                                                                                        
-▌ assistant                                                                                                             
-▌ Here are the highlights:                                                                                              
-▌ 1. terminal sizing                                                                                                    
-▌ 2. rune-correct columns                                                                                               
-                                                                                                                        
-▌ tool                                                                                                                  
+▌ you                                                                         summarise the release notes               
+▌ summarise the release notes                                                 Core                                      
+                                                                                Prompt: summarise the release notes     
+▌ thinking                                                                    State                                     
+▌ the user wants the highlights, not every commit                               Status: pending                         
+                                                                                Priority: 2                             
+▌ assistant                                                                   Run                                       
+▌ Here are the highlights:                                                      Foreground: false                       
+▌ 1. terminal sizing                                                            Verification: false                     
+▌ 2. rune-correct columns                                                     Timestamps                                
+                                                                                Updated at: YYYY-MM-DD        
+▌ tool                                                                          actions: Pause Stop Bump                
 ▌ ⚙ note_write · wrote summary  (enter to expand)                                                                       
                                                                                                                         
 ▌ turn_end                                                                                                              

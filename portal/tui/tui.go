@@ -391,6 +391,22 @@ type tuiModel struct {
 	actionMenu []view.Action
 	// menuOpen is true while the action menu is showing.
 	menuOpen bool
+	// pendingConfirm holds the declared action waiting for the operator's
+	// yes/no, and confirmName the object it acts on. A descriptor that sets
+	// Confirm: true dispatches ONLY through this overlay (ADR 0038 decision 8,
+	// NAVI-591): the keystroke that chose the action opens the overlay, and
+	// the action fires on an explicit `y`. Every path — the leader menu and
+	// the plain action letters — goes through dispatchDeclared, so there is
+	// no way to reach the write without the confirmation it declared.
+	pendingConfirm *view.Action
+	confirmID      string
+	// board and graph are the focused type's PRIMARY view when it is a board
+	// or a graph (view.Primary): objects grouped by a declared board hint, or
+	// wired by the type's declared relations. Both come from the view toolkit
+	// — nothing here is per-type (ADR 0017, ADR 0038 decision 2) — and both
+	// are rebuilt on every list refresh alongside the list.
+	board view.Board
+	graph view.Graph
 	// chat is the shared conversation component (NAVI-589, ADR 0038
 	// decision 5): home's running thought and a thought opened from the queue
 	// render through this one implementation, which owns the turns, the
@@ -573,6 +589,11 @@ func (m *tuiModel) refreshList() {
 	objs = m.applyClientFilters(objs)
 	objs = sortRows(objs, m.sortBy, m.statusOf)
 	m.list = view.ListOf(t, objs, next)
+	// The primary view's own resolution (NAVI-591): a type that declares a
+	// board or a graph renders as one, so the toolkit's grouping and edges are
+	// resolved alongside the list rather than on the render path.
+	m.board = boardOf(t, objs)
+	m.graph = graphOf(t, objs)
 	m.items = make(map[string]object.Object, len(objs))
 	for _, o := range objs {
 		m.items[o.ID] = o
@@ -1315,6 +1336,16 @@ func (m *tuiModel) typeByName(name string) (object.Type, bool) {
 
 // key handles a key press; returns true when the user quits.
 func (m *tuiModel) key(k tea.KeyMsg) bool {
+	// The confirmation overlay (ADR 0038 decision 8) owns the keyboard while it
+	// is up: an explicit `y` confirms, anything else cancels. It is checked
+	// FIRST — before help, the tab bar, and the input — so while a declared
+	// `Confirm: true` action is being asked about, no other key can hide the
+	// question (a `?` behind which `y` would still fire) or reach the action
+	// another way. ctrl+c still quits: there is always a way out.
+	if m.pendingConfirm != nil {
+		return m.confirmKey(k)
+	}
+
 	// The help overlay owns the keyboard while it is open: any key closes it
 	// (a reader who opened it wants to get back, not to navigate from it).
 	// `q` and ctrl+c still quit, so there is always a way out.
@@ -1578,10 +1609,19 @@ func (m *tuiModel) actionKey(k tea.KeyMsg) bool {
 	return false
 }
 
-// actOnFocused dispatches a zero-argument declared action on the focused
-// object, or says why it did not. The status line carries the reason — an
-// inert key with no explanation is the defect this replaces, and the check
-// mirrors the menu's guard so the two agree about what applies.
+// actOnFocused dispatches a zero-argument action on the focused object, or
+// says why it did not. The status line carries the reason — an inert key with
+// no explanation is the defect this replaces, and the check mirrors the menu's
+// guard so the two agree about what applies.
+//
+// It resolves the action through the focused type's DECLARED actions and hands
+// it to dispatchDeclared, so the plain letters are the same descriptor-driven
+// path as the leader menu — including the `Confirm` guard (ADR 0038 decision
+// 8). A verb the descriptor carries dispatches with its declared Confirm flag
+// and args. A verb the descriptor does not carry is still sent (the surface is
+// the authority on what it accepts, and refuses with an error that lands in
+// the status line), but its Confirm flag is false: a descriptor that did not
+// declare a confirmation has not asked for one.
 func (m *tuiModel) actOnFocused(action string) {
 	id, ok := m.focused()
 	if !ok {
@@ -1592,7 +1632,16 @@ func (m *tuiModel) actOnFocused(action string) {
 		m.status = action + " does not apply to " + id + " (" + m.statusOf(id) + ")"
 		return
 	}
-	m.doAction(action, id, 0)
+	a := view.Action{Name: action, Label: action}
+	if t, ok := m.currentType(); ok {
+		for _, declared := range view.Actions(t) {
+			if declared.Name == action {
+				a = declared
+				break
+			}
+		}
+	}
+	m.dispatchDeclared(id, a)
 }
 
 // conversationKey handles a key on a screen with the persistent input (home,
@@ -1741,6 +1790,8 @@ func (m *tuiModel) goHome() {
 	m.detail = nil
 	m.menuOpen = false
 	m.actionMenu = nil
+	m.pendingConfirm = nil
+	m.confirmID = ""
 	m.inputFocused = true
 	// Re-derive the tracked thought: the queue may have moved while the list
 	// was open.
@@ -1905,16 +1956,80 @@ func actionApplies(action, status string) bool {
 	return true
 }
 
-// dispatchDeclared runs a declared action from the menu, supplying the args
-// the descriptor carries for it (the bump priority is special-cased because
-// the argument is a delta the descriptor cannot express).
+// dispatchDeclared is the ONE path a declared action takes to the write
+// surface, and the one place `Confirm` is enforced (ADR 0038 decision 8,
+// NAVI-591). A descriptor that sets `Confirm: true` does not act on the
+// keystroke that picked it: the action is held in `pendingConfirm` and the
+// overlay asks. A descriptor that does not set it dispatches immediately.
+//
+// Both the leader menu and the plain action letters come through here, so a
+// declaration cannot be bypassed by reaching the same verb another way.
 func (m *tuiModel) dispatchDeclared(id string, a view.Action) {
+	if a.Confirm {
+		held := a
+		m.pendingConfirm = &held
+		m.confirmID = id
+		m.status = actionName(a) + " " + id + " needs confirmation"
+		return
+	}
+	m.performDeclared(id, a)
+}
+
+// performDeclared runs a declared action against the object surface, supplying
+// the args the descriptor carries for it (the bump priority is special-cased
+// because the argument is a delta the descriptor cannot express). It is called
+// from dispatchDeclared and from the confirmation overlay only.
+func (m *tuiModel) performDeclared(id string, a view.Action) {
 	switch a.Name {
 	case "bump":
 		m.doAction("bump", id, maxPriority(intField(m.items[id].Fields["priority"])-1))
 	default:
 		m.doAction(a.Name, id, 0)
 	}
+}
+
+// confirmKey answers the confirmation overlay. Only `y` confirms: every other
+// key, including `n` and esc, cancels the pending action — a modal whose
+// default is "go" is not a confirmation. ctrl+c still quits (the one key that
+// is guaranteed to work everywhere), and like any other non-`y` key it
+// cancels rather than dispatches.
+func (m *tuiModel) confirmKey(k tea.KeyMsg) bool {
+	quit := matchesAny(k, m.keys.Quit)
+	a := m.pendingConfirm
+	id := m.confirmID
+	m.pendingConfirm = nil
+	m.confirmID = ""
+	if a == nil {
+		return quit
+	}
+	switch k.String() {
+	case "y", "Y":
+		m.performDeclared(id, *a)
+	default:
+		m.status = actionName(*a) + " cancelled"
+	}
+	return quit
+}
+
+// bodyConfirm draws the confirmation overlay: the action, the object it will
+// act on, and the keys that answer it. It is a full-screen body, like help
+// and the action menu, so the question cannot be mistaken for a status line.
+func (m *tuiModel) bodyConfirm(f frame) []string {
+	a := m.pendingConfirm
+	if a == nil {
+		return nil
+	}
+	label := actionName(*a)
+	out := []string{
+		"",
+		" " + m.theme.Title("confirm · "+sanitizeLine(label)),
+		"",
+		" " + m.theme.Subtle("this will act ") + m.theme.Confirm(sanitizeLine(label)) + m.theme.Subtle(" ") + sanitizeLine(m.confirmID),
+		"",
+		" " + m.theme.Marker("y") + " " + m.theme.Subtle("confirm") +
+			"   " + m.theme.Marker("n") + " " + m.theme.Subtle("cancel"),
+	}
+	return out
 }
 
 // menuLetter is the key that picks a declared action from the leader menu. It
@@ -2561,6 +2676,9 @@ func (m *tuiModel) bodyLines(f frame) []string {
 	if m.helpOpen {
 		return m.bodyHelp(f)
 	}
+	if m.pendingConfirm != nil {
+		return m.bodyConfirm(f)
+	}
 	if m.menuOpen {
 		return m.bodyActionMenu(f)
 	}
@@ -2580,7 +2698,7 @@ func (m *tuiModel) bodyLines(f frame) []string {
 	case ModeInput:
 		return m.bodyInput(f)
 	}
-	return m.bodyList(f)
+	return m.bodyListFor(f)
 }
 
 // bodyHelp is the full-screen help overlay (`?`): every binding live in the
@@ -2717,9 +2835,9 @@ func (m *tuiModel) bodyActionMenu(f frame) []string {
 	for _, a := range m.actionMenu {
 		line := "   " + m.theme.Marker(menuLetter(a.Name)) + "  " + sanitizeLine(actionName(a))
 		if a.Confirm {
-			// `Confirm` is declared but unenforced today; the marker says so
-			// rather than implying a guard that does not exist (NAVI-591
-			// enforces it).
+			// The marker says this action asks before it acts, and it does:
+			// dispatchDeclared holds it in the confirmation overlay (NAVI-591,
+			// ADR 0038 decision 8).
 			line += m.theme.Confirm("  !")
 		}
 		out = append(out, line)
@@ -3628,18 +3746,13 @@ func (m *tuiModel) bodyLive(f frame) []string {
 	// following the tail, and whether the scrollback has been trimmed — is in
 	// the panel title's status suffix instead (see chatStatus).
 	//
-	// The viewport gets the whole body, so the conversation fills whatever the
-	// terminal gives it rather than losing a row to a title it already has.
-	m.chat.setSize(f.innerWidth(), f.bodyHeight())
-
-	// The frame supplies the rail and the leading space, so the chat's lines
-	// are laid out to the full inner width without adding a margin of their
-	// own — an extra column here pushed the right rail off the edge.
-	out := make([]string, 0, f.bodyHeight())
-	for _, l := range m.chat.view(m.theme) {
-		out = append(out, truncate(l, f.innerWidth(), "…"))
-	}
-	return out
+	// The viewport gets the body's share, so the conversation fills whatever
+	// the terminal gives it rather than losing a row to a title it already
+	// has.
+	//
+	// An opened thought is the same conversation component PLUS the object's
+	// declared detail fields in a side pane (ADR 0038 decision 5, NAVI-591).
+	return m.conversationBody(f, m.liveID)
 }
 
 // chatStatus is the state suffix the panel title shows while a conversation is

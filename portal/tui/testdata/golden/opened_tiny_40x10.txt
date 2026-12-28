@@ -1,0 +1,10 @@
+ home [1] │ navis [2] │ chats [3]       
+ ────────────────────────────────────── 
+ chat · t-run                           
+                                        
+                                        
+                                        
+ terminal too narrow — need at least 60…
+                                        
+ ────────────────────────────────────── 
+                     ? to view keybinds 

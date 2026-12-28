@@ -244,6 +244,19 @@ func TestEndGestureClosesAwaitingConversation(t *testing.T) {
 		t.Fatal("esc on an empty buffer did not blur the input")
 	}
 	keyRunes(t, m, "e")
+	// `end` declares Confirm: true in the thought descriptor, so the gesture
+	// opens the confirmation overlay rather than closing the conversation on
+	// one keystroke (ADR 0038 decision 8, NAVI-591).
+	if m.pendingConfirm == nil {
+		t.Fatalf("`end` dispatched without asking to confirm: status=%q", m.status)
+	}
+	s.mu.Lock()
+	actedEarly := append([]string(nil), s.acted...)
+	s.mu.Unlock()
+	if len(actedEarly) != 0 {
+		t.Fatalf("surface saw %v before the confirmation was answered", actedEarly)
+	}
+	keyRunes(t, m, "y")
 
 	s.mu.Lock()
 	acted := append([]string(nil), s.acted...)
