@@ -1541,6 +1541,9 @@ func (q *Queue) resumeVictimsOf(preemptorID string, evts *[]Event) {
 		collect(evts, EventResumed, t.ID, fmt.Sprintf("preemptor %s finished", preemptorID))
 	}
 	q.sortPending()
+	// A resumed victim may carry a DeferUntil that becomes the nearest due
+	// time (NAVI-755), so re-arm the defer wake for the new pending set.
+	q.rearmDeferWakeLocked()
 }
 
 // clearVictimEdges drops dangling release edges before a thought record is
@@ -2105,22 +2108,18 @@ func (q *Queue) rearmDeferWakeLocked() {
 	})
 }
 
-// nextDeferLocked returns the nearest future DeferUntil among pending
-// thoughts (Status pending and in q.pending). An already-due thought is
-// skipped: a due thought in q.pending is one Dequeue skipped only because
-// its dependencies were unsatisfied, and the completing transition of those
-// deps already emits an event that wakes the pool. Zero means there is
-// nothing to wait for.
+// nextDeferLocked returns the earliest DeferUntil among pending thoughts
+// (Status pending and in q.pending) — including one already in the past, so
+// the caller arms with delay 0 and the pool gets an EventDeferDue wake for
+// it. A past-due pending thought can arise from an adopted or recovered
+// row whose deferral lapsed while the navi was down; skipping it would
+// leave it without a timer. Zero means there is nothing to wait for.
 // Caller holds q.mu.
 func (q *Queue) nextDeferLocked() time.Time {
-	now := time.Now().UTC()
 	var nearest time.Time
 	for _, t := range q.pending {
 		if t.Status != ThoughtPending || t.DeferUntil.IsZero() {
 			continue
-		}
-		if !t.DeferUntil.After(now) {
-			continue // already due; the pool wakes on the next drain
 		}
 		if nearest.IsZero() || t.DeferUntil.Before(nearest) {
 			nearest = t.DeferUntil
@@ -2140,7 +2139,13 @@ func (q *Queue) deferWakeFired(gen uint64) {
 	}
 	now := time.Now().UTC()
 	ids := q.dueNowLocked(now)
-	q.deferWake = nil
+	// Re-arm for the NEXT future DeferUntil before releasing the lock: a
+	// queue holding two differently-deferred pending thoughts would
+	// otherwise strand the later one — the timer is consumed by this wake
+	// and nothing else would emit EventDeferDue for it (NAVI-755). The
+	// re-arm bumps deferGen, which is fine: this callback's own generation
+	// check has already passed.
+	q.rearmDeferWakeLocked()
 	q.mu.Unlock()
 	for _, id := range ids {
 		// One event per due thought so observers (and the pool) can key on
