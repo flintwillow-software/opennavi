@@ -198,7 +198,10 @@ The rewrite is complete (M0–M7). `navi.New` assembles typed collections,
 validates and freezes them, and runs a real agent runner (`navi.AgentRunner`)
 that dispatches through `tool/registry` and `internal/bridge` with a
 mode-selected tool surface (ADR 0007). The catalog is ported onto `tool.Def`
-collections, `model_list` exposes the declared provider set (ADR 0009), cron
+collections, `model_list` exposes the declared provider set (ADR 0009),
+`service_discover` lists the services the navi's declared relays hold,
+verified against the navi's pinned keys, and explains how a human adds one
+(ADR 0032 decision 8), cron
 ships as the `connector/cron` connector, and portals observe queue and
 running-agent events through the bounded `portal.Observation` interface
 (NAVI-352). Durable thoughts persist their mode.
