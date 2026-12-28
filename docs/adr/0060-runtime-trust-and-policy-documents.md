@@ -155,8 +155,8 @@ statement language and bounded by the compiled capability surface.
    - **actions** — the closed verb vocabulary of the capability model (ADR 0021
      decision 11: `connect`, `enqueue`, `read`, `act`, `call`, `pub`, `sub`,
      `send`), with `*` for "any verb".
-   - **resources** — path-named, hierarchical, with `*` and prefix wildcards
-     (below).
+   - **resources** — path-named, hierarchical, with `+` (one segment) and
+     trailing `*` (prefix) wildcards (below).
    - **conditions** — optional predicates over the request facts the binding
      supplies (the ADR 0022 `RequestContext`), exposing **all five** conditions
      the compiled engine already has: `claim` (a resolved claim), `channel`
