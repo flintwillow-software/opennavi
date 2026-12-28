@@ -1,0 +1,24 @@
+ home [1] │ navis [2] │ chats [3] │ queue [4] │ settings [5]                    
+ ────────────────────────────────────────────────────────────────────────────── 
+ chat · t-run                                                                   
+▌ you                                                                           
+▌ summarise the release notes                                                   
+                                                                                
+▌ assistant                                                                     
+▌ Here are the highlights:                                                      
+▌ 1. terminal sizing                                                            
+▌ 2. rune-correct columns                                                       
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+ ────────────────────────────────────────────────────────────────────────────── 
+  steer › █                                                                     
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+ ────────────────────────────────────────────────────────────────────────────── 
+          transcript t-run: object: unknown detail           ? to view keybinds 

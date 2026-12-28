@@ -85,6 +85,10 @@ type keyMap struct {
 	// The input flow (enqueue/attach).
 	Submit      key.Binding
 	CancelInput key.Binding
+
+	// The confirmation overlay (ADR 0038 decision 8).
+	Confirm       key.Binding
+	CancelConfirm key.Binding
 }
 
 // defaultKeyMap builds the bindings. Keys are the strings bubbletea reports
@@ -138,6 +142,12 @@ func defaultKeyMap() keyMap {
 
 		Submit:      key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "next")),
 		CancelInput: key.NewBinding(key.WithKeys("esc", "escape"), key.WithHelp("esc", "cancel")),
+
+		// The confirmation overlay's two answers (ADR 0038 decision 8): a
+		// declared `Confirm: true` action asks, and only an explicit `y`
+		// dispatches it. `n` (or anything else) cancels.
+		Confirm:       key.NewBinding(key.WithKeys("y"), key.WithHelp("y", "confirm")),
+		CancelConfirm: key.NewBinding(key.WithKeys("n"), key.WithHelp("n", "cancel")),
 	}
 }
 
@@ -268,6 +278,19 @@ func (i inputKeys) FullHelp() [][]key.Binding {
 	}
 }
 
+// confirmKeys is the keymap while the confirmation overlay is up: the
+// overlay's own two answers. It advertises nothing else, because nothing else
+// does anything while the question is on screen (ADR 0038 decision 8).
+type confirmKeys struct{ km keyMap }
+
+func (c confirmKeys) ShortHelp() []key.Binding {
+	return []key.Binding{c.km.Confirm, c.km.CancelConfirm}
+}
+
+func (c confirmKeys) FullHelp() [][]key.Binding {
+	return [][]key.Binding{{c.km.Confirm, c.km.CancelConfirm}}
+}
+
 // menuKeys is the keymap while the leader action menu is open: the actions it
 // offers are the focused object's declared ones, which are not known until the
 // menu is built, so only the framing keys are bindings.
@@ -317,6 +340,9 @@ func (h helpKeys) FullHelp() [][]key.Binding {
 // screen they were on, and telling them the overlay's own two keys answers a
 // question nobody asked. (The overlay's dismissal is stated in its body.)
 func (m *tuiModel) keyMapFor() help.KeyMap {
+	if m.pendingConfirm != nil {
+		return confirmKeys{m.keys}
+	}
 	if m.menuOpen {
 		return menuKeys{m.keys}
 	}

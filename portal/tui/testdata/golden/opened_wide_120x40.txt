@@ -1,0 +1,40 @@
+ home [1] │ navis [2] │ chats [3] │ queue [4] │ settings [5]                                                            
+ ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── 
+ chat · t-run                                                                                                           
+▌ you                                                                         summarise the release notes               
+▌ summarise the release notes                                                 Core                                      
+                                                                                Prompt: summarise the release notes     
+▌ assistant                                                                   State                                     
+▌ Here are the highlights:                                                      Status: pending                         
+▌ 1. terminal sizing                                                            Priority: 2                             
+▌ 2. rune-correct columns                                                     Run                                       
+                                                                                Foreground: false                       
+                                                                                Verification: false                     
+                                                                              Timestamps                                
+                                                                                Updated at: YYYY-MM-DD        
+                                                                                actions: pause stop resume cancel ret…  
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+ ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── 
+  steer › █                                                                                                             
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+ ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── 
+                              transcript t-run: object: unknown detail                               ? to view keybinds 

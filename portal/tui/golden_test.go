@@ -124,11 +124,13 @@ func newGoldenModel(t *testing.T) *tuiModel {
 // is not hypothetical: it blocked every PR the day after these goldens were
 // written. Normalising the date to a constant keeps the column's presence and
 // width under test while making the comparison stable.
-var goldenTimePattern = regexp.MustCompile(`\d{4}-\d{2}-\d{1,2}`)
+var goldenTimePattern = regexp.MustCompile(`\d{4}-\d{2}-\d{1,2}(?: \d{2}:\d{2}:\d{2}Z)?`)
 
-// normalizeGolden replaces a rendered date with a constant, so a golden is
-// stable across days. Applied on both write and compare, so the stored files
-// are already normalised.
+// normalizeGolden replaces a rendered timestamp with a constant, so a golden
+// is stable across days AND across the second a test happens to run in (the
+// detail pane now renders a thought's UpdatedAt, which carries a time of day).
+// Applied on both write and compare, so the stored files are already
+// normalised.
 func normalizeGolden(s string) string {
 	return goldenTimePattern.ReplaceAllString(s, "YYYY-MM-DD")
 }
@@ -266,6 +268,28 @@ func TestGoldenLiveChatAtFixedSizes(t *testing.T) {
 				{role: TurnSystem, text: "turn_end"},
 			})
 			checkGolden(t, "live_"+size.name, m.View())
+		})
+	}
+}
+
+// TestGoldenOpenedThoughtAtFixedSizes pins the OPENED-thought view (NAVI-591):
+// the shared chat component plus the object's declared detail fields. The
+// wide form sits the detail beside the chat, the standard form below it, and
+// the narrow form collapses it — the panes never overflow at any size.
+func TestGoldenOpenedThoughtAtFixedSizes(t *testing.T) {
+	for _, size := range fixedSizes {
+		t.Run(size.name, func(t *testing.T) {
+			m := newGoldenModel(t)
+			resize(m, size.w, size.h)
+			m.enterLive("t-run")
+			if m.mode != ModeLive {
+				t.Fatalf("did not enter the opened-thought view, mode=%s", m.mode)
+			}
+			m.chat.reset([]turn{
+				{role: TurnUser, text: "summarise the release notes"},
+				{role: TurnAssistant, text: "Here are the highlights:\n1. terminal sizing\n2. rune-correct columns"},
+			})
+			checkGolden(t, "opened_"+size.name, m.View())
 		})
 	}
 }
