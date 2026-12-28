@@ -31,6 +31,20 @@ func (n *Navi) buildRegistry() (*registry.Registry, error) {
 		}
 		tools = append(tools, ml)
 	}
+	// service_discover is the discovery surface for services published at the
+	// relays the navi declares (NAVI-563 U4; ADR 0032 decision 8). It is
+	// registered only when there IS a set to discover, mirroring model_list: a
+	// navi that declares no rendezvous relay has no discovery surface, and a
+	// tool that could only fail is worse than no tool (ADR 0006). A navi with
+	// relays but no trust source or no peer host still gets the tool; a call
+	// returns the querier's own clean refusal.
+	if len(n.peerRelays) > 0 {
+		sd, err := n.serviceDiscoverTool()
+		if err != nil {
+			return nil, err
+		}
+		tools = append(tools, sd)
+	}
 	for _, t := range tools {
 		def, err := toRegistryDefinition(t.Def)
 		if err != nil {
