@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 date: '2026-12-25'
 supersedes: []
 amends:
@@ -68,6 +68,13 @@ statement language and bounded by the compiled capability surface.
    them. A reference the trust store does not define matches nobody (fail
    closed).
 
+   **Groups may nest** (Vault's identity groups): an optional `groups:` section
+   names members that are principals or other groups, and membership is the
+   transitive closure (the loader refuses cycles). A flat store — memberships
+   listed on each principal — remains valid and behaves exactly as today; a
+   `policies:` list on a principal or group entry attaches bundles (decision
+   2a).
+
 2. **Authorization is a runtime document, not a compiled declaration.**
    `navi.WithPolicyStore(source)` (file, db, key-value — same source shape as
    the trust store) loads the policy at assembly and re-reads it on a TTL, like
@@ -79,14 +86,23 @@ statement language and bounded by the compiled capability surface.
 2a. **Policy bundles are reusable and named, and that does NOT merge the trust
    store with the policy engine.** A *bundle* is a named statement list (IAM's
    managed policy); an *attachment* says which principals, groups, or claims
-   hold it. Both live in the policy document — the trust store stays the
-   identity directory (who exists, which group, which claims) and need not know
-   about bundles at all. The engine "acts as one" at decision time: resolve the
-   principal through the trust store, find the bundles attached to that
-   principal/groups/claims, evaluate their statements (deny-wins). The two
-   stores stay separate because their *authorities* differ: an IdP supplies
-   identity, the operator supplies policy (ADR 0021 decision 7) — and a trust
-   source can be a runtime OIDC provider that has no notion of our bundles.
+   hold it. The **bundles** live in the policy document. **Attachments may be
+   declared in either place** (the AWS/Vault pattern):
+
+   - in the **trust store entry** — a principal or group may carry
+     `policies: [operator-full]` (the natural home for "user alice holds
+     reader", next to the groups/claims that entry already has); and
+   - in the policy document's `attachments:` section — needed when the trust
+     source is an OIDC provider or another system that cannot carry our bundle
+     names, and useful to attach by claim (`claim.team=flintwillow`).
+
+   The engine acts on the **union** of both at decision time: resolve the
+   principal through the trust store, collect bundles from its entries and the
+   policy document's attachments (matching principal, group, or claim), and
+   evaluate their statements (deny-wins). The two stores stay separate because
+   their *authorities* differ — the identity source supplies identity, the
+   operator supplies policy (ADR 0021 decision 7) — and an OIDC provider can
+   remain a pure identity source with no notion of our bundles.
 
    ```yaml
    bundles:
@@ -142,10 +158,12 @@ statement language and bounded by the compiled capability surface.
    - **resources** — path-named, hierarchical, with `*` and prefix wildcards
      (below).
    - **conditions** — optional predicates over the request facts the binding
-     supplies (the ADR 0022 `RequestContext`: principal claims, input channel,
-     transport) — the IAM condition block, reduced to what the context carries.
-     A bare map is **AND** (every key must hold); a list value is **OR** within
-     one key; `all:` / `any:` lists give explicit AND/OR grouping:
+     supplies (the ADR 0022 `RequestContext`), exposing **all five** conditions
+     the compiled engine already has: `claim` (a resolved claim), `channel`
+     (input channel: console/microphone/sensor/api), `transport` (lan/tailnet/
+     lora/in-process), `network` (source CIDR), and `time` (a window). A bare
+     map is **AND** (every key must hold); a list value is **OR** within one
+     key; `all:` / `any:` lists give explicit AND/OR grouping:
 
      ```yaml
      conditions:
@@ -194,8 +212,18 @@ statement language and bounded by the compiled capability surface.
      never split on `:`.
    - `connect` is the portal-attachment verb; portal *actions* (steer, pause,
      cancel, …) stay `act` on the thought type (ADR 0022 decision 1).
-   - `connectors/<name>/tools/<tool>` groups a connector's tools; a tool is
-     also directly addressable at `tools/<tool>`.
+   - **`connectors/<name>` is a namespace alias** for the tools whose name
+     prefix is the connector namespace (`connectors/huly/tools/*` expands to
+     `tools/huly_*`); a tool is also directly addressable at `tools/<tool>`.
+     The alias is **canonicalised at load**: every statement's resources expand
+     to concrete compiled tool paths before evaluation, so a deny written one
+     way (`connectors/huly/*`) blocks the other (`tools/huly_*`) — no bypass
+     through the alias. A connector path naming a namespace with no compiled
+     tools is a load error (a typo is loud). Because the namespace comes from
+     the tool name (`connector.SendTool` enforces `namespace_action`), the
+     composition should not let two connectors share a namespace and should
+     keep a connector's tools under its own namespace — the compiled tool set
+     is the authority, and the alias grants only tools that exist.
    - Row-level visibility (ADR 0025 scope: "this row is mine") stays the object
      surface's rule, not a path: a path grants *which kinds* of read; a scope
      narrows *which rows*.
@@ -296,26 +324,15 @@ statement language and bounded by the compiled capability surface.
 
 ## Open questions
 
-1. **Condition vocabulary** — the AND/OR grouping form is settled (bare map is
-   AND, list value is OR, `all:` / `any:` lists). What is still open is *which*
-   `RequestContext` facts are usable: principal claims, input channel,
-   transport — and whether time is a condition. The minimal set is claims +
-   channel + transport; time can wait.
-2. **Connector→tool grouping** — `navi/<navi>/connectors/discord/tools/*`
-   needs a declared mapping from connector to its tools. Today a connector
-   hands its tools to the navi with namespaced names (`discord_send`) but no
-   structural link; the options are a declared mapping in the composition or
-   treating `connectors/<name>` as a naming-convention alias.
-3. **Bundle nesting** — whether a bundle may reference another bundle (IAM
-   managed-policy composition) or only hold statements.
-4. **Group nesting in the trust store** — whether a group may name member
-   groups (so principal inheritance is transitive, Vault-style), or membership
-   stays flat (a principal lists its groups directly).
-5. **Trust store policy hooks** — whether the trust store may name a bundle on
-   a group (an attachment in the identity document) or attachments live only in
-   the policy document. The policy document is the default; the identity side
-   is an optional convenience, not a merge of the two.
+None at acceptance. Two things are deliberately deferred:
 
+1. **Bundle nesting** — bundles are flat; compose with multiple attachments
+   rather than a bundle referencing another bundle (addable later).
+2. **Time and network conditions in the document** are exposed like the other
+   three, but the deployment need for them (a time-bound or CIDR-bound grant)
+   can wait for a real consumer.
+
+## Related
 ## Related
 
 - [ADR 0021](./0021-principals-trust-and-policy.md) — principles, trust, and the compiled/runtime split this record amends
