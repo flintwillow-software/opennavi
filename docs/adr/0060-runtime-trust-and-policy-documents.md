@@ -93,17 +93,24 @@ statement language and bounded by the compiled capability surface.
      operator-full:
        - effect: allow
          actions: [read, call, act, connect, enqueue]
-         resources: ["/types/*", "/tools/*", "/portals/*", "/presence"]
+         resources: ["navi/bastilli/*"]
      reader:
        - effect: allow
          actions: [connect, read]
-         resources: ["/types/thought", "/presence"]
+         resources: ["navi/bastilli/types/thought", "navi/bastilli/presence"]
    attachments:
      - bundle: operator-full
        principals: [group:operators]
      - bundle: reader
        principals: [group:readers, user:alice]
    ```
+
+   A principal's effective policy is the **union of the bundles attached to it
+   and to every group it belongs to** — recursively, if the trust store nests
+   groups (a group may name member groups). That is the inheritance model:
+   attaching `operator-full` to `group:operators` and putting a user in that
+   group grants it; a parent group grants to every descendant member. Deny
+   still wins across the union.
 
 3. **Statements are IAM-shaped: effect, principal, action, resource,
    condition.** A policy document is a list of statements:
@@ -114,14 +121,16 @@ statement language and bounded by the compiled capability surface.
        principals: [group:operators]
        actions: ["call", "read"]
        resources:
-         - /tools/thoughts_*
-         - /types/thought
+         - navi/bastilli/tools/thoughts_*
+         - navi/bastilli/types/thought
      - effect: deny
        principals: ["*"]
        actions: ["call"]
-       resources: ["/tools/shell_exec"]
+       resources: ["navi/bastilli/tools/shell_exec"]
        conditions:
-         claim.team: external
+         all:
+           - claim.team: external
+           - channel: api
    ```
 
    - **effect** — `allow` or `deny`; **explicit deny wins** over any allow.
@@ -135,45 +144,61 @@ statement language and bounded by the compiled capability surface.
    - **conditions** — optional predicates over the request facts the binding
      supplies (the ADR 0022 `RequestContext`: principal claims, input channel,
      transport) — the IAM condition block, reduced to what the context carries.
+     A bare map is **AND** (every key must hold); a list value is **OR** within
+     one key; `all:` / `any:` lists give explicit AND/OR grouping:
 
-4. **Resources are addressed by path; actions by verb.** Borrowing IAM's
-   resource paths (its one genuinely good ergonomic idea). The grammar is
-   **kind-rooted with explicit sub-kinds**, so a path is unambiguous without
-   relying on the verb to disambiguate:
+     ```yaml
+     conditions:
+       claim.team: flintwillow        # AND
+       claim.env: [prod, staging]     # OR within one key
+       any:
+         - channel: console
+         - transport: tailnet
+     ```
+
+4. **Resources are addressed by path; actions by verb.** The grammar is
+   **navi-rooted, slash-separated, Vault-style** — the principal (the navi
+   itself) leads, then explicit kind and sub-kind segments, and wildcards are
+   Vault's two simple ones:
 
    ```
-   /tools/<tool-name>                          a declared tool            (call)
-   /types/<type>                               a type                     (read)
-   /types/<type>/fields/<field>                one field (sensitive gate) (read)
-   /types/<type>/details/<detail>              a named detail collection  (read)
-   /types/<type>/actions/<action>              a declared action          (act)
-   /portals/<portal-name>                      a portal attachment        (connect)
-   /connectors/<connector-name>[/tools/<tool>] a connector and its tools  (call)
-   /peers/<principal-ref>                      a declared peer            (send)
-   /topics/<scope>[/<topic>]                   a topic namespace          (pub/sub)
-   /presence                                   the fleet presence         (read)
-   /queue                                      scheduling a thought       (enqueue)
+   navi/<navi-name>/tools/<tool-name>
+   navi/<navi-name>/types/<type>
+   navi/<navi-name>/types/<type>/fields/<field>        (read: sensitive gate)
+   navi/<navi-name>/types/<type>/details/<detail>
+   navi/<navi-name>/types/<type>/actions/<action>      (act)
+   navi/<navi-name>/portals/<portal-name>              (connect)
+   navi/<navi-name>/connectors/<connector-name>[/tools/<tool>]
+   navi/<navi-name>/peers/<principal-ref>              (send)
+   navi/<navi-name>/topics/<scope>[/<topic>]           (pub / sub)
+   navi/<navi-name>/presence
+   navi/<navi-name>/queue                              (enqueue)
    ```
 
-   `/types/<type>/fields/<field>` vs `/types/<type>/actions/<action>` is
-   explicit rather than `/types/thought/prompt`, where a field and an action
-   could collide by name. A path is a **namespace** — `/tools/*` covers every
-   tool, `/types/thought/*` every field, detail, and action of that type,
-   `/connectors/discord/*` that connector's tools — and wildcards expand
-   **only over the compiled set** (decision 5), so a wildcard can never name
-   something the binary does not have.
-
+   - **Wildcards are Vault's two.** `+` matches exactly one path segment
+     (`navi/bastilli/types/+/fields/prompt`), and a trailing `*` is a prefix
+     match over the rest of the path (`navi/bastilli/tools/*`,
+     `navi/bastilli/*` for everything a navi offers). There is no regex, no
+     `?`, no character classes.
+   - **Path inheritance follows the prefix.** A rule on a prefix covers every
+     descendant (`navi/bastilli/tools/*` covers every tool;
+     `navi/bastilli/*` covers every kind). The one place a grant does **not**
+     imply its children is a type's sensitive fields: `types/<type>` grants
+     the type, `types/<type>/fields/<field>` is its own grant (ADR 0022
+     decision 7 unchanged).
+   - **The navi name leads** so one policy document can serve a fleet (a
+     central policy DB): `navi/+/tools/*` grants the same tool across every
+     navi, `navi/bastilli/*` scopes to one. It is also self-describing — the
+     path names the principal it applies to.
+   - `<principal-ref>` contains a colon (`navi:bastilli`); it is one segment,
+     never split on `:`.
    - `connect` is the portal-attachment verb; portal *actions* (steer, pause,
-     cancel, …) are the `act` verb on the thought type, as they already are
-     (ADR 0022 decision 1).
-   - A connector path groups its tools; a tool is still addressable directly at
-     `/tools/<name>` (one resource, two ways to name it — the connector path is
-     a prefix that resolves to its declared tools at load).
+     cancel, …) stay `act` on the thought type (ADR 0022 decision 1).
+   - `connectors/<name>/tools/<tool>` groups a connector's tools; a tool is
+     also directly addressable at `tools/<tool>`.
    - Row-level visibility (ADR 0025 scope: "this row is mine") stays the object
-     surface's rule, not a path: a path grants *which kinds* of read, a scope
+     surface's rule, not a path: a path grants *which kinds* of read; a scope
      narrows *which rows*.
-   - `<principal-ref>` contains a colon (`navi:bastilli`); it is one path
-     segment, never split on `:`.
 
 5. **The compiled capability surface is the ceiling, and the policy can only
    narrow it.** What exists — the declared tools, exposed types, fields, and
@@ -274,17 +299,16 @@ statement language and bounded by the compiled capability surface.
 1. **Condition vocabulary** — which `RequestContext` facts are usable
    (principal claims, input channel, transport), and whether time is a
    condition. The minimal set is claims + channel + transport; time can wait.
-2. **Connector→tool grouping** — a connector path (`/connectors/discord/tools/*`)
+2. **Connector→tool grouping** — `navi/<navi>/connectors/discord/tools/*`
    needs a declared mapping from connector to its tools. Today a connector
    hands its tools to the navi with namespaced names (`discord_send`) but no
    structural link; the options are a declared mapping in the composition or
-   treating `/connectors/<name>` as a naming-convention alias.
-3. **Wildcard semantics** — whether `*` matches one path segment or a subtree
-   (`/types/thought/*` vs `/tools/thought*`), and whether a prefix wildcard is
-   allowed inside a segment (IAM's `*` and `?`). The load-time clamp resolves
-   whichever rule against the compiled set either way.
-4. **Bundle nesting** — whether a bundle may reference another bundle (IAM
+   treating `connectors/<name>` as a naming-convention alias.
+3. **Bundle nesting** — whether a bundle may reference another bundle (IAM
    managed-policy composition) or only hold statements.
+4. **Group nesting in the trust store** — whether a group may name member
+   groups (so principal inheritance is transitive, Vault-style), or membership
+   stays flat (a principal lists its groups directly).
 5. **Trust store policy hooks** — whether the trust store may name a bundle on
    a group (an attachment in the identity document) or attachments live only in
    the policy document. The policy document is the default; the identity side
