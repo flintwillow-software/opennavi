@@ -142,7 +142,10 @@ The constraints:
    over the service protocol vs over the object surface; the overlap is real and should
    be settled.
 6. **Streaming semantics** — backpressure, resumption, and how a streamed service
-   composes with a connector's inbound half.
+   composes with a connector's inbound half. *Settled by
+   [ADR 0063](./0063-service-streaming-semantics.md): declared stream operations,
+   the transport's own flow control, no resumption, and the connector's existing
+   inbound path.*
 
 ## Related
 
