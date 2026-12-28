@@ -188,3 +188,50 @@ func TestDeferWakeOnDelete(t *testing.T) {
 		t.Fatal("a deleted deferred thought emitted EventDeferDue")
 	}
 }
+
+// TestDeferWakeRearmsAfterFiring is the sequence the first cut missed: a
+// queue holding TWO pending thoughts deferred at different times must wake
+// for the first at its time AND for the second at its own time. Clearing
+// deferWake on the first firing without re-arming would strand the later
+// thought (the exact NAVI-755 symptom, one timer later).
+func TestDeferWakeRearmsAfterFiring(t *testing.T) {
+	q, rec := newDeferWakeQueue(t)
+
+	first := newThought("first", 4)
+	first.DeferUntil = time.Now().UTC().Add(60 * time.Millisecond)
+	if err := q.Enqueue(first); err != nil {
+		t.Fatal(err)
+	}
+	second := newThought("second", 4)
+	second.DeferUntil = time.Now().UTC().Add(180 * time.Millisecond)
+	if err := q.Enqueue(second); err != nil {
+		t.Fatal(err)
+	}
+
+	waitFor(t, func() bool { return rec.saw(EventDeferDue, "first") },
+		"EventDeferDue for the first deferred thought")
+	// The first firing must not have consumed the only timer: the second
+	// thought is still deferred and must wake on its own.
+	waitFor(t, func() bool { return rec.saw(EventDeferDue, "second") },
+		"EventDeferDue for the second deferred thought (re-arm after firing)")
+}
+
+// TestDeferWakePastDueOnRecover pins that a thought whose DeferUntil already
+// lapsed (an adopted/recovered row) still gets an EventDeferDue wake — no
+// timer is skipped just because the due time is in the past.
+func TestDeferWakePastDueOnRecover(t *testing.T) {
+	q, rec := newDeferWakeQueue(t)
+
+	th := newThought("past-due", 4)
+	th.DeferUntil = time.Now().UTC().Add(-time.Second)
+	if err := q.Enqueue(th); err != nil {
+		t.Fatal(err)
+	}
+	// Enqueue itself emits EventEnqueued; the due-wake timer must also fire
+	// (delay 0) for a past-due thought rather than being skipped.
+	waitFor(t, func() bool { return rec.saw(EventDeferDue, "past-due") },
+		"EventDeferDue for a past-due thought")
+	if _, ok := q.Dequeue(); !ok {
+		t.Fatal("past-due thought not claimable")
+	}
+}
