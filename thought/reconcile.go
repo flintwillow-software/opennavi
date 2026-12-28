@@ -233,6 +233,10 @@ func (q *Queue) reconcileOnce() {
 	// call rather than an edit in each branch, because the whole pass runs
 	// under q.mu.
 	q.sortPending()
+	// An adopted thought may carry a DeferUntil (NAVI-755): re-arm the defer
+	// wake for the new nearest due time. A nil timer is the common case
+	// (nothing deferred adopted), and the call is a cheap no-op then.
+	q.rearmDeferWakeLocked()
 	q.mu.Unlock()
 
 	if len(evts) > 0 {

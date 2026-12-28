@@ -609,7 +609,8 @@ func (n *Navi) selfPark(id string) (*thought.Thought, []string) {
 }
 
 // watchForWork wakes the execution pool whenever the thought system
-// reports activity — enqueue, resume, retry, or a freed slot.
+// reports activity — enqueue, resume, retry, a freed slot, or a deferred
+// thought whose DeferUntil has passed (EventDeferDue, NAVI-755).
 func (n *Navi) watchForWork() {
 	n.Thoughts.OnEvent(func(thought.Event) { n.dispatch.signal() })
 }
