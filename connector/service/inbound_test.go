@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"strings"
 	"sync"
@@ -369,7 +370,7 @@ func TestInboundSignalsACutStream(t *testing.T) {
 	addr := providerWithStream(t, id, decl, be)
 
 	ts := &recordingTS{}
-	var logs strings.Builder
+	var logs syncBuffer
 	c := service.New(service.Config{
 		Declaration:        decl,
 		Peer:               addr,
@@ -414,7 +415,7 @@ func TestInboundShedsAChunkTheQueueRefuses(t *testing.T) {
 	// A thought system that refuses the first enqueue (a full queue, say) and
 	// accepts the rest.
 	ts := &refusingThenAcceptingTS{refuseN: 1}
-	var logs strings.Builder
+	var logs syncBuffer
 	c := service.New(service.Config{
 		Declaration:   decl,
 		Peer:          addr,
@@ -460,9 +461,29 @@ func (s *refusingThenAcceptingTS) Enqueue(t *thought.Thought) error {
 	return s.recordingTS.Enqueue(t)
 }
 
+// syncBuffer is a mutex-guarded log sink. The subscription goroutine writes it
+// while the test goroutine polls it with String(), so the two must be
+// serialized: a bare strings.Builder here is a data race under -race.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf strings.Builder
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 // testLogger is a logger writing into buf, so a test can assert the inbound
 // half SURFACED a cut or a shed rather than swallowing it.
-func testLogger(buf *strings.Builder) *slog.Logger {
+func testLogger(buf io.Writer) *slog.Logger {
 	return slog.New(slog.NewTextHandler(buf, nil))
 }
 
