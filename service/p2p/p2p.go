@@ -34,6 +34,15 @@ import (
 // no write — before the adapter closes it. It bounds a stalled or hostile
 // peer's hold on a stream without cutting off a slow-but-live call, because
 // the deadline is refreshed on every frame rather than fixed at accept.
+//
+// It applies to a declared STREAM operation too, and that is deliberate (ADR
+// 0063 decision 2): a stream's flow control is the libp2p stream's OWN, and
+// there is no keep-alive or credit frame beside it — a second flow-control
+// concept is exactly what decision 2 refuses. So a subscription whose provider
+// sends no chunk for longer than this bound is cut, and the cut is a stream
+// reset — a SIGNAL, not a clean end (decision 3) — so the consumer sees the
+// stream fail rather than silently believe the subscription finished. A
+// provider that must keep a quiet subscription alive sends a chunk.
 const DefaultIdleTimeout = 30 * time.Second
 
 // Adapter serves a *server.Server over libp2p. Build with New, then Start it

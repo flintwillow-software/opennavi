@@ -390,3 +390,43 @@ type refusingBackend struct{}
 func (refusingBackend) Call(context.Context, principal.Ref, string, map[string]any) (string, error) {
 	return "", errors.New("not allowed")
 }
+
+// TestStartFailsWhenADeclaredOperationKindChanged pins the wire half of ADR
+// 0063 decision 1 for the connector: the welcome DECLARES each operation's
+// kind, and the client verifies it against the kind the navi declared. A
+// provider that quietly turned a request/response operation into a stream has
+// changed the contract, and Start fails rather than the navi discovering it
+// from a frame it did not expect.
+func TestStartFailsWhenADeclaredOperationKindChanged(t *testing.T) {
+	id := newTestIdentity(t)
+	served := testDeclaration(t)
+	served.Operations[0].Kind = svc.OpKindStream // the provider now streams it
+	addr, _ := provider(t, id, served)
+
+	c := newConnector(t, id, testDeclaration(t), addr) // the navi declares request/response
+	err := c.Start(context.Background(), connector.Deps{})
+	if err == nil {
+		t.Fatal("Start must fail when the served declaration changes a declared operation's kind")
+	}
+	if !strings.Contains(err.Error(), "declared kind changed") {
+		t.Fatalf("error = %v, want a kind-changed refusal", err)
+	}
+}
+
+// TestDeclaredKindRoundTripsThroughTheHandshake pins the positive half: a
+// connector that declares a stream operation is verified against a provider
+// serving the SAME kind, so the declaration rides the welcome intact.
+func TestDeclaredKindRoundTripsThroughTheHandshake(t *testing.T) {
+	id := newTestIdentity(t)
+	decl := testDeclaration(t)
+	decl.Operations[0].Kind = svc.OpKindStream
+	addr, _ := provider(t, id, decl)
+
+	c := newConnector(t, id, decl, addr)
+	if err := c.Start(context.Background(), connector.Deps{}); err != nil {
+		t.Fatalf("Start refused a matching declared stream kind: %v", err)
+	}
+	if err := c.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+}

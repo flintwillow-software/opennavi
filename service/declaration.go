@@ -24,6 +24,24 @@ type Declaration struct {
 	Operations []Operation `json:"operations"`
 }
 
+// OpKind is a declared operation's SHAPE (ADR 0063, amending ADR 0032 open
+// question 6 decision 1). It is part of the declaration, so a consumer learns
+// from the handshake's welcome which operations stream BEFORE it calls one,
+// and adding a stream operation is a declaration rather than a new wire
+// contract. A consumer never guesses an operation's shape from the frames it
+// receives.
+type OpKind string
+
+const (
+	// OpKindResponse is a request/response operation: one call, one answer.
+	// The empty OpKind means this, so every declaration written before
+	// streaming existed keeps its meaning unchanged.
+	OpKindResponse OpKind = "response"
+	// OpKindStream is a subscription: one call answered by a sequence of
+	// chunk frames terminated by an end frame (ADR 0063 decisions 1 and 3).
+	OpKindStream OpKind = "stream"
+)
+
 // Operation is one declared operation: a name and the tool.Def that describes
 // it. The Def is the SAME descriptor a navi tool uses (ADR 0032 decision 1),
 // so an operation's argument schema and result format are the ones a consumer
@@ -32,11 +50,23 @@ type Operation struct {
 	// Name is the operation name within the service (`issue_read`). It is
 	// what a Call names.
 	Name string `json:"name"`
+	// Kind is the operation's declared shape (ADR 0063 decision 1). Empty and
+	// OpKindResponse are request/response — one call, one result frame, and
+	// nothing else; OpKindStream declares a subscription answered by chunk
+	// frames terminated by an end frame. The declared kind is what decides the
+	// dispatch, so a non-streaming operation cannot emit chunks: there is no
+	// frame path to one for it.
+	Kind OpKind `json:"kind,omitempty"`
 	// Def is the operation's descriptor. Its Name is the fully-qualified
 	// tool name a consumer registers (`<service>_<op>`); its InputSchema is
 	// the argument schema the service validates against.
 	Def tool.Def `json:"def"`
 }
+
+// Streams reports whether the operation is declared a stream (ADR 0063
+// decision 1). A declared stream is a subscription; anything else — including
+// an empty kind — is request/response and nothing else.
+func (o Operation) Streams() bool { return o.Kind == OpKindStream }
 
 // Validate reports whether the declaration can be served. It is the
 // composition-time check: a service that declares an unnamed operation, a
@@ -62,6 +92,14 @@ func (d Declaration) Validate() error {
 		seen[name] = struct{}{}
 		if len(op.Def.InputSchema.Raw()) == 0 {
 			return fmt.Errorf("service %q: operation %q must declare an input schema", d.Name, name)
+		}
+		switch op.Kind {
+		case "", OpKindResponse, OpKindStream:
+		default:
+			// The declaration IS the contract (ADR 0032 decision 1), so an
+			// unknown kind is a configuration error, refused at composition
+			// rather than guessed at dispatch.
+			return fmt.Errorf("service %q: operation %q declares an unknown kind %q", d.Name, name, op.Kind)
 		}
 	}
 	return nil

@@ -3,8 +3,10 @@ package service
 import (
 	"context"
 	"crypto/ed25519"
+	"errors"
 	"fmt"
 	"io"
+	"sync"
 	"time"
 
 	"github.com/flintwillow-software/opennavi/principal"
@@ -154,31 +156,9 @@ func (c *client) handshake(rw *idleStream) error {
 
 // exchange sends the signed call and reads its answer.
 func (c *client) exchange(rw *idleStream, operation string, args map[string]any) (string, error) {
-	now := time.Now
-	if c.now != nil {
-		now = c.now
-	}
-	call, err := svc.NewCall(c.ref, c.decl.ServiceName(), operation, args, now())
+	call, err := c.sendCall(rw, operation, args)
 	if err != nil {
-		return "", fmt.Errorf("connector/service: %s: %w", c.decl.ServiceName(), err)
-	}
-	// Sign exactly as service.SignCall does — the canonical encoding plus the
-	// caller's carried key, signed by the caller's principal key — but through
-	// the Identity seam, which exposes Sign rather than the private key
-	// (navi.Identity holds the private half; the connector never sees it).
-	call.CallerKey = append(ed25519.PublicKey(nil), c.pub...)
-	payload, err := svc.SigningPayload(call)
-	if err != nil {
-		return "", fmt.Errorf("connector/service: %s: encode call: %w", c.decl.ServiceName(), err)
-	}
-	call.Sig = c.sign(payload)
-
-	if err := svc.WriteFrame(rw, &svc.Frame{
-		Version: svc.WireVersion,
-		Type:    svc.FrameCall,
-		Call:    call,
-	}, c.maxFrame); err != nil {
-		return "", fmt.Errorf("connector/service: %s: send call: %w", c.decl.ServiceName(), err)
+		return "", err
 	}
 
 	frame, err := svc.ReadFrame(rw, c.maxFrame)
@@ -195,15 +175,178 @@ func (c *client) exchange(rw *idleStream, operation string, args map[string]any)
 	case svc.FrameError:
 		return "", fmt.Errorf("connector/service: %s: %s: %w",
 			c.decl.ServiceName(), frame.Error, errorForCode(frame.Code))
+	case svc.FrameChunk, svc.FrameEnd:
+		// A chunk frame here means the provider answered a request/response
+		// operation with a stream. The declared kind is what decides the shape
+		// (ADR 0063 decision 1), so this is a contract violation the consumer
+		// names rather than quietly reading past.
+		return "", fmt.Errorf("connector/service: %s: %w: operation %q answered a call with a %q frame",
+			c.decl.ServiceName(), svc.ErrMalformedFrame, operation, frame.Type)
 	default:
 		return "", fmt.Errorf("connector/service: %s: %w: expected a result, got %q",
 			c.decl.ServiceName(), svc.ErrMalformedFrame, frame.Type)
 	}
 }
 
+// sendCall builds the signed call for operation, signs it through the Identity
+// seam, writes the call frame, and returns the call so the caller can correlate
+// the frames that answer it by Call.ID. It is shared by exchange (one result
+// frame) and stream (chunk frames terminated by an end frame), so the signing
+// and the wire shape of a call exist in exactly one place.
+func (c *client) sendCall(rw *idleStream, operation string, args map[string]any) (*svc.Call, error) {
+	now := time.Now
+	if c.now != nil {
+		now = c.now
+	}
+	call, err := svc.NewCall(c.ref, c.decl.ServiceName(), operation, args, now())
+	if err != nil {
+		return nil, fmt.Errorf("connector/service: %s: %w", c.decl.ServiceName(), err)
+	}
+	// Sign exactly as service.SignCall does — the canonical encoding plus the
+	// caller's carried key, signed by the caller's principal key — but through
+	// the Identity seam, which exposes Sign rather than the private key
+	// (navi.Identity holds the private half; the connector never sees it).
+	call.CallerKey = append(ed25519.PublicKey(nil), c.pub...)
+	payload, err := svc.SigningPayload(call)
+	if err != nil {
+		return nil, fmt.Errorf("connector/service: %s: encode call: %w", c.decl.ServiceName(), err)
+	}
+	call.Sig = c.sign(payload)
+
+	if err := svc.WriteFrame(rw, &svc.Frame{
+		Version: svc.WireVersion,
+		Type:    svc.FrameCall,
+		Call:    call,
+	}, c.maxFrame); err != nil {
+		return nil, fmt.Errorf("connector/service: %s: send call: %w", c.decl.ServiceName(), err)
+	}
+	return call, nil
+}
+
+// ErrStreamCut reports a declared stream operation's answer that ended without
+// the terminal end frame: the transport dropped, the provider cut the
+// subscription, or the provider refused the call. It is the ONE signal the
+// inbound half keys on, so a cut is never mistaken for a clean finish (ADR 0063
+// decision 3 — a dropped stream ends the subscription and the consumer is TOLD).
+var ErrStreamCut = errors.New("connector/service: stream cut before its end frame")
+
+// ChunkFunc receives one chunk of a declared stream operation's answer. callID
+// is the subscription call's id (the wire's correlation field, and what makes a
+// chunk's identity unique across re-subscriptions, since there is no resume
+// state — ADR 0063 decision 3). An error returned here STOPS the subscription:
+// the reader closes the stream rather than reading past a chunk the consumer
+// refused.
+type ChunkFunc func(callID, chunk string) error
+
+// stream opens a stream to the provider, performs the version handshake, sends
+// the signed subscription call for a DECLARED STREAM operation, and hands each
+// chunk to onChunk until the provider's terminal end frame arrives.
+//
+// It is the read half of a subscription, the mirror of exchange: one call
+// answered by a sequence of frames rather than by one. Correlation is the same
+// Call.ID the result frame carries (ADR 0063 decision 1), so a frame that names
+// another call is refused rather than accepted as this subscription's.
+//
+// The terminal frames are distinguished, which is the whole of decision 3: a
+// FrameEnd is a clean finish and returns nil; an error frame, a read error, or
+// an EOF at a frame boundary (the end frame that never came) returns an error
+// wrapping ErrStreamCut. There is no resumption: a cut ends this call, and a
+// re-subscription is a NEW call with a new id.
+func (c *client) stream(ctx context.Context, operation string, args map[string]any, onChunk ChunkFunc) error {
+	if c.host == nil {
+		return fmt.Errorf("connector/service: %s: no libp2p host", c.decl.ServiceName())
+	}
+	if onChunk == nil {
+		return fmt.Errorf("connector/service: %s: stream needs a chunk handler", c.decl.ServiceName())
+	}
+	if err := c.ensureConnected(ctx); err != nil {
+		return err
+	}
+
+	stream, err := c.host.NewStream(ctx, c.peer.ID, c.proto)
+	if err != nil {
+		return fmt.Errorf("connector/service: %s: open stream: %w", c.decl.ServiceName(), err)
+	}
+	// The stream is closed however this returns, so a stopped connector leaves
+	// no reader and the provider sees the subscription end.
+	defer stream.Close()
+	rw := &idleStream{Stream: stream, idle: c.idle}
+
+	// A blocking frame read cannot observe ctx, so cancellation reaches it
+	// through the transport: Reset unblocks the pending read and the stream
+	// fails, which the read below reports as a cut. The watcher is waited on
+	// before this returns, so a cancelled subscription leaves no goroutine.
+	var wg sync.WaitGroup
+	done := make(chan struct{})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		select {
+		case <-ctx.Done():
+			_ = stream.Reset()
+		case <-done:
+		}
+	}()
+	defer func() { close(done); wg.Wait() }()
+
+	if err := c.handshake(rw); err != nil {
+		return err
+	}
+	call, err := c.sendCall(rw, operation, args)
+	if err != nil {
+		return err
+	}
+
+	for {
+		frame, err := svc.ReadFrame(rw, c.maxFrame)
+		if err != nil {
+			// A frame-boundary EOF is the end frame that never arrived: the
+			// stream was dropped. Any other read error is a reset or a fault.
+			// Both are a CUT, never a clean end.
+			if errors.Is(err, io.EOF) {
+				return fmt.Errorf("connector/service: %s: %w: %q ended without an end frame",
+					c.decl.ServiceName(), ErrStreamCut, operation)
+			}
+			if ctx.Err() != nil {
+				return fmt.Errorf("connector/service: %s: %w: %q stopped: %v",
+					c.decl.ServiceName(), ErrStreamCut, operation, ctx.Err())
+			}
+			return fmt.Errorf("connector/service: %s: %w: read %q: %v",
+				c.decl.ServiceName(), ErrStreamCut, operation, err)
+		}
+		if frame.Re != "" && frame.Re != call.ID {
+			return fmt.Errorf("connector/service: %s: %w: frame for %q does not match subscription %q",
+				c.decl.ServiceName(), svc.ErrMalformedFrame, frame.Re, call.ID)
+		}
+		switch frame.Type {
+		case svc.FrameChunk:
+			if err := onChunk(call.ID, frame.Result); err != nil {
+				return err
+			}
+		case svc.FrameEnd:
+			// The terminal end frame: a clean finish (ADR 0063 decision 3).
+			return nil
+		case svc.FrameError:
+			// A cut is SIGNALLED by the provider (an error frame, decision 3).
+			// Return on it rather than waiting for an end frame: a refusal
+			// before any chunk (an operation the backend cannot stream) is an
+			// error frame alone, and waiting would stall until the idle bound.
+			return fmt.Errorf("connector/service: %s: %w: %s: %s",
+				c.decl.ServiceName(), ErrStreamCut, operation, frame.Error)
+		default:
+			return fmt.Errorf("connector/service: %s: %w: expected a chunk or an end, got %q",
+				c.decl.ServiceName(), svc.ErrMalformedFrame, frame.Type)
+		}
+	}
+}
+
 // verifyServedDeclaration confirms the provider still serves the contract the
 // navi declared: the same service name and, for every declared operation, an
-// operation of the same name whose tool name and argument schema are unchanged.
+// operation of the same name whose tool name, declared KIND and argument schema
+// are unchanged. The kind is checked because it is what the welcome DECLARES
+// (ADR 0063 decision 1): a provider that quietly turned a request/response
+// operation into a stream (or back) has changed the contract, and the navi
+// learns it at Start rather than from a frame it did not expect.
 // A provider that has dropped or renamed an operation fails here, at Start,
 // rather than at the first call — and an operation the navi did NOT declare is
 // ignored: the handshake verifies, it never widens (ADR 0032 decision 8).
@@ -221,6 +364,10 @@ func verifyServedDeclaration(declared, served svc.Declaration) error {
 		if servedOp.Def.Name != op.Def.Name {
 			return fmt.Errorf("connector/service: %s: operation %q tool name changed: served %q, declared %q",
 				declared.ServiceName(), op.Name, servedOp.Def.Name, op.Def.Name)
+		}
+		if servedOp.Kind != op.Kind {
+			return fmt.Errorf("connector/service: %s: operation %q declared kind changed: served %q, declared %q",
+				declared.ServiceName(), op.Name, servedOp.Kind, op.Kind)
 		}
 		if string(servedOp.Def.InputSchema.Raw()) != string(op.Def.InputSchema.Raw()) {
 			return fmt.Errorf("connector/service: %s: operation %q argument schema changed since it was declared",
