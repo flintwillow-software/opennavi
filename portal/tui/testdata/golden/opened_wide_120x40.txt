@@ -12,7 +12,7 @@
                                                                                 Verification: false                     
                                                                               Timestamps                                
                                                                                 Updated at: YYYY-MM-DD        
-                                                                                actions: pause stop resume cancel ret…  
+                                                                                actions: Pause Stop Bump                
                                                                                                                         
                                                                                                                         
                                                                                                                         

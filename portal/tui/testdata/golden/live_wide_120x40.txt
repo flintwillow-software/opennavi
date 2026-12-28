@@ -12,7 +12,7 @@
 ▌ 1. terminal sizing                                                            Verification: false                     
 ▌ 2. rune-correct columns                                                     Timestamps                                
                                                                                 Updated at: YYYY-MM-DD        
-▌ tool                                                                          actions: pause stop resume cancel ret…  
+▌ tool                                                                          actions: Pause Stop Bump                
 ▌ ⚙ note_write · wrote summary  (enter to expand)                                                                       
                                                                                                                         
 ▌ turn_end                                                                                                              

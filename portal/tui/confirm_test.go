@@ -116,6 +116,58 @@ func TestConfirmRequiredActionDoesNotFireOnOtherKeys(t *testing.T) {
 	}
 }
 
+// TestConfirmOverlayIsModal: while the question is up no other key can hide it
+// or reach the action, and ctrl+c still quits (cancelling, never dispatching).
+func TestConfirmOverlayIsModal(t *testing.T) {
+	m, s := actionModel(t)
+	keyRunes(t, m, "c")
+	if m.pendingConfirm == nil {
+		t.Fatal("cancel did not open the confirmation overlay")
+	}
+
+	// `?` cannot open help behind the question: help is checked after the
+	// confirmation guard, so a `?` while the overlay is up is just "not y" —
+	// it cancels the question and never opens help, and never dispatches.
+	keyRunes(t, m, "?")
+	if m.helpOpen {
+		t.Error("? opened help while a confirmation was pending")
+	}
+	if len(s.acted) != 0 {
+		t.Fatalf("? dispatched an action: %v", s.acted)
+	}
+	if !strings.Contains(m.status, "cancelled") {
+		t.Errorf("status = %q, want the cancelled notice", m.status)
+	}
+
+	// A tab digit cannot navigate away from the question either.
+	keyRunes(t, m, "c")
+	if m.pendingConfirm == nil {
+		t.Fatal("cancel did not re-open the confirmation overlay")
+	}
+	keyRunes(t, m, "4")
+	if m.mode != ModeList {
+		t.Errorf("4 navigated away from the confirmation overlay: mode=%s", m.mode)
+	}
+	if len(s.acted) != 0 {
+		t.Fatalf("4 dispatched an action: %v", s.acted)
+	}
+	// Re-open for the ctrl+c check.
+	keyRunes(t, m, "c")
+	if m.pendingConfirm == nil {
+		t.Fatal("cancel did not re-open the confirmation overlay for the ctrl+c check")
+	}
+
+	// ctrl+c quits (the handler returns true) and cancels rather than fires.
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	if m.pendingConfirm != nil {
+		t.Error("ctrl+c left the confirmation overlay up")
+	}
+	if len(s.acted) != 0 {
+		t.Fatalf("ctrl+c dispatched the action: %v", s.acted)
+	}
+	_ = cmd
+}
+
 func TestActionWithoutConfirmDispatchesImmediately(t *testing.T) {
 	m, s := actionModel(t)
 	m.setBadge("t-1", func(b *badge) { b.status = string(thought.ThoughtRunning) })
@@ -167,6 +219,8 @@ func TestActionErrorSurfacesInStatus(t *testing.T) {
 // component AND the object's declared detail fields, from the descriptor.
 func TestDetailPaneRendersDeclaredFields(t *testing.T) {
 	m, _ := actionModel(t)
+	// A paused thought: cancel applies (pending/paused), pause does not — the
+	// pane advertises only the actions the object can actually take.
 	m.enterLive("t-1")
 	resize(m, 120, 30)
 	m.chat.reset([]turn{{role: TurnUser, text: "cancel me"}})
@@ -178,8 +232,14 @@ func TestDetailPaneRendersDeclaredFields(t *testing.T) {
 	if !strings.Contains(out, "Prompt") || !strings.Contains(out, "Status") {
 		t.Errorf("the detail pane did not render the declared fields:\n%s", out)
 	}
-	if !strings.Contains(out, "actions:") || !strings.Contains(out, "cancel!") {
-		t.Errorf("the detail pane did not mark the confirming action:\n%s", out)
+	// The pane shows the action's declared LABEL and marks the one that
+	// declares Confirm with `!`; the non-confirming pause does not apply to a
+	// paused thought, so only cancel is offered.
+	if !strings.Contains(out, "actions:") || !strings.Contains(out, "Cancel!") {
+		t.Errorf("the detail pane did not mark the confirming action by its declared label:\n%s", out)
+	}
+	if strings.Contains(out, "Pause") {
+		t.Errorf("the detail pane offered pause on a paused thought:\n%s", out)
 	}
 }
 

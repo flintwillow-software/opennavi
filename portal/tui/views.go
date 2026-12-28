@@ -66,11 +66,13 @@ func (m *tuiModel) bodyBoard(f frame) []string {
 	}
 
 	// The header line: one label per column, fitted, and a count of any column
-	// that does not fit.
+	// that does not fit. A column is only shown whole (label AND its one-column
+	// gutter); the label itself is fitted so a long group name is clipped
+	// rather than pushing the header past the frame.
 	shown := 0
 	var header string
-	for i, g := range b.Groups {
-		if (i+1)*perCol > avail && i > 0 {
+	for _, g := range b.Groups {
+		if shown > 0 && (shown+1)*(perCol-1)+1 > avail-1 {
 			break
 		}
 		header += fit(m.theme.Title(sanitizeLine(g.Label)), perCol-1) + " "
@@ -86,14 +88,18 @@ func (m *tuiModel) bodyBoard(f frame) []string {
 	// full. Each row is joined into one line and fitted, so a long cell can
 	// never wrap a board row into two.
 	rows := 0
-	for _, g := range b.Groups[:shown] {
+	visible := b.Groups
+	if shown > 0 && shown < len(b.Groups) {
+		visible = b.Groups[:shown]
+	}
+	for _, g := range visible {
 		if len(g.Rows) > rows {
 			rows = len(g.Rows)
 		}
 	}
 	for r := 0; r < rows && len(out) < f.bodyHeight(); r++ {
 		var line string
-		for _, g := range b.Groups[:shown] {
+		for _, g := range visible {
 			cell := ""
 			if r < len(g.Rows) {
 				cell = boardCell(g.Rows[r])

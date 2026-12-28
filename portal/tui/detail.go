@@ -162,14 +162,28 @@ func (m *tuiModel) detailPane(id string) []string {
 	out := make([]string, 0, len(fields)+2)
 	out = append(out, m.theme.Title(sanitizeLine(d.Title)))
 	out = append(out, fields...)
-	if len(d.Actions) > 0 {
+	// The pane offers the actions the type declares AND that apply to this
+	// object's status — the same honest guard the leader menu applies
+	// (actionApplies). A pane advertising `cancel!` on a completed thought
+	// would be the "advertised key that does nothing" defect in a new place.
+	status := m.statusOf(id)
+	var acts []view.Action
+	for _, a := range d.Actions {
+		if a.Name == "steer" || a.Name == "respond" {
+			continue // the persistent input is their UI
+		}
+		if actionApplies(a.Name, status) {
+			acts = append(acts, a)
+		}
+	}
+	if len(acts) > 0 {
 		line := "  actions:"
-		for _, a := range d.Actions {
-			name := sanitizeLine(a.Name)
+		for _, a := range acts {
+			label := sanitizeLine(actionName(a))
 			if a.Confirm {
-				line += " " + m.theme.Confirm(name+"!")
+				line += " " + m.theme.Confirm(label+"!")
 			} else {
-				line += " " + name
+				line += " " + label
 			}
 		}
 		out = append(out, line)

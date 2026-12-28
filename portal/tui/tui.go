@@ -1336,6 +1336,16 @@ func (m *tuiModel) typeByName(name string) (object.Type, bool) {
 
 // key handles a key press; returns true when the user quits.
 func (m *tuiModel) key(k tea.KeyMsg) bool {
+	// The confirmation overlay (ADR 0038 decision 8) owns the keyboard while it
+	// is up: an explicit `y` confirms, anything else cancels. It is checked
+	// FIRST — before help, the tab bar, and the input — so while a declared
+	// `Confirm: true` action is being asked about, no other key can hide the
+	// question (a `?` behind which `y` would still fire) or reach the action
+	// another way. ctrl+c still quits: there is always a way out.
+	if m.pendingConfirm != nil {
+		return m.confirmKey(k)
+	}
+
 	// The help overlay owns the keyboard while it is open: any key closes it
 	// (a reader who opened it wants to get back, not to navigate from it).
 	// `q` and ctrl+c still quit, so there is always a way out.
@@ -1434,15 +1444,6 @@ func (m *tuiModel) key(k tea.KeyMsg) bool {
 			}
 		}
 		return false
-	}
-
-	// The confirmation overlay (ADR 0038 decision 8) owns the keyboard while it
-	// is up: an explicit `y` confirms, anything else cancels. It is checked
-	// BEFORE the tab bar and the leader so a declared `Confirm: true` action
-	// cannot be confirmed by accident — nor bypassed by a keystroke that
-	// happens to be a tab digit or an action letter.
-	if m.pendingConfirm != nil {
-		return m.confirmKey(k)
 	}
 
 	// The action menu (leader `ctrl+a`) is open: a letter picks one of the
@@ -1988,15 +1989,18 @@ func (m *tuiModel) performDeclared(id string, a view.Action) {
 }
 
 // confirmKey answers the confirmation overlay. Only `y` confirms: every other
-// key, including `n`, esc, and ctrl+c's siblings, cancels the pending action.
-// A modal whose default is "go" is not a confirmation.
+// key, including `n` and esc, cancels the pending action — a modal whose
+// default is "go" is not a confirmation. ctrl+c still quits (the one key that
+// is guaranteed to work everywhere), and like any other non-`y` key it
+// cancels rather than dispatches.
 func (m *tuiModel) confirmKey(k tea.KeyMsg) bool {
+	quit := matchesAny(k, m.keys.Quit)
 	a := m.pendingConfirm
 	id := m.confirmID
 	m.pendingConfirm = nil
 	m.confirmID = ""
 	if a == nil {
-		return false
+		return quit
 	}
 	switch k.String() {
 	case "y", "Y":
@@ -2004,7 +2008,7 @@ func (m *tuiModel) confirmKey(k tea.KeyMsg) bool {
 	default:
 		m.status = actionName(*a) + " cancelled"
 	}
-	return false
+	return quit
 }
 
 // bodyConfirm draws the confirmation overlay: the action, the object it will
