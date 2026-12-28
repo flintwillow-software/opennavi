@@ -211,6 +211,10 @@ func (q *Queue) Update(updates ...ThoughtUpdate) error {
 		// leaving it blocked forever.
 		q.settlePendingDependents(&evts)
 	}
+	// A batch may have paused, resumed, retried or cancelled a deferred
+	// thought (NAVI-755): re-arm the defer wake for the new pending set.
+	// The bump invalidates any callback in flight.
+	q.rearmDeferWakeLocked()
 	q.mu.Unlock()
 
 	q.emit(evts)
@@ -353,6 +357,9 @@ func (q *Queue) InsertBetween(downstreamID string, newThought *Thought) error {
 	downstream.UpdatedAt = time.Now().UTC()
 	q.markDirty(downstream)
 	collect(&evts, EventGraphChanged, downstream.ID, fmt.Sprintf("depends_on=[%s]", strings.Join(downstreamEff, " ")))
+	// The inserted stage may carry a DeferUntil nearer than any pending
+	// thought (NAVI-755): re-arm the defer wake under the same lock hold.
+	q.rearmDeferWakeLocked()
 	q.mu.Unlock()
 
 	q.emit(evts)

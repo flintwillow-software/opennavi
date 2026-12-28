@@ -406,7 +406,17 @@ func gatewayPost(endpoint, path string, payload any, auth thoughtAuth) ([]byte, 
 func signRequest(req *http.Request, path string, body []byte, auth thoughtAuth) error {
 	if auth.cred != nil {
 		now := time.Now()
-		cred, err := auth.cred.Credential(req.Method, path, body, now)
+		// The gateway verifies r.URL.Path only — never the query string
+		// (portal/gateway/auth.go canonicalRequest(method, r.URL.Path, ...)).
+		// A caller passing "/thought?filter=pending" must therefore sign
+		// "/thought": signing the query-bearing string produces a signature
+		// over bytes the gateway never computes, and every request 401s
+		// (NAVI-756). req.URL.Path is the exact bytes the verifier sees.
+		signedPath := req.URL.Path
+		if signedPath == "" {
+			signedPath = strings.SplitN(path, "?", 2)[0]
+		}
+		cred, err := auth.cred.Credential(req.Method, signedPath, body, now)
 		if err != nil {
 			return fmt.Errorf("sign request: %w", err)
 		}

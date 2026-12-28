@@ -176,6 +176,24 @@ type Queue struct {
 
 	eventsMu sync.Mutex
 	handlers []func(Event)
+
+	// deferWake is the single re-armed timer for the nearest pending
+	// DeferUntil (NAVI-755). Dequeue skips a thought until its not-before
+	// time, but nothing re-checks when that time passes: a deferred thought
+	// would sit pending until some unrelated queue activity woke the pool.
+	// The timer fires at the nearest due time and emits EventDeferDue so the
+	// execution pool wakes for it — event-driven, no polling tick (ADR 0019
+	// decision 5). Re-armed after every transition that can change the
+	// nearest due time (enqueue, adopt, resume, retry, cancel, delete).
+	// Guarded by q.mu.
+	deferWake *time.Timer
+
+	// deferGen invalidates in-flight timer callbacks: every re-arm bumps
+	// the generation with q.mu held, and the callback drops itself unless
+	// the generation still matches. That makes a stale timer (cancelled,
+	// moved, or replaced) unable to emit EventDeferDue for nothing. Guarded
+	// by q.mu.
+	deferGen uint64
 }
 
 // Store persists queue state. The SQLite implementation
@@ -292,6 +310,11 @@ func (q *Queue) recover() error {
 	// blocked_by.
 	var evts []Event
 	q.settlePendingDependents(&evts)
+	// A recovered thought may carry a DeferUntil (NAVI-755): arm the due
+	// wake for the nearest one so the pool claims it when its time comes.
+	q.mu.Lock()
+	q.rearmDeferWakeLocked()
+	q.mu.Unlock()
 	q.emit(evts)
 	return nil
 }
@@ -745,6 +768,9 @@ func (q *Queue) Enqueue(t *Thought) error {
 		q.mu.Unlock()
 		return err
 	}
+	// A newly enqueued thought may carry a DeferUntil nearer than any
+	// pending one (NAVI-755): re-arm under the same lock hold.
+	q.rearmDeferWakeLocked()
 	q.mu.Unlock()
 
 	q.emit(evts)
@@ -1087,6 +1113,11 @@ func (q *Queue) Resume(id string) error {
 
 	q.mu.Lock()
 	err := q.resumeLocked(id, &evts)
+	if err == nil {
+		// A resumed thought rejoins pending (possibly with a DeferUntil)
+		// and may become the nearest due time (NAVI-755).
+		q.rearmDeferWakeLocked()
+	}
 	q.mu.Unlock()
 
 	q.emit(evts)
@@ -1130,6 +1161,11 @@ func (q *Queue) Cancel(id string) error {
 
 	q.mu.Lock()
 	err := q.cancelLocked(id, &evts)
+	if err == nil {
+		// A cancelled deferred thought must stop waking the pool
+		// (NAVI-755): the timer is re-armed for the new nearest due time.
+		q.rearmDeferWakeLocked()
+	}
 	q.mu.Unlock()
 	q.emit(evts)
 	return err
@@ -1987,6 +2023,11 @@ func (q *Queue) Retry(id string) error {
 
 	q.mu.Lock()
 	err := q.retryLocked(id, &evts)
+	if err == nil {
+		// Retry puts the thought back in pending; its DeferUntil (if any)
+		// must re-arm the wake timer (NAVI-755).
+		q.rearmDeferWakeLocked()
+	}
 	q.mu.Unlock()
 
 	q.emit(evts)
@@ -2029,6 +2070,100 @@ func (q *Queue) retryLocked(id string, evts *[]Event) error {
 	// NAVI-338: dirty mark.
 	q.markDirty(t)
 	return nil
+}
+
+// rearmDeferWakeLocked re-arms the single defer timer for the nearest
+// pending DeferUntil (NAVI-755). It is called at the end of every transition
+// that can change the set of deferred thoughts — enqueue, adopt, resume,
+// retry, cancel, delete — so a moved deferral never fires at the stale time
+// and a cancelled deferred thought wakes nothing. The generation bump
+// invalidates any callback already in flight for the previous timer.
+// Caller holds q.mu.
+func (q *Queue) rearmDeferWakeLocked() {
+	q.deferGen++
+	if q.deferWake != nil {
+		q.deferWake.Stop()
+		q.deferWake = nil
+	}
+	next := q.nextDeferLocked()
+	if next.IsZero() {
+		return
+	}
+	gen := q.deferGen
+	// A due time already in the past still needs a wake: the caller may
+	// have enqueued a thought whose DeferUntil passed while it was being
+	// built, and the pool may be asleep on n.dispatch.wake.
+	delay := time.Until(next)
+	if delay < 0 {
+		delay = 0
+	}
+	// The callback captures only gen — never the timer — so re-arming
+	// (which Stopped the previous timer) cannot race with a callback that
+	// is already running: the generation check under q.mu retires it.
+	q.deferWake = time.AfterFunc(delay, func() {
+		q.deferWakeFired(gen)
+	})
+}
+
+// nextDeferLocked returns the nearest future DeferUntil among pending
+// thoughts (Status pending and in q.pending). An already-due thought is
+// skipped: a due thought in q.pending is one Dequeue skipped only because
+// its dependencies were unsatisfied, and the completing transition of those
+// deps already emits an event that wakes the pool. Zero means there is
+// nothing to wait for.
+// Caller holds q.mu.
+func (q *Queue) nextDeferLocked() time.Time {
+	now := time.Now().UTC()
+	var nearest time.Time
+	for _, t := range q.pending {
+		if t.Status != ThoughtPending || t.DeferUntil.IsZero() {
+			continue
+		}
+		if !t.DeferUntil.After(now) {
+			continue // already due; the pool wakes on the next drain
+		}
+		if nearest.IsZero() || t.DeferUntil.Before(nearest) {
+			nearest = t.DeferUntil
+		}
+	}
+	return nearest
+}
+
+// deferWakeFired is the timer callback: if the generation still matches, the
+// nearest due time is this timer's, and a thought is still due at that time,
+// emit EventDeferDue so the execution pool drains the now-due thought.
+func (q *Queue) deferWakeFired(gen uint64) {
+	q.mu.Lock()
+	if q.deferGen != gen {
+		q.mu.Unlock()
+		return // superseded: the timer was re-armed for a different due time
+	}
+	now := time.Now().UTC()
+	ids := q.dueNowLocked(now)
+	q.deferWake = nil
+	q.mu.Unlock()
+	for _, id := range ids {
+		// One event per due thought so observers (and the pool) can key on
+		// the id. The at-most-one-per-wake rule: a timer that fires at a
+		// deferred thought's time emits for every thought whose deferral
+		// is now due, so a second thought sharing the time is not skipped.
+		q.emit([]Event{{Kind: EventDeferDue, ThoughtID: id, At: now}})
+	}
+}
+
+// dueNowLocked returns the ids of pending thoughts whose DeferUntil has
+// passed at now. Caller holds q.mu.
+func (q *Queue) dueNowLocked(now time.Time) []string {
+	var ids []string
+	for _, t := range q.pending {
+		if t.Status != ThoughtPending || t.DeferUntil.IsZero() {
+			continue
+		}
+		if t.Due(now) {
+			ids = append(ids, t.ID)
+		}
+	}
+	return ids
 }
 
 // collect appends an event to the pending list (call under q.mu).
@@ -2163,6 +2298,8 @@ func (q *Queue) Delete(id string) error {
 	// A removed preemptor can never release its victims, so the dangling
 	// edge is cleared and they are resumed rather than stranded.
 	q.clearVictimEdges(id, &evts)
+	// A removed deferred thought must stop waking the pool (NAVI-755).
+	q.rearmDeferWakeLocked()
 	if q.store != nil {
 		if err := q.store.DeleteThought(id); err != nil {
 			q.mu.Unlock()

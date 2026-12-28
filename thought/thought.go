@@ -600,6 +600,13 @@ const (
 	// would be ambiguous. The event makes the stuck chain observable at
 	// park time rather than discovered later by reading the database.
 	EventDependentsBlocked EventKind = "dependents_blocked"
+	// EventDeferDue fires when a deferred thought's DeferUntil has passed
+	// and the queue's defer-wake timer (NAVI-755) has woken. It is the
+	// event-driven wake that lets the execution pool claim a thought that
+	// was deferred without waiting for some unrelated queue activity.
+	// ThoughtID is one due thought; a single timer may emit more than one
+	// event when several thoughts share the same due time.
+	EventDeferDue EventKind = "defer_due"
 )
 
 // EventResumed details that distinguish an awaiting_input conversation's
