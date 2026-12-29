@@ -213,8 +213,11 @@ settles one question and reopens nothing.
 2. **Whether a navi provider may stream.** U5 (ADR 0063) gives declared stream
    operations a shape; whether a navi's own tools can be exposed as streams
    (and how a navi tool's synchronous handler becomes a subscription) is
-   deliberately not settled here — the first U6 slice is request/response, and
-   a stream-exposed navi tool is a later decision if it is wanted.
+   settled by [ADR 0066](./0066-a-navi-provider-may-stream.md): yes — a navi
+   provider MAY expose a declared stream operation built from its own declared
+   tool, whose optional stream handler (sink-per-chunk, return-on-close)
+   becomes the subscription, with `not_streaming` refusing a tool that declares
+   none and ADR 0063's no-resumption and flow-control semantics unchanged.
 3. **A portal-side view of a navi's own served declaration.** Whether an
    operator sees "what this navi exposes" as an object (a read-only view of the
    composed declaration) or only in `main.go` and the logs. A presentation

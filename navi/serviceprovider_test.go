@@ -39,6 +39,7 @@ const (
 	opPing   = "demo_ping"
 	opEcho   = "demo_echo"
 	opSecret = "demo_secret"
+	opWatch  = "demo_watch"
 )
 
 const svcStringArg = `{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}`
@@ -143,7 +144,7 @@ func buildProviderNavi(t *testing.T, grants []Capability, granted *caller, pinne
 		WithIdentity(filepath.Join(t.TempDir(), "provider.pem")),
 		WithPeerHost("/ip4/127.0.0.1/tcp/0"),
 		WithTrustSource(trust),
-		WithService("demo", opPing, opEcho),
+		WithService("demo", Op(opPing), Op(opEcho)),
 	)
 	withDatastore(t, n)
 	for _, name := range []string{opPing, opEcho, opSecret} {
@@ -315,7 +316,7 @@ func TestToolOutsideTheDeclarationCannotBeCalled(t *testing.T) {
 // rather than carrying a grant that can never apply (ADR 0033).
 func TestGrantNamingAnUnexposedOperationFailsCompile(t *testing.T) {
 	clearProviderEnv(t)
-	n := New("provider", WithService("demo", opPing), WithProvider(llm.NewMockProvider(streamEvents("ok"))))
+	n := New("provider", WithService("demo", Op(opPing)), WithProvider(llm.NewMockProvider(streamEvents("ok"))))
 	if err := n.Tools.Add(serviceTool(t, opPing, svcStringArg)); err != nil {
 		t.Fatalf("add tool: %v", err)
 	}
@@ -342,7 +343,7 @@ func TestGrantNamingAnUnexposedOperationFailsCompile(t *testing.T) {
 // all, is a configuration error rather than a silently empty service.
 func TestServiceDeclarationRequiresDeclaredTools(t *testing.T) {
 	clearProviderEnv(t)
-	n := New("provider", WithService("demo", "not_a_tool"), WithProvider(llm.NewMockProvider(streamEvents("ok"))))
+	n := New("provider", WithService("demo", Op("not_a_tool")), WithProvider(llm.NewMockProvider(streamEvents("ok"))))
 	if err := n.Validate(); err == nil {
 		t.Fatal("a declaration naming an undeclared tool must fail")
 	}
@@ -435,7 +436,7 @@ func TestAnExplicitDenyWinsOnTheServiceGate(t *testing.T) {
 		WithIdentity(filepath.Join(t.TempDir(), "provider.pem")),
 		WithPeerHost("/ip4/127.0.0.1/tcp/0"),
 		WithTrustSource(pins),
-		WithService("demo", opPing, opEcho),
+		WithService("demo", Op(opPing), Op(opEcho)),
 	)
 	withDatastore(t, n)
 	for _, name := range []string{opPing, opEcho} {
@@ -568,7 +569,7 @@ func TestServiceWithoutAHostOrTrustIsAStartFailure(t *testing.T) {
 	clearProviderEnv(t)
 	n := New("nohost",
 		WithProvider(llm.NewMockProvider(streamEvents("ok"))),
-		WithService("demo", opPing))
+		WithService("demo", Op(opPing)))
 	if err := n.Tools.Add(serviceTool(t, opPing, svcStringArg)); err != nil {
 		t.Fatalf("add tool: %v", err)
 	}
@@ -577,5 +578,208 @@ func TestServiceWithoutAHostOrTrustIsAStartFailure(t *testing.T) {
 	}
 	if _, err := n.serviceProviderFor(); err == nil {
 		t.Fatal("serving a service with no peer host must fail, not serve nothing")
+	}
+}
+
+// ── the DECLARED KIND decides the dispatch (ADR 0063 d1, ADR 0064 open q2) ──
+
+// buildStreamProviderNavi assembles a navi that serves `demo` with one
+// REQUEST/RESPONSE operation (opPing) and one declared STREAM operation
+// (opWatch). streamingTool controls whether opWatch's tool DECLARES a
+// subscription half: false leaves the declared kind and the tool's ability in
+// disagreement, which the serving core must refuse rather than answer with
+// nothing; true gives the tool its `tool.StreamHandler` so the stream is served.
+func buildStreamProviderNavi(t *testing.T, granted *caller, streamingTool bool, ops ...ServiceOp) *Navi {
+	t.Helper()
+	clearProviderEnv(t)
+	trust, err := NewPrincipals(granted.pinnedPrincipal(t))
+	if err != nil {
+		t.Fatalf("trust: %v", err)
+	}
+	n := New("provider",
+		WithProvider(llm.NewMockProvider(streamEvents("ok"))), WithWorkers(1), WithPlanCloseCheck(false),
+		WithVersion("9.9.9"),
+		WithIdentity(filepath.Join(t.TempDir(), "provider.pem")),
+		WithPeerHost("/ip4/127.0.0.1/tcp/0"),
+		WithTrustSource(trust),
+		WithService("demo", ops...),
+	)
+	withDatastore(t, n)
+	if err := n.Tools.Add(serviceTool(t, opPing, svcStringArg)); err != nil {
+		t.Fatalf("add tool %s: %v", opPing, err)
+	}
+	watch := serviceTool(t, opWatch, svcStringArg)
+	if streamingTool {
+		// opWatch DECLARES its subscription half: three chunks, then close
+		// (return). Its synchronous Handler stays, so the same tool serves
+		// either kind.
+		watch.StreamHandler = func(_ context.Context, _ map[string]any, sink func(string) error) error {
+			for _, c := range []string{"one", "two", "three"} {
+				if err := sink(c); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	}
+	if err := n.Tools.Add(watch); err != nil {
+		t.Fatalf("add tool %s: %v", opWatch, err)
+	}
+	role, err := NewRole("caller",
+		TrustPolicy{Principals: []principal.Ref{granted.ref}},
+		CapabilitySet{Allow: Allows(CallOp("demo", opPing), CallOp("demo", opWatch))})
+	if err != nil {
+		t.Fatalf("role: %v", err)
+	}
+	if err := n.Roles.Add(role); err != nil {
+		t.Fatalf("roles: %v", err)
+	}
+	return n
+}
+
+// callStream opens a FRESH stream from a caller's own host to the navi, performs
+// the handshake, sends one signed call and reads frames until the terminal end
+// frame, returning everything read. A fresh stream per call keeps each call's
+// correlation unambiguous.
+func callStream(t *testing.T, n *Navi, c *caller, operation string) []*service.Frame {
+	t.Helper()
+	target := n.PeerHost()
+	if target == nil {
+		t.Fatal("the navi runs no peer host")
+	}
+	h := callerHost(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := h.Connect(ctx, peer.AddrInfo{ID: target.ID(), Addrs: target.Addrs()}); err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	s, err := h.NewStream(ctx, target.ID(), service.ProtocolID)
+	if err != nil {
+		t.Fatalf("new stream: %v", err)
+	}
+	defer s.Close()
+	if err := service.WriteFrame(s, &service.Frame{Version: service.WireVersion, Type: service.FrameHello}, 0); err != nil {
+		t.Fatalf("write hello: %v", err)
+	}
+	if welcome, err := service.ReadFrame(s, 0); err != nil || welcome.Type != service.FrameWelcome {
+		t.Fatalf("handshake = %+v (err %v), want a welcome", welcome, err)
+	}
+	call, err := service.NewCall(c.ref, "demo", operation, map[string]any{"q": "x"}, time.Now())
+	if err != nil {
+		t.Fatalf("new call: %v", err)
+	}
+	if err := service.SignCall(call, c.ref, c.priv); err != nil {
+		t.Fatalf("sign call: %v", err)
+	}
+	if err := service.WriteFrame(s, &service.Frame{Version: service.WireVersion, Type: service.FrameCall, Call: call}, 0); err != nil {
+		t.Fatalf("write call: %v", err)
+	}
+	var frames []*service.Frame
+	for i := 0; i < 16; i++ {
+		f, err := service.ReadFrame(s, 0)
+		if err != nil {
+			t.Fatalf("read frame %d: %v", i, err)
+		}
+		frames = append(frames, f)
+		if f.Type == service.FrameEnd || f.Type == service.FrameResult {
+			break
+		}
+	}
+	return frames
+}
+
+// TestDeclaredStreamKindIsAdvertised pins ADR 0063 decision 1 as ADR 0064 open
+// question 2 uses it: the composed declaration carries Kind: stream for a
+// `navi.Stream` operation and request/response for a `navi.Op` one, so the
+// handshake's welcome tells a consumer which operations stream BEFORE it calls
+// one — and the operation is still named by its tool and carries the tool's own
+// schema (no renaming; one schema, not two).
+func TestDeclaredStreamKindIsAdvertised(t *testing.T) {
+	granted := newCaller(t, "granted")
+	n := buildStreamProviderNavi(t, granted, false, Op(opPing), Stream(opWatch))
+	// The declaration is composed at Validate and at assembly, so a navi that
+	// has only been validated reports the same declaration Run would compile.
+	if err := n.Validate(); err != nil {
+		t.Fatalf("validate: %v", err)
+	}
+
+	decl := n.ServiceDeclaration()
+	if decl == nil {
+		t.Fatal("a declared service must report its declaration")
+	}
+	ping, ok := decl.Operation(opPing)
+	if !ok {
+		t.Fatalf("declared operation %s is missing", opPing)
+	}
+	if ping.Streams() {
+		t.Errorf("%s is declared a stream; navi.Op declares request/response", opPing)
+	}
+	watch, ok := decl.Operation(opWatch)
+	if !ok {
+		t.Fatalf("declared operation %s is missing", opWatch)
+	}
+	if !watch.Streams() || watch.Kind != service.OpKindStream {
+		t.Errorf("%s kind = %q, want %q", opWatch, watch.Kind, service.OpKindStream)
+	}
+	// A navi provider does not rename: the operation is the tool's name and
+	// carries the tool's own schema.
+	for _, op := range []service.Operation{ping, watch} {
+		if op.Def.Name != op.Name {
+			t.Errorf("operation %q names tool %q; a navi provider does not rename", op.Name, op.Def.Name)
+		}
+		if len(op.Def.InputSchema.Raw()) == 0 {
+			t.Errorf("operation %q lost its schema", op.Name)
+		}
+	}
+}
+
+// TestStreamOpAgainstANonStreamingToolIsRefused pins the refusal at the navi
+// provider's own seam: a service that DECLARES a stream operation over a tool
+// whose handler is synchronous only is refused with service.ErrNotStreaming
+// over the wire — never silently answered with a result frame or a chunkless
+// clean end. The declared kind is the contract, and where the tool cannot honour
+// it the call is refused, exactly as service/server refuses a stream against a
+// backend that cannot stream.
+func TestStreamOpAgainstANonStreamingToolIsRefused(t *testing.T) {
+	granted := newCaller(t, "granted")
+	n := serveProvider(t, buildStreamProviderNavi(t, granted, false, Op(opPing), Stream(opWatch)))
+
+	// The request/response sibling works, so the refusal below is about the
+	// declared KIND and not about the transport or the grant.
+	if got := callOnce(t, n, granted, opPing); got.Type != service.FrameResult {
+		t.Fatalf("request/response operation = %+v, want a result", got)
+	}
+	got := callOnce(t, n, granted, opWatch)
+	if got.Type != service.FrameError {
+		t.Fatalf("stream op over a non-streaming tool = %+v, want a refusal", got)
+	}
+	if got.Code != service.CodeNotStreaming {
+		t.Errorf("refusal code = %q, want %q", got.Code, service.CodeNotStreaming)
+	}
+	if !strings.Contains(got.Error, service.ErrNotStreaming.Error()) {
+		t.Errorf("refusal %q should name ErrNotStreaming", got.Error)
+	}
+}
+
+// TestStreamOpOverAStreamingToolEmitsChunksThenEnd is the positive half: a tool
+// that DECLARES a stream handler is served as a subscription — one chunk frame
+// per sink call, each correlated to the call, then a terminal end frame — over
+// REAL in-process libp2p. It is the seam that turns a navi tool's synchronous
+// streaming handler into a subscription (sink-per-chunk, return on close).
+func TestStreamOpOverAStreamingToolEmitsChunksThenEnd(t *testing.T) {
+	granted := newCaller(t, "granted")
+	n := serveProvider(t, buildStreamProviderNavi(t, granted, true, Op(opPing), Stream(opWatch)))
+
+	frames := callStream(t, n, granted, opWatch)
+	if len(frames) != 4 {
+		t.Fatalf("frames = %d (%+v), want 3 chunks and an end", len(frames), frames)
+	}
+	for i, want := range []string{"one", "two", "three"} {
+		if frames[i].Type != service.FrameChunk || frames[i].Result != want {
+			t.Fatalf("frame %d = %+v, want a %q chunk", i, frames[i], want)
+		}
+	}
+	if last := frames[3]; last.Type != service.FrameEnd {
+		t.Fatalf("terminal frame = %+v, want an end", last)
 	}
 }

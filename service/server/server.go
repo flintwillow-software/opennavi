@@ -63,6 +63,12 @@ type StreamSink func(chunk string) error
 // the consumer always sees a terminal frame and never mistakes a fault for a
 // clean finish. There is no resumption and no server-side subscription state:
 // a dropped stream ends the subscription, and a re-subscription is a new call.
+//
+// An error the backend has ALREADY classified keeps its class on the wire: a
+// backend that cannot serve a declared stream operation returns
+// service.ErrNotStreaming, and the consumer sees the `not_streaming` refusal
+// rather than a generic cut. An unclassified backend error is reported as the
+// service's own refusal (ErrCallerRefused), which is what a cut is.
 type StreamBackend interface {
 	Stream(ctx context.Context, caller principal.Ref, operation string, args map[string]any, sink StreamSink) error
 }
@@ -332,7 +338,17 @@ func (s *Server) handleStream(ctx context.Context, rw io.ReadWriter, negotiated 
 		// terminal end frame. The end frame is written even when the error
 		// frame's own write failed, so the consumer is never left without a
 		// terminal frame when the stream is still writable.
-		_ = s.writeError(rw, call.ID, fmt.Errorf("%w: %v", service.ErrCallerRefused, err))
+		//
+		// A backend's OWN classified refusal keeps its class: a stream
+		// operation the backend cannot serve is ErrNotStreaming (the declared
+		// kind and the backend disagree), and reporting that as a generic cut
+		// would lose the one thing the caller can act on. An unclassified
+		// backend error IS a cut, and is reported as the service's own refusal.
+		refusal := err
+		if service.CodeFor(err) == service.CodeInternal {
+			refusal = fmt.Errorf("%w: %v", service.ErrCallerRefused, err)
+		}
+		_ = s.writeError(rw, call.ID, refusal)
 	}
 	return service.WriteFrame(rw, &service.Frame{
 		Version: negotiated,

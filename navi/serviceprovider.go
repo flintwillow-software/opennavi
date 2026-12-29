@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -49,11 +50,57 @@ import (
 // dispatches to the same handler the navi's own thoughts call: there is no
 // second implementation to keep in step (ADR 0064 decision 5).
 //
+// A served operation may be REQUEST/RESPONSE or a declared STREAM (ADR 0064
+// open question 2, settled by NAVI-946; ADR 0063 decision 1). The declaration
+// spelling is the small struct of ADR 0064 open question 1 — `navi.Op(tool)` for
+// request/response, `navi.Stream(tool)` for a stream — and it is still a subset
+// of the tools the navi already declares, still carries each tool's own
+// `tool.Def`, and still does NOT rename: the operation's name is the tool's
+// name. What the kind adds is the shape, and the shape is what decides the
+// dispatch: the handshake's welcome advertises `Kind: stream` so a consumer
+// knows BEFORE it calls, and a stream operation is answered by chunk frames
+// terminated by an end frame (ADR 0063 decisions 1 and 3).
+//
+// A tool streams by declaring a `tool.StreamHandler` beside its synchronous
+// `Handler`; the provider's backend turns that handler into a subscription
+// (sink-per-chunk, return on close) through `registry.DispatchStream`. A tool
+// that declares no stream handler cannot stream, so a stream operation over it
+// is refused with `service.ErrNotStreaming` — never silently answered with
+// nothing.
+//
 // What this file deliberately does NOT do: it does not register a rendezvous
-// record (discovery is the operator's declaration, ADR 0064 decision 4), and it
-// exposes no stream operation — the first slice is request/response, and a
-// stream-exposed navi tool is a later decision if it is wanted (ADR 0064 open
-// question 2).
+// record (discovery is the operator's declaration, ADR 0064 decision 4).
+
+// ServiceOp is one operation a navi's served service declares: the name of an
+// ALREADY-DECLARED tool, and the KIND of operation it becomes (ADR 0064 open
+// question 1's (name, kind, tool) shape, extended with the kind by NAVI-946,
+// which settles open question 2). The name is the tool's own — a navi provider
+// does not rename — and the descriptor is the tool's own `tool.Def`, so one
+// schema serves both surfaces (ADR 0032 decision 1).
+//
+// Build one with Op (request/response) or Stream (a subscription), which is how
+// the exposed set reads off `main.go` with nothing to translate.
+type ServiceOp struct {
+	// Tool is the name of an already-declared tool (n.Tools) the operation
+	// serves. It is the operation's name too: no renaming.
+	Tool string
+	// Kind is the operation's declared shape (ADR 0063 decision 1): empty and
+	// service.OpKindResponse are request/response — one call, one result — and
+	// service.OpKindStream declares a subscription answered by chunk frames
+	// terminated by an end frame. The declared kind decides the dispatch.
+	Kind service.OpKind
+}
+
+// Op declares a REQUEST/RESPONSE operation over the named tool: one call, one
+// result frame. It is the default shape, so it is what most of a declaration is.
+func Op(tool string) ServiceOp { return ServiceOp{Tool: tool} }
+
+// Stream declares a STREAM operation over the named tool (ADR 0063 decision 1):
+// a subscription whose chunks are yielded by the tool's `tool.StreamHandler` and
+// terminated by an end frame. A tool that declares no stream handler cannot
+// stream, so a call is refused with `service.ErrNotStreaming` rather than
+// silently answered with nothing.
+func Stream(tool string) ServiceOp { return ServiceOp{Tool: tool, Kind: service.OpKindStream} }
 
 // WithService declares that this navi SERVES a service (ADR 0064 decision 2):
 // the navi composes a `service.Declaration` from a subset of the tools it
@@ -65,24 +112,27 @@ import (
 // set is what `main.go` names, never a consequence of declaring a host (ADR 0032
 // decision 8). An empty name declares no service — the fail-closed default.
 //
-// name is the service name a consumer addresses (`discord`); tools are the names
-// of ALREADY-DECLARED tools (n.Tools) that become its operations. An operation
-// is named by its tool and carries that tool's own `tool.Def`, so a consumer maps
-// it 1:1 to a tool with the same name and the same argument schema — one schema,
-// not two (ADR 0032 decision 1). The declaration's version is the navi's own
-// version (WithVersion), because the service a navi serves is the navi.
+// name is the service name a consumer addresses (`discord`); ops are the
+// operations it serves, each naming an ALREADY-DECLARED tool (n.Tools) and the
+// kind it becomes (`navi.Op`, `navi.Stream`). An operation is named by its tool
+// and carries that tool's own `tool.Def`, so a consumer maps it 1:1 to a tool
+// with the same name and the same argument schema — one schema, not two (ADR
+// 0032 decision 1). The declaration's version is the navi's own version
+// (WithVersion), because the service a navi serves is the navi.
 //
-// The spelling is U6's to choose and record (ADR 0064 open question 1); the
+// The spelling is U6's to choose and record (ADR 0064 open questions 1-2); the
 // constraint was fixed — a subset of already-declared tools, `tool.Def` reused.
 // The chosen form is deliberately the narrowest: NO RENAMING, so the operation a
 // consumer sees is exactly the tool the author declared and the exposed surface
-// reads off `main.go` with nothing to translate. A declaration naming no
-// operations, or a tool the navi does not declare, fails the run at assembly
-// rather than serving something nobody meant (ADR 0033).
-func WithService(name string, tools ...string) Option {
+// reads off `main.go` with nothing to translate; the KIND is the only thing the
+// spelling adds, and it is what lets a stream be DECLARED rather than guessed
+// (ADR 0063 decision 1). A declaration naming no operations, or a tool the navi
+// does not declare, fails the run at assembly rather than serving something
+// nobody meant (ADR 0033).
+func WithService(name string, ops ...ServiceOp) Option {
 	return func(n *Navi) {
 		n.serviceName = strings.TrimSpace(name)
-		n.serviceOps = append([]string(nil), tools...)
+		n.serviceOps = append([]ServiceOp(nil), ops...)
 	}
 }
 
@@ -119,8 +169,18 @@ func ServiceCapabilities(d *service.Declaration) []Capability {
 
 // serviceDeclaration composes the declaration the navi serves, or nil when it
 // declares no service. Every operation is a declared tool: its name is the
-// tool's, its Def is the tool's, and its shape is request/response (ADR 0064
-// open question 2 — a stream-exposed navi tool is a later decision).
+// tool's, its Def is the tool's, and its KIND is the one the declaration named —
+// `navi.Op` (request/response) or `navi.Stream` (a subscription), which the
+// handshake's welcome advertises so a consumer knows an operation's shape BEFORE
+// it calls one (ADR 0063 decision 1).
+//
+// A stream operation is admitted over a tool whether or not the tool declares a
+// `tool.StreamHandler`: the tool's streaming half is OPTIONAL, and where the two
+// declarations disagree the SERVING CORE refuses the call with
+// `service.ErrNotStreaming` (ADR 0063 decision 1 — the declared kind decides the
+// dispatch). One rule, in one place: the navi provider adds no second check of
+// its own, exactly as `service/server` refuses a stream against a backend that
+// cannot stream.
 func (n *Navi) serviceDeclaration() (*service.Declaration, error) {
 	name := strings.TrimSpace(n.serviceName)
 	if name == "" {
@@ -130,14 +190,19 @@ func (n *Navi) serviceDeclaration() (*service.Declaration, error) {
 		return nil, fmt.Errorf("%w: service %q declares no operations; name the tools it exposes", ErrInvalid, name)
 	}
 	decl := &service.Declaration{Name: name, Version: n.version}
-	for _, toolName := range n.serviceOps {
-		t, ok := n.Tools.Get(strings.TrimSpace(toolName))
+	for _, declared := range n.serviceOps {
+		toolName := strings.TrimSpace(declared.Tool)
+		t, ok := n.Tools.Get(toolName)
 		if !ok {
 			return nil, fmt.Errorf("%w: service %q: operation %q is not a declared tool (ADR 0064 decision 2: the exposed set is a subset of what the navi declares)", ErrInvalid, name, toolName)
 		}
+		kind := declared.Kind
+		if kind == "" {
+			kind = service.OpKindResponse
+		}
 		decl.Operations = append(decl.Operations, service.Operation{
 			Name: t.Def.Name,
-			Kind: service.OpKindResponse,
+			Kind: kind,
 			Def:  t.Def,
 		})
 	}
@@ -269,7 +334,7 @@ type serviceBackend struct {
 	log      *slog.Logger
 }
 
-// Call implements server.Backend.
+// Call implements server.Backend: one request/response operation.
 func (b serviceBackend) Call(ctx context.Context, caller principal.Ref, operation string, args map[string]any) (string, error) {
 	if b.registry == nil {
 		return "", fmt.Errorf("%w: the tool registry is not assembled", ErrInvalid)
@@ -286,6 +351,40 @@ func (b serviceBackend) Call(ctx context.Context, caller principal.Ref, operatio
 	// reads its subject from the context — the memory tools do — acts as the
 	// principal whose call this is, not as the navi.
 	return b.registry.Dispatch(thought.WithOrigin(ctx, caller), operation, raw)
+}
+
+// Stream implements server.StreamBackend: one DECLARED STREAM operation,
+// answered by the tool's own subscription half. It is the seam that turns a
+// navi tool's streaming handler into a subscription — sink-per-chunk, return on
+// close (ADR 0063 decisions 1-3) — and it adds nothing of its own: the serving
+// core has already verified the caller and validated the arguments against the
+// declared schema, and the registry applies the same active-set (compiled
+// ceiling) check it applies to a dispatch, so the ceiling bounds a stream
+// exactly as it bounds a thought.
+//
+// A tool that declares no stream handler cannot stream: the registry's refusal
+// is mapped to `service.ErrNotStreaming` (this package does not import
+// `service/server`), so the consumer sees the protocol's own named refusal
+// rather than an empty answer or a chunkless clean end. The mapping is the only
+// translation here — one vocabulary, one refusal.
+func (b serviceBackend) Stream(ctx context.Context, caller principal.Ref, operation string, args map[string]any, sink server.StreamSink) error {
+	if b.registry == nil {
+		return fmt.Errorf("%w: the tool registry is not assembled", ErrInvalid)
+	}
+	raw := json.RawMessage("{}")
+	if len(args) > 0 {
+		encoded, err := json.Marshal(args)
+		if err != nil {
+			return fmt.Errorf("%w: operation %q arguments: %v", ErrInvalid, operation, err)
+		}
+		raw = encoded
+	}
+	// The stream acts as the VERIFIED caller, exactly as a call does.
+	err := b.registry.DispatchStream(thought.WithOrigin(ctx, caller), operation, raw, sink)
+	if errors.Is(err, registry.ErrNotStreaming) {
+		return fmt.Errorf("%w: %q", service.ErrNotStreaming, operation)
+	}
+	return err
 }
 
 // serviceVerifier verifies a call's signature against the key THIS navi PINS for
@@ -376,6 +475,7 @@ func (n *Navi) runningServiceProvider() *serviceProvider {
 // compile-time checks: the provider is a door like every other, and the backend
 // is the serving core's own seam.
 var (
-	_ connector.Connector = (*serviceProvider)(nil)
-	_ server.Backend      = serviceBackend{}
+	_ connector.Connector  = (*serviceProvider)(nil)
+	_ server.Backend       = serviceBackend{}
+	_ server.StreamBackend = serviceBackend{}
 )

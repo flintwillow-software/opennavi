@@ -175,6 +175,22 @@ func WithPrepareArguments(prepare PrepareArguments) Option {
 	return func(reg *registration) { reg.def.prepareArguments = prepare }
 }
 
+// WithStreamHandler attaches a tool's OPTIONAL subscription half (ADR 0063
+// decision 1): a service may declare the tool's operation a STREAM, and this
+// handler then answers the call with a sequence of chunks instead of one
+// result. A tool that declares none is request/response only, and a stream
+// operation over it is refused with ErrNotStreaming rather than silently
+// answered with nothing.
+func WithStreamHandler(stream StreamHandler) Option {
+	return func(reg *registration) { reg.stream = stream }
+}
+
+// ErrNotStreaming is returned by DispatchStream for a tool that declares no
+// stream handler — a call for a declared stream operation the tool cannot
+// serve. It mirrors service.ErrNotStreaming one layer down (this package does
+// not import service), so a provider can map it to the wire refusal.
+var ErrNotStreaming = errors.New("tool: not a stream")
+
 // Namespace returns the namespace of the tool name: the segment before
 // the first underscore. Derived, never set directly.
 func (d ToolDefinition) Namespace() string {
@@ -186,6 +202,13 @@ func (d ToolDefinition) Namespace() string {
 // definition's InputSchema as a decoded JSON object.
 type Handler func(ctx context.Context, args map[string]any) (string, error)
 
+// StreamHandler executes a tool call as a SUBSCRIPTION — the streaming
+// counterpart of Handler (ADR 0063 decision 1). It calls sink once per chunk
+// and returns when the subscription ends; a sink error means the stream is
+// broken and the handler is expected to stop. It is OPTIONAL: a tool that
+// declares none is request/response only.
+type StreamHandler func(ctx context.Context, args map[string]any, sink func(chunk string) error) error
+
 // PrepareArguments migrates older argument shapes to the current schema
 // before validation — e.g. arguments stored by an old
 // session. Declared per tool; the public schema stays strict and
@@ -196,6 +219,9 @@ type PrepareArguments func(args map[string]any) (map[string]any, error)
 type registration struct {
 	def     ToolDefinition
 	handler Handler
+	// stream is the tool's optional subscription half, set via
+	// WithStreamHandler. Nil means the tool is request/response only.
+	stream StreamHandler
 }
 
 // Registry is the in-binary tool registry. It is safe
@@ -477,6 +503,50 @@ func (r *Registry) Dispatch(ctx context.Context, name string, rawArgs json.RawMe
 		return "", fmt.Errorf("dispatch %q: invalid arguments: %w", name, err)
 	}
 	return reg.handler(ctx, args)
+}
+
+// DispatchStream is Dispatch's streaming counterpart: it validates args
+// against the named tool's input schema exactly as Dispatch does (running its
+// PrepareArguments hook first, when declared) and then runs the tool's
+// SUBSCRIPTION half, calling sink once per chunk. Inactive tools are not
+// dispatchable through the registry, matching Dispatch and the LLM-facing
+// surface. A tool that declares no stream handler is refused with
+// ErrNotStreaming — the declared kind is the contract, so a stream call over a
+// request/response tool is a named refusal and never an empty answer.
+func (r *Registry) DispatchStream(ctx context.Context, name string, rawArgs json.RawMessage, sink func(chunk string) error) error {
+	if sink == nil {
+		return fmt.Errorf("dispatch stream %q: sink is required", name)
+	}
+	r.mu.RLock()
+	reg, ok := r.byName[name]
+	r.mu.RUnlock()
+	if !ok {
+		return fmt.Errorf("dispatch stream %q: unknown tool", name)
+	}
+	if !r.isActive(name) {
+		return fmt.Errorf("dispatch stream %q: tool is not active", name)
+	}
+	if reg.stream == nil {
+		return fmt.Errorf("%w: %q", ErrNotStreaming, name)
+	}
+
+	args := map[string]any{}
+	if len(rawArgs) > 0 {
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return fmt.Errorf("dispatch stream %q: arguments are not a JSON object: %w", name, err)
+		}
+	}
+	if reg.def.prepareArguments != nil {
+		migrated, err := reg.def.prepareArguments(args)
+		if err != nil {
+			return fmt.Errorf("dispatch stream %q: argument preparation failed: %w", name, err)
+		}
+		args = migrated
+	}
+	if err := r.schemaChecker.Validate(reg.def.InputSchema, args); err != nil {
+		return fmt.Errorf("dispatch stream %q: invalid arguments: %w", name, err)
+	}
+	return reg.stream(ctx, args, sink)
 }
 
 func (r *Registry) isActive(name string) bool {

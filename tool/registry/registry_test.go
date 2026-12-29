@@ -363,3 +363,92 @@ func TestConcurrentRegistrationAndDiscovery(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+// ── the declared kind decides the dispatch (ADR 0063 decision 1) ──────────
+
+// TestDispatchStreamRequiresAStreamHandler pins that a stream call over a
+// request/response tool is a NAMED refusal, never an empty answer: a tool that
+// declares no StreamHandler cannot stream, so DispatchStream reports
+// ErrNotStreaming rather than calling the synchronous handler or returning
+// nothing.
+func TestDispatchStreamRequiresAStreamHandler(t *testing.T) {
+	r := New()
+	mustRegister(t, r, def("demo_read"))
+	if err := r.SetActive([]string{"demo_read"}); err != nil {
+		t.Fatalf("SetActive: %v", err)
+	}
+
+	var chunks []string
+	err := r.DispatchStream(context.Background(), "demo_read", json.RawMessage(`{}`), func(c string) error {
+		chunks = append(chunks, c)
+		return nil
+	})
+	if !errors.Is(err, ErrNotStreaming) {
+		t.Fatalf("DispatchStream over a non-streaming tool = %v, want ErrNotStreaming", err)
+	}
+	if len(chunks) != 0 {
+		t.Fatalf("a non-streaming tool emitted %d chunks", len(chunks))
+	}
+}
+
+// TestDispatchStreamDeliversChunksAndValidatesArgs pins the streaming half of
+// the declared kind: a tool that DECLARES a StreamHandler yields one sink call
+// per chunk, and its arguments are validated against the declared schema
+// exactly as a synchronous dispatch's are (one validation path, not two).
+func TestDispatchStreamDeliversChunksAndValidatesArgs(t *testing.T) {
+	r := New()
+	schema, _ := ParseSchema(json.RawMessage(`{"type":"object","required":["topic"],"properties":{"topic":{"type":"string"}}}`))
+	d := def("demo_watch")
+	d.InputSchema = schema
+	if err := r.Register(d, okHandler, WithStreamHandler(func(_ context.Context, args map[string]any, sink func(string) error) error {
+		if args["topic"] != "x" {
+			t.Errorf("stream handler got args %v, want topic=x", args)
+		}
+		for _, c := range []string{"one", "two"} {
+			if err := sink(c); err != nil {
+				return err
+			}
+		}
+		return nil
+	})); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	if err := r.SetActive([]string{"demo_watch"}); err != nil {
+		t.Fatalf("SetActive: %v", err)
+	}
+
+	var got []string
+	if err := r.DispatchStream(context.Background(), "demo_watch", json.RawMessage(`{"topic":"x"}`), func(c string) error {
+		got = append(got, c)
+		return nil
+	}); err != nil {
+		t.Fatalf("DispatchStream: %v", err)
+	}
+	if len(got) != 2 || got[0] != "one" || got[1] != "two" {
+		t.Fatalf("chunks = %v, want [one two]", got)
+	}
+	// The schema is enforced on the streaming path too.
+	if err := r.DispatchStream(context.Background(), "demo_watch", json.RawMessage(`{}`), func(string) error { return nil }); err == nil {
+		t.Fatal("DispatchStream accepted arguments the declared schema rejects")
+	}
+}
+
+// TestDispatchStreamRequiresActiveMembership pins that streaming does not open
+// a second dispatch path: an unknown tool and a registered-but-inactive tool
+// are both refused, exactly as Dispatch refuses them.
+func TestDispatchStreamRequiresActiveMembership(t *testing.T) {
+	r := New()
+	if err := r.Register(def("demo_watch"), okHandler, WithStreamHandler(func(context.Context, map[string]any, func(string) error) error {
+		return nil
+	})); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	sink := func(string) error { return nil }
+
+	if err := r.DispatchStream(context.Background(), "ghost_tool", nil, sink); err == nil {
+		t.Error("DispatchStream of an unknown tool accepted")
+	}
+	if err := r.DispatchStream(context.Background(), "demo_watch", json.RawMessage(`{}`), sink); err == nil {
+		t.Error("DispatchStream of an inactive tool accepted")
+	}
+}
