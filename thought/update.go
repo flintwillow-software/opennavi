@@ -487,6 +487,14 @@ func lifecycleActionError(t *Thought, action ThoughtAction) error {
 // applyLifecycleLocked dispatches Update's lifecycle action to the existing
 // locked transition paths, so the lifecycle matrix still governs. Caller
 // holds q.mu.
+//
+// ActionPause asks for a deliberate park, and a deliberate park stamps
+// ParkDeliberate — EXCEPT while the thought is running under a live preemption
+// edge (NAVI-949). The steered victim obeys its steer instruction by calling
+// thoughts_update pause + reason; parkLocked keeps ParkPreempted for it and
+// records the stated reason in ParkNote, so the edge stays live and the queue
+// resumes the victim when its preemptor finishes (ADR 0035 decision 7). The
+// rule lives in parkLocked because every park form meets the same edge there.
 func (q *Queue) applyLifecycleLocked(t *Thought, u ThoughtUpdate, evts *[]Event) error {
 	switch u.Action {
 	case ActionPause:

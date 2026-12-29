@@ -986,26 +986,54 @@ func (q *Queue) park(id string, checkpoint []byte, reason ParkReason, withNote b
 // Queue.Update's lifecycle dispatch, so the transition matrix and the
 // durability-critical synchronous write stay in one place. Caller holds
 // q.mu; events are collected for emission after unlock.
+//
+// A park NEVER rewrites a live preemption edge (NAVI-949). When the thought
+// carries ParkPreempted with a PreemptedBy that is still live — i.e. the
+// preemptor named by the edge has not reached a terminal state — the edge is
+// what the arrival stamped on the victim, not a choice the parking caller is
+// making, and it is the only thing that lets resumeVictimsOf release the
+// thought when the preemptor finishes. A steered victim that obeys its steer
+// instruction by parking itself (`thoughts_update` pause + reason) must
+// therefore keep ParkPreempted; the stated reason lands in ParkNote, which is
+// where a stated reason belongs. Without this, the obedient path was the
+// stranded one: parkLocked overwrote ParkPreempted with ParkDeliberate,
+// IsPreemptionPark() went false, and the victim sat paused until someone
+// resumed it by hand.
+//
+// The guard is deliberately narrow. A park with no live edge — no PreemptedBy,
+// a preemptor already complete/failed/cancelled, or one that no longer exists
+// — is an unambiguous choice and stamps its own reason as before: a deliberate
+// pause is never auto-resumed (ADR 0035 decision 8), whatever stale fields a
+// record carries. ParkInterrupted is the one park that supersedes a pending
+// preemption (the shutdown itself resumes the victim, so the release edge is
+// stale and is cleared).
 func (q *Queue) parkLocked(id string, checkpoint []byte, reason ParkReason, withNote bool, note string, evts *[]Event) error {
 	t, idx := q.findRunning(id)
 	if t == nil {
 		return fmt.Errorf("thought: %s: %w (not running)", id, ErrThoughtNotFound)
 	}
 	t.Checkpoint = checkpoint
+	preemptionEdge := q.hasLivePreemptionEdgeLocked(t)
 	if reason != "" {
-		t.ParkReason = reason
-		// A shutdown park supersedes a pending preemption: the victim is
-		// resumed by recovery on the next start, so the preemptor's release
-		// edge is stale and must not linger (and the handoff floor must not
-		// name a preemptor for a shutdown).
+		// Keep the preemption reason while the edge is live, whatever reason
+		// the parking caller supplied: the edge, not the call, decides whether
+		// the queue releases this thought when the preemptor finishes. A
+		// shutdown park supersedes the edge instead (see above).
 		if reason == ParkInterrupted {
+			t.ParkReason = reason
 			t.PreemptedBy = ""
+		} else if !preemptionEdge {
+			t.ParkReason = reason
 		}
 	} else if t.ParkReason == "" {
 		// No reason supplied and none carried: this is a deliberate park.
 		t.ParkReason = ParkDeliberate
 	}
-	if withNote {
+	if withNote || preemptionEdge {
+		// The handoff floor is guaranteed on BOTH preemption paths (ADR 0035
+		// decision 3: a resumed thought is never contextless). A victim that
+		// parked itself while steered is a preemption park too, so it gets the
+		// floor the pool-parked victim would have had when it is resumed.
 		q.applyHandoffFloor(t, reason)
 	}
 	if note != "" {
@@ -1052,6 +1080,32 @@ func (q *Queue) parkLocked(id string, checkpoint []byte, reason ParkReason, with
 		collect(evts, EventDependentsBlocked, id, "["+strings.Join(dep, " ")+"]")
 	}
 	return nil
+}
+
+// hasLivePreemptionEdgeLocked reports whether t is running under a live
+// preemption edge: Queue.preempt stamped ParkPreempted and a PreemptedBy, and
+// the thought named by PreemptedBy exists and is still live (not complete,
+// cancelled, or failed). Caller holds q.mu.
+//
+// Liveness is deliberately strict, because the edge is what makes the park
+// auto-resumable: a preemptor that already reached a terminal state would
+// never release the victim, and a PreemptedBy naming nothing is a dangling
+// string — neither is a preemption still owed a resume, so a park on top of it
+// is a plain park. This mirrors IsPreemptionPark()'s structural test, with the
+// extra live-preemptor check keeping a stale record from being kept alive.
+func (q *Queue) hasLivePreemptionEdgeLocked(t *Thought) bool {
+	if t == nil || t.ParkReason != ParkPreempted || t.PreemptedBy == "" {
+		return false
+	}
+	by, ok := q.findByID(t.PreemptedBy)
+	if !ok {
+		return false
+	}
+	switch by.Status {
+	case ThoughtComplete, ThoughtCancelled, ThoughtFailed:
+		return false
+	}
+	return true
 }
 
 // pendingDependentsLocked returns the ids of non-terminal thoughts whose
