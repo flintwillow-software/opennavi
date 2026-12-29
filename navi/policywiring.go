@@ -30,6 +30,15 @@ func (n *Navi) CompilePolicy() error { return n.compilePolicy() }
 // compilePolicy is the one compile step; CompilePolicy and assemble both call
 // it, so there is a single definition of what "compiled" means.
 func (n *Navi) compilePolicy() error {
+	// The served declaration is composed FIRST (ADR 0064 decision 2): its
+	// operations join the derived ceiling as `call:<service>.<op>`, so a role
+	// granting one is inside the ceiling by construction and a grant naming an
+	// operation the navi does not serve fails the compile (ADR 0021 decision 11,
+	// ADR 0033). A malformed declaration fails here too, which is where a
+	// declaration error belongs.
+	if err := n.ensureService(); err != nil {
+		return err
+	}
 	policy, err := NewPolicy(n.capabilityCeiling(), n.Roles.All(), n.Groups.All())
 	if err != nil {
 		return fmt.Errorf("navi: policy: %w", err)
@@ -65,7 +74,16 @@ func (n *Navi) capabilityCeiling() CapabilitySet {
 	// The declared peers contribute send:<peer> and pub:/sub: over their
 	// scopes (ADR 0031 decision 7, ADR 0042 decision 6). A navi with no peers
 	// derives no peer capabilities, so a peerless navi's ceiling is unchanged.
-	return CeilingFromDeclarations(types, toolNames, n.Peers())
+	ceiling := CeilingFromDeclarations(types, toolNames, n.Peers())
+	// The service this navi SERVES contributes `call:<service>.<op>` for each
+	// declared operation (ADR 0064 decision 3): a navi provider's exposure is
+	// authorized by the SAME referential rule every other capability obeys, so a
+	// policy grant naming an operation the navi does not serve is outside the
+	// ceiling and one naming an operation it does serve is inside it by
+	// construction. A navi that serves no service contributes nothing, so its
+	// ceiling is unchanged.
+	ceiling.Allow = append(ceiling.Allow, Allows(ServiceCapabilities(n.serviceDecl)...)...)
+	return ceiling
 }
 
 // Policy returns the compiled policy, or nil when nothing has compiled it yet.

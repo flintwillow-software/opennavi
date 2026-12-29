@@ -59,12 +59,48 @@ func TestParseCapability(t *testing.T) {
 		"act:thought",           // act is <type>.<action>
 		"act:thought.pause.now", // too many segments
 		"act:.pause",            // empty type
-		"call:github.comment",   // a tool name, not a path
 	}
 	for _, s := range bad {
 		if _, err := ParseCapability(s); !errors.Is(err, ErrInvalid) {
 			t.Errorf("ParseCapability(%q) = %v, want ErrInvalid", s, err)
 		}
+	}
+}
+
+// TestParseCapabilityServiceOperation pins ADR 0064 decision 3's second
+// namespace: a `call:` target is a bare tool name (`call:shell_exec`) OR a
+// service-qualified operation (`call:demo.demo_ping`), and nothing deeper. The
+// dotted form is what a navi provider's exposure is authorized as.
+func TestParseCapabilityServiceOperation(t *testing.T) {
+	for _, s := range []string{"call:demo.demo_ping", "call:discord.post"} {
+		c, err := ParseCapability(s)
+		if err != nil {
+			t.Errorf("ParseCapability(%q): %v", s, err)
+			continue
+		}
+		if c.Verb != VerbCall {
+			t.Errorf("%q verb = %q, want %q", s, c.Verb, VerbCall)
+		}
+		if c.String() != s {
+			t.Errorf("round trip %q -> %q", s, c.String())
+		}
+	}
+	for _, s := range []string{
+		"call:demo.",      // no operation
+		"call:.demo_ping", // no service
+		"call:a.b.c",      // too deep for a call target
+	} {
+		if _, err := ParseCapability(s); !errors.Is(err, ErrInvalid) {
+			t.Errorf("ParseCapability(%q) = %v, want ErrInvalid", s, err)
+		}
+	}
+	// A service-qualified grant is a DIFFERENT capability from the bare tool:
+	// `call:demo_ping` does not authorize `call:demo.demo_ping`.
+	if Call("demo_ping").covers(CallOp("demo", "demo_ping")) {
+		t.Error("a bare tool grant must not cover a service operation")
+	}
+	if !CallOp("demo", "demo_ping").covers(CallOp("demo", "demo_ping")) {
+		t.Error("a service operation grant must cover itself")
 	}
 }
 

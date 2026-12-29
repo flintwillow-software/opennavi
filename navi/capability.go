@@ -81,7 +81,10 @@ const Wildcard = "*"
 //	read:<type>.<field> reading one field (a sensitive field needs its own
 //	                    grant; a type grant does not imply it)
 //	act:<type>.<action> performing a declared action on a type
-//	call:<tool>         calling a declared tool
+//	call:<tool>         calling a declared tool of THIS navi
+//	call:<svc>.<op>     calling one operation of a service this navi SERVES
+//	                    (ADR 0064 decision 3) — one verb, two namespaces:
+//	                    a bare name is a tool, a dotted one an operation
 //	pub:<topic>         publishing to a declared topic or namespace
 //	sub:<topic>         subscribing to a declared topic or namespace
 //	send:<peer>         sending a point-to-point message to a declared peer
@@ -118,6 +121,17 @@ func Act(typeName, action string) Capability {
 // Call is the capability to call a declared tool.
 func Call(toolName string) Capability {
 	return Capability{Verb: VerbCall, Target: strings.TrimSpace(toolName)}
+}
+
+// CallOp is the capability to call one operation of a SERVICE a navi serves
+// (ADR 0064 decision 3): `call:<service>.<op>`, e.g. `call:discord.post`. It is
+// the same `call:` verb as Call, because a navi provider's exposure IS a tool
+// call — the operation maps 1:1 to a declared tool — and the vocabulary stays
+// one closed set (ADR 0021 decision 11). The dotted target is what keeps the
+// two apart: a bare name is a tool of THIS navi, a `<service>.<op>` target is
+// an operation of a service it serves.
+func CallOp(serviceName, operation string) Capability {
+	return Capability{Verb: VerbCall, Target: joinTarget(serviceName, operation)}
 }
 
 // Pub is the capability to publish to a declared topic or namespace
@@ -177,10 +191,21 @@ func (c Capability) Validate() error {
 		if target == Wildcard {
 			return nil
 		}
-		if strings.Contains(target, ".") {
-			return fmt.Errorf("%w: %s target %q is a tool name, not a path", ErrInvalid, c.Verb, target)
+		// A call target is EITHER a bare tool name (`shell_exec`) — a tool of
+		// this navi — OR a service-qualified operation (`discord.post`,
+		// ADR 0064 decision 3), which is what a navi provider's exposure is
+		// authorized as. Anything deeper is neither.
+		switch segments := strings.Split(target, "."); len(segments) {
+		case 1:
+			return nil
+		case 2:
+			if segments[0] == "" || segments[1] == "" {
+				return fmt.Errorf("%w: %s target %q needs a service and an operation", ErrInvalid, c.Verb, target)
+			}
+			return nil
+		default:
+			return fmt.Errorf("%w: %s target %q is not a tool name or <service>.<op>", ErrInvalid, c.Verb, target)
 		}
-		return nil
 	case VerbRead:
 		switch segments := strings.Split(target, "."); len(segments) {
 		case 1:

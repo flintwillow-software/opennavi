@@ -367,7 +367,7 @@ func TestServiceGateRefusesAVerifiedCaller(t *testing.T) {
 		Declaration: testDeclaration(t),
 		Backend:     be,
 		Verify:      keyedVerifier(ref, pub),
-		Allow: func(principal.Ref) error {
+		Allow: func(principal.Ref, string) error {
 			return errors.New("not on the guest list")
 		},
 	})

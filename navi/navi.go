@@ -32,6 +32,7 @@ import (
 	"github.com/flintwillow-software/opennavi/model"
 	"github.com/flintwillow-software/opennavi/portal"
 	"github.com/flintwillow-software/opennavi/principal"
+	"github.com/flintwillow-software/opennavi/service"
 	"github.com/flintwillow-software/opennavi/skill"
 	"github.com/flintwillow-software/opennavi/thought"
 	"github.com/flintwillow-software/opennavi/tool"
@@ -164,6 +165,18 @@ type Navi struct {
 	// peerSendLive is the egress gate navi_send was built through
 	// (PeerSendTool); the peer link flips it at Start/Stop.
 	peerSendLive *connector.Live[*peerLink]
+
+	// serviceName / serviceOps / serviceDecl are the navi-as-provider
+	// declaration (WithService, ADR 0064 decision 2): the service this navi
+	// SERVES, composed from a subset of its already-declared tools. An empty
+	// serviceName serves nothing — the fail-closed default — and serviceDecl is
+	// the composed declaration, resolved at Validate and assembly so the derived
+	// ceiling can include its `call:<svc>.<op>` capabilities. serviceProvider is
+	// the running door, resolved at serve from the peer host.
+	serviceName     string
+	serviceOps      []string
+	serviceDecl     *service.Declaration
+	serviceProvider *serviceProvider
 
 	// shortTermMemory records the WithShortTermMemory declaration.
 	shortTermMemory bool
@@ -938,6 +951,33 @@ func (n *Navi) serve(ctx context.Context) error {
 			started = append(started, func() {
 				if err := ph.Stop(); err != nil {
 					n.log.Error("peer host stop", "host", name, "err", err)
+				}
+			})
+		}
+	}
+
+	// The service provider (NAVI-563 U6, ADR 0064) starts AFTER the peer host:
+	// it registers the service protocol's stream handler on the host the navi
+	// owns, so a peer can call the navi's declared capabilities. It runs only
+	// when the navi declared a service (WithService); a declaration without a
+	// host or a trust source is a start-time failure recorded in the health
+	// view, because there is nothing to speak the protocol on and no pinned key
+	// to verify a caller against.
+	if sp, err := n.serviceProviderFor(); err != nil {
+		n.log.Error("service provider not started; continuing", "err", err)
+		health = append(health, ConnectorHealth{Name: "service", State: ConnectorFailed,
+			Reason: err.Error()})
+	} else if sp != nil {
+		name, addr := describeHealth(sp)
+		if err := sp.Start(ctx, cdeps); err != nil {
+			n.log.Error("service provider start failed; continuing", "service", name, "err", err)
+			health = append(health, ConnectorHealth{Name: name, State: ConnectorFailed, Addr: addr, Reason: err.Error()})
+		} else {
+			n.setServiceProvider(sp)
+			health = append(health, ConnectorHealth{Name: name, State: ConnectorOK, Addr: addr})
+			started = append(started, func() {
+				if err := sp.Stop(); err != nil {
+					n.log.Error("service provider stop", "service", name, "err", err)
 				}
 			})
 		}
