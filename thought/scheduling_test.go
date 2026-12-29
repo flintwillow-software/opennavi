@@ -780,3 +780,274 @@ func TestSteerInstructionPointsAtTheSkillGuidance(t *testing.T) {
 		t.Errorf("SteerInstruction is %d chars — it is restating the procedure rather than pointing at it", len(SteerInstruction))
 	}
 }
+
+// ── NAVI-949: a steered victim that parks itself keeps its release edge ──
+//
+// The auto-loaded core_thoughts guidance ("Being interrupted", step 3) tells a
+// steered thought to obey by parking itself: thoughts_update status=pause with
+// a stated reason. That lands in applyLifecycleLocked → parkLocked(ParkDeliberate)
+// — which used to OVERWRITE the ParkPreempted/preemptor edge Queue.preempt had
+// stamped, so IsPreemptionPark() went false and resumeVictimsOf skipped the
+// victim when the preemptor finished: the obedient path was the stranded one
+// (S5 sat paused 9 hours on navi-dock). The park keeps a LIVE preemption edge
+// and records the stated reason in ParkNote instead.
+
+// steerVictimSelfPark is the NAVI-949 setup: a running victim is steered by a
+// strictly-higher-priority arrival (the queue stamps the edge and delivers the
+// instruction) and then OBEYS by parking itself through thoughts_update with a
+// reason, without the pool ever parking it. It returns the queue with the
+// victim paused and the preemptor still running.
+func steerVictimSelfPark(t *testing.T, reason string) (*Queue, *Thought) {
+	t.Helper()
+	q, err := NewQueue(Config{MaxConcurrent: 1, SlotExhaustion: PolicyQueue}, NewMemoryStore())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = q.Enqueue(newThought("victim", 5))
+	if _, ok := q.Dequeue(); !ok {
+		t.Fatal("victim not claimable")
+	}
+	_ = q.Enqueue(newThought("preemptor", 1))
+	steered, _ := q.GetThought("victim")
+	if !steered.SteerRequested || steered.PreemptedBy != "preemptor" || steered.ParkReason != ParkPreempted {
+		t.Fatalf("setup: victim not steered with the preemption edge: SteerRequested=%v PreemptedBy=%q ParkReason=%q",
+			steered.SteerRequested, steered.PreemptedBy, steered.ParkReason)
+	}
+	// The victim obeys the steer instruction: finish the step, then park
+	// itself with a stated reason.
+	if err := q.Update(ThoughtUpdate{ID: "victim", Action: ActionPause, Reason: reason}); err != nil {
+		t.Fatalf("steered victim self-park: %v", err)
+	}
+	parked, _ := q.GetThought("victim")
+	if parked.Status != ThoughtPaused {
+		t.Fatalf("victim status = %q, want paused after self-park", parked.Status)
+	}
+	return q, parked
+}
+
+// TestSteeredVictimSelfParkKeepsPreemptionEdge: a steered victim that parks
+// itself through thoughts_update pause + reason keeps the preemption park, so
+// its preemptor completing resumes it (NAVI-949).
+func TestSteeredVictimSelfParkKeepsPreemptionEdge(t *testing.T) {
+	q, parked := steerVictimSelfPark(t, "yielding to more urgent work")
+	if parked.ParkReason != ParkPreempted {
+		t.Fatalf("park reason = %q, want %q — a self-park while steered must not overwrite the live edge",
+			parked.ParkReason, ParkPreempted)
+	}
+	if parked.PreemptedBy != "preemptor" {
+		t.Fatalf("PreemptedBy = %q, want preemptor — the release edge was lost", parked.PreemptedBy)
+	}
+	if !parked.IsPreemptionPark() {
+		t.Fatal("a steered victim that self-parked is no longer a preemption park — resumeVictimsOf will skip it")
+	}
+
+	// The preemptor takes the freed slot and finishes.
+	if got, ok := q.Dequeue(); !ok || got.ID != "preemptor" {
+		t.Fatalf("Dequeue after the victim's park = %v (ok=%v), want the preemptor", got, ok)
+	}
+	if err := q.Complete("preemptor", "done"); err != nil {
+		t.Fatal(err)
+	}
+	victim, _ := q.GetThought("victim")
+	if victim.Status != ThoughtPending {
+		t.Fatalf("victim status = %q, want pending — the preemptor finishing must release the self-parked victim", victim.Status)
+	}
+	if victim.PreemptedBy != "" || victim.ParkReason != "" {
+		t.Fatalf("release edge not cleared on resume: PreemptedBy=%q ParkReason=%q", victim.PreemptedBy, victim.ParkReason)
+	}
+}
+
+// TestSteeredVictimSelfParkPreservesStatedReason: the obedient path's stated
+// reason survives the park in ParkNote — the reason is recorded without the
+// queue's own enum (which drives auto-resume) being rewritten (NAVI-949).
+func TestSteeredVictimSelfParkPreservesStatedReason(t *testing.T) {
+	const reason = "yielding to more urgent work: migration half applied, next step in handoff"
+	_, parked := steerVictimSelfPark(t, reason)
+	if parked.ParkNote != reason {
+		t.Fatalf("ParkNote = %q, want the stated reason %q", parked.ParkNote, reason)
+	}
+	// ParkNote and HandoffNote are separate: a stated reason is not a handoff.
+	if parked.HandoffNote == "" {
+		t.Fatal("the self-park lost the handoff floor")
+	}
+	// A full pool-level ride: the reason survives the preemptor completing and
+	// the victim being resumed (resume clears the park's note with the park).
+	q, _ := steerVictimSelfPark(t, reason)
+	_, _ = q.Dequeue()
+	if err := q.Complete("preemptor", "done"); err != nil {
+		t.Fatal(err)
+	}
+	resumed, _ := q.GetThought("victim")
+	if resumed.Status != ThoughtPending {
+		t.Fatalf("victim status = %q, want pending after its preemptor completed", resumed.Status)
+	}
+	if resumed.ParkNote != "" {
+		t.Fatalf("ParkNote after resume = %q, want cleared with the park", resumed.ParkNote)
+	}
+}
+
+// TestDeliberatePauseWithNoLivePreemptorStaysParked: the fix must not make
+// ordinary deliberate pauses auto-resumable. A thought that was never steered
+// parks deliberately through thoughts_update, and no later completion revives
+// it (NAVI-949, ADR 0035 decision 8).
+func TestDeliberatePauseWithNoLivePreemptorStaysParked(t *testing.T) {
+	q, err := NewQueue(Config{MaxConcurrent: 1, SlotExhaustion: PolicyQueue}, NewMemoryStore())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = q.Enqueue(newThought("shelf", 5))
+	if _, ok := q.Dequeue(); !ok {
+		t.Fatal("shelf not claimable")
+	}
+	// No preemptor, no edge: a plain deliberate pause.
+	if err := q.Update(ThoughtUpdate{ID: "shelf", Action: ActionPause, Reason: "not actionable: an echo"}); err != nil {
+		t.Fatal(err)
+	}
+	parked, _ := q.GetThought("shelf")
+	if parked.ParkReason != ParkDeliberate {
+		t.Fatalf("park reason = %q, want %q — a deliberate pause with no live preemptor stays deliberate",
+			parked.ParkReason, ParkDeliberate)
+	}
+	if parked.IsPreemptionPark() {
+		t.Fatal("a deliberate pause must not be treated as a preemption park")
+	}
+	if parked.ParkNote != "not actionable: an echo" {
+		t.Fatalf("ParkNote = %q, want the stated reason", parked.ParkNote)
+	}
+
+	// Even another thought completing does nothing to it, and a restart keeps
+	// it paused (a deliberate park survives a restart).
+	_ = q.Enqueue(newThought("other", 1))
+	if got, ok := q.Dequeue(); !ok || got.ID != "other" {
+		t.Fatalf("Dequeue = %v (ok=%v), want other", got, ok)
+	}
+	if err := q.Complete("other", "done"); err != nil {
+		t.Fatal(err)
+	}
+	after, _ := q.GetThought("shelf")
+	if after.Status != ThoughtPaused {
+		t.Fatalf("shelf status = %q, want paused — a deliberate pause is never auto-resumed", after.Status)
+	}
+	if _, ok := q.Dequeue(); ok {
+		t.Fatal("the deliberately paused thought became claimable")
+	}
+}
+
+// TestDeliberateParkWithStalePreemptedByDoesNotResume: a record that carries a
+// stale PreemptedBy — its preemptor is complete, cancelled, failed, went
+// dormant as a conversation, or names no thought at all — must still park
+// deliberately. The guard that keeps a live edge is narrow on purpose: a loose
+// one would have resurrected deliberate work whenever a record happened to
+// carry a dead field (NAVI-949).
+func TestDeliberateParkWithStalePreemptedByDoesNotResume(t *testing.T) {
+	// each case prepares the preemptor state so that `preemptor` is NOT live
+	// when the victim parks, and returns the id the edge should name.
+	cases := []struct {
+		name       string
+		setup      func(t *testing.T, q *Queue) (edge string, release func(t *testing.T, q *Queue))
+		wantPaused bool
+	}{
+		{
+			name: "preemptor already complete",
+			setup: func(t *testing.T, q *Queue) (string, func(t *testing.T, q *Queue)) {
+				_ = q.Enqueue(newThought("preemptor", 1))
+				if got, ok := q.Dequeue(); !ok || got.ID != "preemptor" {
+					t.Fatalf("Dequeue = %v (ok=%v), want preemptor", got, ok)
+				}
+				if err := q.Complete("preemptor", "done"); err != nil {
+					t.Fatal(err)
+				}
+				return "preemptor", func(*testing.T, *Queue) {}
+			},
+		},
+		{
+			name: "preemptor unknown",
+			setup: func(t *testing.T, q *Queue) (string, func(t *testing.T, q *Queue)) {
+				return "never-existed", func(*testing.T, *Queue) {}
+			},
+		},
+		{
+			// A conversation that went dormant at EndTurn has RELEASED its
+			// preemption hold (ADR 0050 decision 7; EndTurn calls
+			// resumeVictimsOf when it rests), so it is not a live preemptor:
+			// a park on top of that edge is deliberate.
+			name: "preemptor is a dormant conversation",
+			setup: func(t *testing.T, q *Queue) (string, func(t *testing.T, q *Queue)) {
+				_ = q.Enqueue(conversationThought("preemptor", 1))
+				if got, ok := q.Dequeue(); !ok || got.ID != "preemptor" {
+					t.Fatalf("Dequeue = %v (ok=%v), want the conversation", got, ok)
+				}
+				awaitInput(t, q, "preemptor")
+				return "preemptor", func(t *testing.T, q *Queue) {
+					// Closing the dormant conversation must not resurrect the
+					// deliberately parked thought either.
+					if err := q.CloseAwaiting("preemptor", "portal"); err != nil {
+						t.Fatal(err)
+					}
+				}
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// The victim runs first and stays running while the preemptor is
+			// set up in the non-live state.
+			q, err := NewQueue(Config{MaxConcurrent: 2, SlotExhaustion: PolicyQueue}, NewMemoryStore())
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = q.Enqueue(newThought("victim", 5))
+			if got, ok := q.Dequeue(); !ok || got.ID != "victim" {
+				t.Fatalf("Dequeue = %v (ok=%v), want victim", got, ok)
+			}
+			edge, release := tc.setup(t, q)
+
+			// Plant the STALE edge on the running victim (the shape a crashed
+			// or half-restored record would have: preempted by a thought that
+			// is no longer live).
+			q.mu.Lock()
+			live, _ := q.findRunning("victim")
+			live.PreemptedBy = edge
+			live.ParkReason = ParkPreempted
+			q.mu.Unlock()
+
+			// The victim parks itself. With no live edge the pause is
+			// deliberate, whatever stale fields the record carries.
+			if err := q.Update(ThoughtUpdate{ID: "victim", Action: ActionPause, Reason: "superseded"}); err != nil {
+				t.Fatal(err)
+			}
+			got, _ := q.GetThought("victim")
+			if got.ParkReason != ParkDeliberate {
+				t.Fatalf("park reason = %q, want %q — a stale PreemptedBy does not make a park preemptive",
+					got.ParkReason, ParkDeliberate)
+			}
+			if got.IsPreemptionPark() {
+				t.Fatal("a deliberate park with a stale PreemptedBy is not a preemption park")
+			}
+
+			// Retiring the edge's preemptor must not resume the thought.
+			release(t, q)
+			after, _ := q.GetThought("victim")
+			if after.Status != ThoughtPaused {
+				t.Fatalf("status = %q, want paused — a deliberate park never auto-resumes", after.Status)
+			}
+		})
+	}
+}
+
+// TestSteeredVictimSelfParkSurvivesThePreemptorsFailure: the release path is
+// the same one the pool's ParkWithHandoff takes, so a preemptor that FAILS
+// rather than completes releases the self-parked victim too (NAVI-949).
+func TestSteeredVictimSelfParkSurvivesThePreemptorsFailure(t *testing.T) {
+	q, _ := steerVictimSelfPark(t, "yielding to more urgent work")
+	if got, ok := q.Dequeue(); !ok || got.ID != "preemptor" {
+		t.Fatalf("Dequeue = %v (ok=%v), want preemptor", got, ok)
+	}
+	if err := q.Fail("preemptor", "boom"); err != nil {
+		t.Fatal(err)
+	}
+	victim, _ := q.GetThought("victim")
+	if victim.Status != ThoughtPending {
+		t.Fatalf("victim status = %q, want pending — a failed preemptor must release the self-parked victim", victim.Status)
+	}
+}
