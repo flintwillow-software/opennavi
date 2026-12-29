@@ -156,6 +156,20 @@ func (s Schema) Raw() json.RawMessage {
 // definition's InputSchema as a decoded JSON object.
 type Handler func(ctx context.Context, args map[string]any) (string, error)
 
+// StreamHandler executes a tool call as a SUBSCRIPTION — the streaming
+// counterpart of Handler (ADR 0063 decision 1, ADR 0064 decision 5). It is
+// OPTIONAL and SEPARATE from Handler rather than a widening of it, so a tool
+// that answers once keeps declaring Handler alone.
+//
+// The handler calls sink once per chunk and returns when the subscription
+// ends; a sink error means the stream is broken and the handler is expected to
+// stop. There is no resumption and no per-subscription state (ADR 0063
+// decision 3): a dropped stream ends the subscription, and a re-subscription
+// is a new call. A tool that declares no StreamHandler cannot stream, so a
+// service operation declared as a stream over such a tool is refused with
+// service.ErrNotStreaming rather than silently answered with nothing.
+type StreamHandler func(ctx context.Context, args map[string]any, sink func(chunk string) error) error
+
 // Def is the complete self-describing metadata descriptor for one
 // tool — the field-for-field mirror of the runtime ToolDefinition's
 // public fields (see the package note for prepareArguments).
@@ -207,4 +221,14 @@ func (d Def) Namespace() string {
 type Tool struct {
 	Def     Def
 	Handler Handler
+	// StreamHandler is the tool's OPTIONAL subscription half (ADR 0063
+	// decision 1, ADR 0064 open question 2): a service may declare the tool's
+	// operation a STREAM, and the handler then answers the call with a sequence
+	// of chunks instead of one result. Nil — the default — means the tool is
+	// request/response only, and a service operation declared a stream over a
+	// tool that declares none is refused (service.ErrNotStreaming) rather than
+	// answered with nothing. A tool declares streaming by declaring it here,
+	// so the streaming surface is as visible in the composition as the rest of
+	// the capability surface (ADR 0006/0013).
+	StreamHandler StreamHandler
 }

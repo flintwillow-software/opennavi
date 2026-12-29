@@ -50,7 +50,16 @@ func (n *Navi) buildRegistry() (*registry.Registry, error) {
 		if err != nil {
 			return nil, fmt.Errorf("navi: tool %q: %w", t.Def.Name, err)
 		}
-		if err := reg.Register(def, registry.Handler(t.Handler)); err != nil {
+		// A tool's OPTIONAL subscription half is carried through to the
+		// registry (ADR 0063 decision 1): a tool that declares a
+		// StreamHandler can serve a declared stream operation, and one that
+		// declares none is request/response only — the registry then refuses a
+		// stream call with ErrNotStreaming rather than answering with nothing.
+		opts := make([]registry.Option, 0, 1)
+		if t.StreamHandler != nil {
+			opts = append(opts, registry.WithStreamHandler(registry.StreamHandler(t.StreamHandler)))
+		}
+		if err := reg.Register(def, registry.Handler(t.Handler), opts...); err != nil {
 			return nil, fmt.Errorf("navi: register tool %q: %w", t.Def.Name, err)
 		}
 	}

@@ -174,7 +174,7 @@ type Navi struct {
 	// ceiling can include its `call:<svc>.<op>` capabilities. serviceProvider is
 	// the running door, resolved at serve from the peer host.
 	serviceName     string
-	serviceOps      []string
+	serviceOps      []ServiceOp
 	serviceDecl     *service.Declaration
 	serviceProvider *serviceProvider
 
