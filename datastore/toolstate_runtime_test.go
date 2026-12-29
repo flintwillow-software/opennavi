@@ -121,6 +121,7 @@ type fakeBackend struct{ sink *fakeSink }
 func (b fakeBackend) Thoughts() Thoughts   { return nil }
 func (b fakeBackend) ToolState() ToolState { return b.sink }
 func (b fakeBackend) Memory() Memory       { return nil }
+func (b fakeBackend) Outbox() PeerOutbox   { return nil }
 
 func testHandle(sink *fakeSink, cfg WriterConfig) *Datastore {
 	h := NewDatastore()

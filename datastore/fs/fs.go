@@ -12,6 +12,8 @@
 //	todos/<naviID>/<todoID>.md        frontmatter = the item, body = its text
 //	notes/<naviID>/<noteID>.md        frontmatter = title/tags/timestamps, body verbatim
 //	memory/<scope>/<id>.md            frontmatter = scope/subject/tags/importance/expiry, body = content
+//	peer-outbox/<naviID>/<id>.md      frontmatter = recipient/seq/times, body = base64 sealed envelope
+//	peer-outbox/<naviID>/seq/<peer>.json   the per-peer sequence high-water mark
 //
 // # Two structural properties
 //
@@ -59,13 +61,15 @@ const ParamPath = "path"
 
 // Directory and file names of the layout above.
 const (
-	dirThoughts  = "thoughts"
-	dirTodos     = "todos"
-	dirNotes     = "notes"
-	dirMemory    = "memory"
-	thoughtFile  = "thought.md"
-	manifestFile = "manifest.md"
-	lockFile     = ".lock"
+	dirThoughts   = "thoughts"
+	dirTodos      = "todos"
+	dirNotes      = "notes"
+	dirMemory     = "memory"
+	dirPeerOutbox = "peer-outbox"
+	dirOutboxSeq  = "seq"
+	thoughtFile   = "thought.md"
+	manifestFile  = "manifest.md"
+	lockFile      = ".lock"
 )
 
 // Candidate returns the backend descriptor. It is marked default: ADR 0011
@@ -137,6 +141,7 @@ func New(root string) (*Backend, error) {
 		filepath.Join(abs, dirTodos),
 		filepath.Join(abs, dirNotes),
 		filepath.Join(abs, dirMemory),
+		filepath.Join(abs, dirPeerOutbox),
 	} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return nil, fmt.Errorf("fs: create %s: %w", dir, err)
@@ -177,6 +182,7 @@ func (b *Backend) noteBodyRead() { atomic.AddInt64(&b.bodyReads, 1) }
 func (b *Backend) Thoughts() datastore.Thoughts   { return thoughts{b} }
 func (b *Backend) ToolState() datastore.ToolState { return toolState{b} }
 func (b *Backend) Memory() datastore.Memory       { return memory{b} }
+func (b *Backend) Outbox() datastore.PeerOutbox   { return outbox{b} }
 
 // ── files ───────────────────────────────────────────────────────────────
 
