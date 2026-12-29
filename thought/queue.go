@@ -1001,12 +1001,13 @@ func (q *Queue) park(id string, checkpoint []byte, reason ParkReason, withNote b
 // resumed it by hand.
 //
 // The guard is deliberately narrow. A park with no live edge — no PreemptedBy,
-// a preemptor already complete/failed/cancelled, or one that no longer exists
-// — is an unambiguous choice and stamps its own reason as before: a deliberate
-// pause is never auto-resumed (ADR 0035 decision 8), whatever stale fields a
-// record carries. ParkInterrupted is the one park that supersedes a pending
-// preemption (the shutdown itself resumes the victim, so the release edge is
-// stale and is cleared).
+// a preemptor already complete/failed/cancelled/awaiting_input (a dormant
+// conversation has released its hold, ADR 0050 decision 7), or one that no
+// longer exists — is an unambiguous choice and stamps its own reason as before:
+// a deliberate pause is never auto-resumed (ADR 0035 decision 8), whatever
+// stale fields a record carries. ParkInterrupted is the one park that
+// supersedes a pending preemption (the shutdown itself resumes the victim, so
+// the release edge is stale and is cleared).
 func (q *Queue) parkLocked(id string, checkpoint []byte, reason ParkReason, withNote bool, note string, evts *[]Event) error {
 	t, idx := q.findRunning(id)
 	if t == nil {
@@ -1084,15 +1085,20 @@ func (q *Queue) parkLocked(id string, checkpoint []byte, reason ParkReason, with
 
 // hasLivePreemptionEdgeLocked reports whether t is running under a live
 // preemption edge: Queue.preempt stamped ParkPreempted and a PreemptedBy, and
-// the thought named by PreemptedBy exists and is still live (not complete,
-// cancelled, or failed). Caller holds q.mu.
+// the thought named by PreemptedBy exists and still HOLDS the edge. Caller
+// holds q.mu.
 //
-// Liveness is deliberately strict, because the edge is what makes the park
-// auto-resumable: a preemptor that already reached a terminal state would
-// never release the victim, and a PreemptedBy naming nothing is a dangling
-// string — neither is a preemption still owed a resume, so a park on top of it
-// is a plain park. This mirrors IsPreemptionPark()'s structural test, with the
-// extra live-preemptor check keeping a stale record from being kept alive.
+// "Holds the edge" excludes every state the queue treats as having released a
+// preemption hold: complete, cancelled, and failed are terminal; an
+// awaiting_input conversation went dormant at EndTurn and released its hold
+// there (ADR 0050 decision 7 — EndTurn calls resumeVictimsOf when the
+// conversation comes to rest), so it must not keep a steered victim
+// auto-resumable through an idle chat. A PreemptedBy naming nothing is a
+// dangling string. None of those is a preemption still owed a resume, so a
+// park on top of one is a plain park.
+//
+// This mirrors IsPreemptionPark()'s structural test, with the extra
+// live-preemptor check keeping a stale record from being kept alive.
 func (q *Queue) hasLivePreemptionEdgeLocked(t *Thought) bool {
 	if t == nil || t.ParkReason != ParkPreempted || t.PreemptedBy == "" {
 		return false
@@ -1102,7 +1108,7 @@ func (q *Queue) hasLivePreemptionEdgeLocked(t *Thought) bool {
 		return false
 	}
 	switch by.Status {
-	case ThoughtComplete, ThoughtCancelled, ThoughtFailed:
+	case ThoughtComplete, ThoughtCancelled, ThoughtFailed, ThoughtAwaitingInput:
 		return false
 	}
 	return true
@@ -1133,7 +1139,11 @@ func (q *Queue) pendingDependentsLocked(id string) []string {
 // not written one of its own. Caller holds q.mu. No model call: this is the
 // whole point of the floor — it must land even when the victim was mid-step
 // and could not respond. reason names the cause in the note, so a shutdown
-// park does not tell the resumed thought it was preempted by urgent work.
+// park does not tell the resumed thought it was preempted by urgent work. A
+// steered victim that parked itself keeps its ParkPreempted edge (NAVI-949)
+// and gets this same floor with reason ParkDeliberate (the caller's reason),
+// which writes the "more urgent work" wording — correct, because the edge that
+// survived IS the recorded interruption the victim will resume from.
 func (q *Queue) applyHandoffFloor(t *Thought, reason ParkReason) {
 	if t.HandoffNote != "" {
 		return // the thought's own handoff is the ceiling; do not clobber it

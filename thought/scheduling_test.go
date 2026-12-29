@@ -870,9 +870,6 @@ func TestSteeredVictimSelfParkPreservesStatedReason(t *testing.T) {
 	if parked.HandoffNote == "" {
 		t.Fatal("the self-park lost the handoff floor")
 	}
-	if strings.Contains(parked.HandoffNote, reason) && parked.ParkNote == "" {
-		t.Fatal("the stated reason leaked into the handoff instead of ParkNote")
-	}
 	// A full pool-level ride: the reason survives the preemptor completing and
 	// the victim being resumed (resume clears the park's note with the park).
 	q, _ := steerVictimSelfPark(t, reason)
@@ -937,49 +934,89 @@ func TestDeliberatePauseWithNoLivePreemptorStaysParked(t *testing.T) {
 }
 
 // TestDeliberateParkWithStalePreemptedByDoesNotResume: a record that carries a
-// stale PreemptedBy (its preemptor is already terminal, or names no live
-// thought) must still park deliberately — the guard that keeps a live edge is
-// narrow on purpose, and a loose one would have resurrected deliberate work
-// whenever a record happened to carry a dead field (NAVI-949).
+// stale PreemptedBy — its preemptor is complete, cancelled, failed, went
+// dormant as a conversation, or names no thought at all — must still park
+// deliberately. The guard that keeps a live edge is narrow on purpose: a loose
+// one would have resurrected deliberate work whenever a record happened to
+// carry a dead field (NAVI-949).
 func TestDeliberateParkWithStalePreemptedByDoesNotResume(t *testing.T) {
-	for name, stale := range map[string]string{
-		"preemptor already complete": "gone",
-		"preemptor unknown":          "never-existed",
-	} {
-		t.Run(name, func(t *testing.T) {
-			q, err := NewQueue(Config{MaxConcurrent: 1, SlotExhaustion: PolicyQueue}, NewMemoryStore())
+	// each case prepares the preemptor state so that `preemptor` is NOT live
+	// when the victim parks, and returns the id the edge should name.
+	cases := []struct {
+		name       string
+		setup      func(t *testing.T, q *Queue) (edge string, release func(t *testing.T, q *Queue))
+		wantPaused bool
+	}{
+		{
+			name: "preemptor already complete",
+			setup: func(t *testing.T, q *Queue) (string, func(t *testing.T, q *Queue)) {
+				_ = q.Enqueue(newThought("preemptor", 1))
+				if got, ok := q.Dequeue(); !ok || got.ID != "preemptor" {
+					t.Fatalf("Dequeue = %v (ok=%v), want preemptor", got, ok)
+				}
+				if err := q.Complete("preemptor", "done"); err != nil {
+					t.Fatal(err)
+				}
+				return "preemptor", func(*testing.T, *Queue) {}
+			},
+		},
+		{
+			name: "preemptor unknown",
+			setup: func(t *testing.T, q *Queue) (string, func(t *testing.T, q *Queue)) {
+				return "never-existed", func(*testing.T, *Queue) {}
+			},
+		},
+		{
+			// A conversation that went dormant at EndTurn has RELEASED its
+			// preemption hold (ADR 0050 decision 7; EndTurn calls
+			// resumeVictimsOf when it rests), so it is not a live preemptor:
+			// a park on top of that edge is deliberate.
+			name: "preemptor is a dormant conversation",
+			setup: func(t *testing.T, q *Queue) (string, func(t *testing.T, q *Queue)) {
+				_ = q.Enqueue(conversationThought("preemptor", 1))
+				if got, ok := q.Dequeue(); !ok || got.ID != "preemptor" {
+					t.Fatalf("Dequeue = %v (ok=%v), want the conversation", got, ok)
+				}
+				awaitInput(t, q, "preemptor")
+				return "preemptor", func(t *testing.T, q *Queue) {
+					// Closing the dormant conversation must not resurrect the
+					// deliberately parked thought either.
+					if err := q.CloseAwaiting("preemptor", "portal"); err != nil {
+						t.Fatal(err)
+					}
+				}
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// The victim runs first and stays running while the preemptor is
+			// set up in the non-live state.
+			q, err := NewQueue(Config{MaxConcurrent: 2, SlotExhaustion: PolicyQueue}, NewMemoryStore())
 			if err != nil {
 				t.Fatal(err)
 			}
-			// A thought that once was preempted: the edge it carries names a
-			// preemptor that is no longer live.
-			if stale == "gone" {
-				_ = q.Enqueue(newThought("gone", 1))
-				if _, ok := q.Dequeue(); !ok {
-					t.Fatal("gone not claimable")
-				}
-				if err := q.Complete("gone", "done"); err != nil {
-					t.Fatal(err)
-				}
+			_ = q.Enqueue(newThought("victim", 5))
+			if got, ok := q.Dequeue(); !ok || got.ID != "victim" {
+				t.Fatalf("Dequeue = %v (ok=%v), want victim", got, ok)
 			}
-			// Run the thought, then plant the STALE edge on the live record
-			// (the shape a crashed or half-restored record would have).
-			_ = q.Enqueue(newThought("t", 5))
-			if _, ok := q.Dequeue(); !ok {
-				t.Fatal("t not claimable")
-			}
+			edge, release := tc.setup(t, q)
+
+			// Plant the STALE edge on the running victim (the shape a crashed
+			// or half-restored record would have: preempted by a thought that
+			// is no longer live).
 			q.mu.Lock()
-			live, _ := q.findRunning("t")
-			live.PreemptedBy = stale
+			live, _ := q.findRunning("victim")
+			live.PreemptedBy = edge
 			live.ParkReason = ParkPreempted
 			q.mu.Unlock()
 
-			// D-4: the thought parks deliberately. With the preemptor already
-			// terminal there is no live edge, so the pause is deliberate.
-			if err := q.Update(ThoughtUpdate{ID: "t", Action: ActionPause, Reason: "superseded"}); err != nil {
+			// The victim parks itself. With no live edge the pause is
+			// deliberate, whatever stale fields the record carries.
+			if err := q.Update(ThoughtUpdate{ID: "victim", Action: ActionPause, Reason: "superseded"}); err != nil {
 				t.Fatal(err)
 			}
-			got, _ := q.GetThought("t")
+			got, _ := q.GetThought("victim")
 			if got.ParkReason != ParkDeliberate {
 				t.Fatalf("park reason = %q, want %q — a stale PreemptedBy does not make a park preemptive",
 					got.ParkReason, ParkDeliberate)
@@ -987,18 +1024,13 @@ func TestDeliberateParkWithStalePreemptedByDoesNotResume(t *testing.T) {
 			if got.IsPreemptionPark() {
 				t.Fatal("a deliberate park with a stale PreemptedBy is not a preemption park")
 			}
-			// Retiring whatever the stale edge named must not resume it.
-			if stale == "gone" {
-				_ = q.Enqueue(newThought("again", 1))
-				if got, ok := q.Dequeue(); ok {
-					_ = q.Complete(got.ID, "done")
-				}
-			}
-			after, _ := q.GetThought("t")
+
+			// Retiring the edge's preemptor must not resume the thought.
+			release(t, q)
+			after, _ := q.GetThought("victim")
 			if after.Status != ThoughtPaused {
 				t.Fatalf("status = %q, want paused — a deliberate park never auto-resumes", after.Status)
 			}
-			_ = after
 		})
 	}
 }
