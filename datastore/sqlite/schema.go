@@ -325,6 +325,35 @@ var migrations = []string{
 	// handoff_note (what the next run needs to continue): a shelf reason is
 	// not a handoff.
 	`ALTER TABLE thoughts ADD COLUMN park_note TEXT`,
+	// 23: the durable peer outbox (NAVI-760, ADR 0046 decision 7, ADR 0059
+	// decision 3) — the messages a navi has sent but not yet had
+	// acknowledged, held until they can be resent or expire. One row per
+	// message, primary key (navi_id, id): the ordered writer coalesces by
+	// key and REPLACES, so a single row for a whole mailbox would collapse
+	// distinct messages, which is exactly the defect the per-message key
+	// prevents. `sealed` is the envelope as it goes on the wire — already
+	// ciphertext sealed to the recipient, so it is stored plaintext like a
+	// transcript body is not: there is nothing further to protect. The
+	// index on (navi_id, sent_at) serves the oldest-first load.
+	`CREATE TABLE IF NOT EXISTS peer_outbox (
+		navi_id TEXT NOT NULL,
+		id TEXT NOT NULL,
+		peer TEXT NOT NULL,
+		seq INTEGER NOT NULL,
+		sealed BLOB NOT NULL,
+		sent_at DATETIME NOT NULL,
+		expires_at DATETIME NOT NULL,
+		PRIMARY KEY (navi_id, id)
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_peer_outbox_sent ON peer_outbox(navi_id, sent_at)`,
+	// The per-peer sequence high-water mark: one row per peer, where replace
+	// semantics is correct (latest wins), unlike a message.
+	`CREATE TABLE IF NOT EXISTS peer_outbox_seq (
+		navi_id TEXT NOT NULL,
+		peer TEXT NOT NULL,
+		seq INTEGER NOT NULL,
+		PRIMARY KEY (navi_id, peer)
+	)`,
 }
 
 // migrate applies pending migrations inside a transaction. Max schema

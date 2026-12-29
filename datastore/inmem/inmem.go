@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/flintwillow-software/opennavi/datastore"
+	"github.com/flintwillow-software/opennavi/principal"
 	"github.com/flintwillow-software/opennavi/thought"
 )
 
@@ -38,6 +39,8 @@ type Backend struct {
 	todos       map[string][]datastore.Todo
 	notes       map[string][]datastore.Note
 	memories    map[string]datastore.MemoryRecord
+	outboxMsgs  map[principal.Ref]map[string]datastore.PeerOutboxRecord
+	outboxSeqs  map[principal.Ref]map[string]uint64
 	// bodyReads counts transcript body loads, for the conformance suite's
 	// metadata-without-bodies proof (it implements
 	// conformance.ReadReporter). Metadata lookups deliberately do not
@@ -54,6 +57,8 @@ func New() *Backend {
 		todos:       map[string][]datastore.Todo{},
 		notes:       map[string][]datastore.Note{},
 		memories:    map[string]datastore.MemoryRecord{},
+		outboxMsgs:  map[principal.Ref]map[string]datastore.PeerOutboxRecord{},
+		outboxSeqs:  map[principal.Ref]map[string]uint64{},
 	}
 }
 
@@ -76,6 +81,9 @@ func (b *Backend) ToolState() datastore.ToolState { return toolState{b} }
 
 // Memory returns the memory view.
 func (b *Backend) Memory() datastore.Memory { return memory{b} }
+
+// Outbox returns the durable peer outbox view.
+func (b *Backend) Outbox() datastore.PeerOutbox { return outbox{b} }
 
 // ── thought/transcript ──────────────────────────────────────────────────
 

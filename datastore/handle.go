@@ -4,6 +4,7 @@ import (
 	"errors"
 	"sync"
 
+	"github.com/flintwillow-software/opennavi/principal"
 	"github.com/flintwillow-software/opennavi/thought"
 )
 
@@ -23,6 +24,7 @@ type Datastore struct {
 	thoughts  Thoughts
 	toolState ToolState
 	memory    Memory
+	outbox    PeerOutbox
 	writer    *Writer
 	writerCfg WriterConfig
 	claimed   bool
@@ -47,6 +49,7 @@ func (d *Datastore) Bind(b Backend) {
 	d.thoughts = newThoughtsRAM(b.Thoughts(), w.Submit)
 	d.memory = b.Memory()
 	d.toolState = newToolStateRAM(b.ToolState(), w.Submit)
+	d.outbox = b.Outbox()
 }
 
 // SetWriterConfig configures the ordered writer. It must be called before
@@ -159,6 +162,17 @@ func (d *Datastore) Memory() Memory {
 	return memoryHandle{d}
 }
 
+// Outbox returns the durable peer outbox view. Calling it claims the handle.
+//
+// Unlike tool state it is NOT wrapped in a RAM-first layer: the peer link
+// already holds the pending messages in memory (it must, to retry them on its
+// own cadence), so the view is the persistence mechanism beneath that
+// in-memory queue rather than the read path (ADR 0046 decision 7).
+func (d *Datastore) Outbox() PeerOutbox {
+	d.claim()
+	return peerOutboxHandle{d}
+}
+
 // VectorStore returns the active backend's optional vector index, or nil when
 // it has none (ADR 0040 decision 7).
 //
@@ -227,6 +241,15 @@ func (d *Datastore) toolStateView() (ToolState, error) {
 	return d.toolState, nil
 }
 
+func (d *Datastore) outboxView() (PeerOutbox, error) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if d.outbox == nil {
+		return nil, ErrUnbound
+	}
+	return d.outbox, nil
+}
+
 func (d *Datastore) memoryView() (Memory, error) {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
@@ -293,6 +316,96 @@ func (d *Datastore) DeleteThought(id string) error {
 		Key:       "thoughts/" + id,
 		Apply:     func(b Backend) error { return b.Thoughts().DeleteThought(id) },
 	})
+}
+
+// ── peer-outbox persistence ─────────────────────────────────────────────
+//
+// These feed the ordered writer and read the bound backend, mirroring the
+// thought-row helpers above. They do NOT claim the handle: a navi may run
+// without a datastore, and its peer link then keeps today's memory-only
+// behaviour (ADR 0011).
+//
+// The writer key for a message write is PER MESSAGE — peer_outbox/<id> — never
+// one key for the whole outbox. The ordered writer coalesces by key and
+// REPLACES, so a single key would collapse distinct pending messages into the
+// last one written, losing mail (ADR 0046 decision 7).
+
+// SaveOutboxRecord persists one pending peer message durably, ordered after
+// queued work. It is the synchronous path because the loss of this one write
+// loses a message the sender's Send already returned an id for.
+func (d *Datastore) SaveOutboxRecord(from principal.Ref, rec PeerOutboxRecord) error {
+	clone := cloneOutboxRecord(rec)
+	return d.SubmitSync(Write{
+		Aggregate: AggregatePeerOutbox,
+		Key:       "peer_outbox/" + clone.ID,
+		Apply:     func(b Backend) error { return b.Outbox().SavePending(from, clone) },
+	})
+}
+
+// StageOutboxRecord stages a pending-message write on the ordered writer. It
+// returns immediately: a lost write costs a redelivery the receiver dedupes by
+// id, so it does not need the synchronous path.
+func (d *Datastore) StageOutboxRecord(from principal.Ref, rec PeerOutboxRecord) {
+	clone := cloneOutboxRecord(rec)
+	d.Submit(Write{
+		Aggregate: AggregatePeerOutbox,
+		Key:       "peer_outbox/" + clone.ID,
+		Apply:     func(b Backend) error { return b.Outbox().SavePending(from, clone) },
+	})
+}
+
+// DeleteOutboxRecord removes a pending message (the ack path), staged on the
+// ordered writer under the same per-message key.
+func (d *Datastore) DeleteOutboxRecord(from principal.Ref, id string) {
+	d.Submit(Write{
+		Aggregate: AggregatePeerOutbox,
+		Key:       "peer_outbox/" + id,
+		Apply:     func(b Backend) error { return b.Outbox().RemovePending(from, id) },
+	})
+}
+
+// StageOutboxSeq stages the sender's per-peer sequence high-water mark. The
+// key is per peer, where replace semantics is correct: a mark is latest-wins.
+func (d *Datastore) StageOutboxSeq(from, peer principal.Ref, seq uint64) {
+	d.Submit(Write{
+		Aggregate: AggregatePeerOutbox,
+		Key:       "peer_outbox/seq/" + peer.String(),
+		Apply:     func(b Backend) error { return b.Outbox().SaveSeqHighWater(from, peer, seq) },
+	})
+}
+
+// LoadOutbox returns the sender's pending peer messages, oldest first, or
+// ErrUnbound before Bind.
+func (d *Datastore) LoadOutbox(from principal.Ref) ([]PeerOutboxRecord, error) {
+	d.mu.RLock()
+	backend := d.backend
+	d.mu.RUnlock()
+	if backend == nil {
+		return nil, ErrUnbound
+	}
+	return backend.Outbox().LoadPending(from)
+}
+
+// LoadOutboxSeqs returns the sender's per-peer sequence high-water marks, keyed
+// by peer reference string, or ErrUnbound before Bind.
+func (d *Datastore) LoadOutboxSeqs(from principal.Ref) (map[string]uint64, error) {
+	d.mu.RLock()
+	backend := d.backend
+	d.mu.RUnlock()
+	if backend == nil {
+		return nil, ErrUnbound
+	}
+	return backend.Outbox().LoadSeqHighWater(from)
+}
+
+// cloneOutboxRecord copies a record so a backend never aliases caller memory:
+// the sealed envelope is the caller's to reuse, and a later mutation of it
+// must not rewrite what is stored.
+func cloneOutboxRecord(rec PeerOutboxRecord) PeerOutboxRecord {
+	if rec.Sealed != nil {
+		rec.Sealed = append([]byte(nil), rec.Sealed...)
+	}
+	return rec
 }
 
 // ── view proxies ────────────────────────────────────────────────────────
@@ -423,6 +536,48 @@ func (h toolStateHandle) RemoveNote(naviID, id string) error {
 		return err
 	}
 	return v.RemoveNote(naviID, id)
+}
+
+type peerOutboxHandle struct{ d *Datastore }
+
+func (h peerOutboxHandle) SavePending(from principal.Ref, rec PeerOutboxRecord) error {
+	v, err := h.d.outboxView()
+	if err != nil {
+		return err
+	}
+	return v.SavePending(from, rec)
+}
+
+func (h peerOutboxHandle) RemovePending(from principal.Ref, id string) error {
+	v, err := h.d.outboxView()
+	if err != nil {
+		return err
+	}
+	return v.RemovePending(from, id)
+}
+
+func (h peerOutboxHandle) LoadPending(from principal.Ref) ([]PeerOutboxRecord, error) {
+	v, err := h.d.outboxView()
+	if err != nil {
+		return nil, err
+	}
+	return v.LoadPending(from)
+}
+
+func (h peerOutboxHandle) SaveSeqHighWater(from, peer principal.Ref, seq uint64) error {
+	v, err := h.d.outboxView()
+	if err != nil {
+		return err
+	}
+	return v.SaveSeqHighWater(from, peer, seq)
+}
+
+func (h peerOutboxHandle) LoadSeqHighWater(from principal.Ref) (map[string]uint64, error) {
+	v, err := h.d.outboxView()
+	if err != nil {
+		return nil, err
+	}
+	return v.LoadSeqHighWater(from)
 }
 
 type memoryHandle struct{ d *Datastore }
