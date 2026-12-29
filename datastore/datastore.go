@@ -19,12 +19,17 @@ const (
 	AggregateToolState Aggregate = "tool_state"
 	// AggregateMemory is the navi's short- and long-term memory.
 	AggregateMemory Aggregate = "memory"
+	// AggregatePeerOutbox is the durable peer outbox: messages a navi has
+	// sent but not yet had acknowledged (ADR 0046 decision 7, ADR 0059
+	// decision 3). Each message is its own key, peer_outbox/<id>, so the
+	// ordered writer's coalescing cannot collapse distinct messages.
+	AggregatePeerOutbox Aggregate = "peer_outbox"
 )
 
 // Aggregates lists every aggregate the contract defines, in declaration
 // order.
 func Aggregates() []Aggregate {
-	return []Aggregate{AggregateThoughts, AggregateToolState, AggregateMemory}
+	return []Aggregate{AggregateThoughts, AggregateToolState, AggregateMemory, AggregatePeerOutbox}
 }
 
 // Params carries a backend's runtime parameters (path, dsn, ...) from
@@ -72,6 +77,13 @@ type Backend interface {
 	Thoughts() Thoughts
 	ToolState() ToolState
 	Memory() Memory
+	// Outbox returns the durable peer outbox view. It is REQUIRED rather
+	// than optional-by-assertion (the VectorStore precedent, ADR 0040
+	// decision 7): a capability discovered by assertion could silently
+	// lack durable mail, which is the exact failure ADR 0046 decision 7
+	// exists to prevent. A backend that cannot persist an outbox does not
+	// satisfy the contract.
+	Outbox() PeerOutbox
 }
 
 // Resolve selects the active candidate from the compiled set and the

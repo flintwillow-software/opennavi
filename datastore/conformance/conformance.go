@@ -60,6 +60,7 @@ func Run(t *testing.T, open OpenFunc) {
 	t.Run("Thoughts", func(t *testing.T) { Thoughts(t, open) })
 	t.Run("ToolState", func(t *testing.T) { ToolState(t, open) })
 	t.Run("Memory", func(t *testing.T) { Memory(t, open) })
+	t.Run("PeerOutbox", func(t *testing.T) { PeerOutbox(t, open) })
 	t.Run("ThroughTheHandle", func(t *testing.T) { ThroughTheHandle(t, open) })
 	t.Run("ConcurrentAccess", func(t *testing.T) { ConcurrentAccess(t, open) })
 }
@@ -742,6 +743,269 @@ func Memory(t *testing.T, open OpenFunc) {
 	})
 }
 
+// ── peer outbox aggregate ──────────────────────────────────────────────
+
+// PeerOutbox asserts the durable peer outbox behaviour: a message round-trips
+// whole, per-message keys do NOT coalesce (the defect ADR 0046 decision 7
+// exists to prevent), removal is its own write that reports an unknown id
+// rather than succeeding silently, senders are scoped apart, the sequence
+// high-water mark is latest-wins, and the store is mechanism only — it carries
+// an expiry, it does not interpret one.
+func PeerOutbox(t *testing.T, open OpenFunc) {
+	alice := principal.MustParse("navi:alice")
+	bob := principal.MustParse("navi:bob")
+	carol := principal.MustParse("navi:carol")
+
+	t.Run("RoundTrip", func(t *testing.T) {
+		v := mustOpen(t, open).Outbox()
+
+		sent := time.Now().UTC().Add(-2 * time.Minute)
+		expires := time.Now().UTC().Add(4 * time.Hour)
+		want := datastore.PeerOutboxRecord{
+			ID: "msg-1", To: bob, Sealed: []byte("sealed-envelope-1"), Seq: 1,
+			SentAt: sent, ExpiresAt: expires,
+		}
+		if err := v.SavePending(alice, want); err != nil {
+			t.Fatalf("SavePending: %v", err)
+		}
+		// A second message to a different recipient, newer.
+		if err := v.SavePending(alice, datastore.PeerOutboxRecord{
+			ID: "msg-2", To: carol, Sealed: []byte("sealed-envelope-2"), Seq: 1,
+			SentAt: sent.Add(time.Minute), ExpiresAt: expires,
+		}); err != nil {
+			t.Fatalf("SavePending: %v", err)
+		}
+
+		got, err := v.LoadPending(alice)
+		if err != nil {
+			t.Fatalf("LoadPending: %v", err)
+		}
+		if len(got) != 2 {
+			t.Fatalf("LoadPending = %d records, want 2", len(got))
+		}
+		if got[0].ID != "msg-1" || got[1].ID != "msg-2" {
+			t.Errorf("LoadPending order = [%s %s], want oldest SentAt first", got[0].ID, got[1].ID)
+		}
+		first := got[0]
+		if first.To != bob {
+			t.Errorf("To = %q, want %q", first.To, bob)
+		}
+		if string(first.Sealed) != "sealed-envelope-1" {
+			t.Errorf("Sealed = %q, want the stored bytes byte-for-byte", first.Sealed)
+		}
+		if first.Seq != 1 {
+			t.Errorf("Seq = %d, want 1", first.Seq)
+		}
+		if !sameTime(first.SentAt, sent) {
+			t.Errorf("SentAt = %v, want %v", first.SentAt, sent)
+		}
+		if !sameTime(first.ExpiresAt, expires) {
+			t.Errorf("ExpiresAt = %v, want %v", first.ExpiresAt, expires)
+		}
+
+		// An empty sender has nothing pending and no error.
+		if got, err := v.LoadPending(bob); err != nil || len(got) != 0 {
+			t.Errorf("LoadPending(empty sender) = %d records (%v), want 0 and no error", len(got), err)
+		}
+	})
+
+	t.Run("PerMessageKeysDoNotCoalesce", func(t *testing.T) {
+		v := mustOpen(t, open).Outbox()
+
+		now := time.Now().UTC()
+		// Two DISTINCT messages to the SAME recipient: the whole point of the
+		// per-message key is that neither is lost.
+		for i, id := range []string{"m-a", "m-b", "m-c"} {
+			if err := v.SavePending(alice, datastore.PeerOutboxRecord{
+				ID: id, To: bob, Sealed: []byte("envelope-" + id), Seq: uint64(i + 1),
+				SentAt: now.Add(time.Duration(i) * time.Second), ExpiresAt: now.Add(time.Hour),
+			}); err != nil {
+				t.Fatalf("SavePending(%s): %v", id, err)
+			}
+		}
+		got, err := v.LoadPending(alice)
+		if err != nil {
+			t.Fatalf("LoadPending: %v", err)
+		}
+		if len(got) != 3 {
+			t.Fatalf("LoadPending = %d records, want 3: distinct message ids must NOT coalesce (ADR 0046 decision 7)", len(got))
+		}
+
+		// The SAME id written twice is one message, carrying the newer values:
+		// a resend is idempotent.
+		if err := v.SavePending(alice, datastore.PeerOutboxRecord{
+			ID: "m-a", To: bob, Sealed: []byte("envelope-m-a-v2"), Seq: 9,
+			SentAt: now.Add(time.Hour), ExpiresAt: now.Add(2 * time.Hour),
+		}); err != nil {
+			t.Fatalf("SavePending(same id): %v", err)
+		}
+		got, err = v.LoadPending(alice)
+		if err != nil {
+			t.Fatalf("LoadPending: %v", err)
+		}
+		if len(got) != 3 {
+			t.Fatalf("LoadPending = %d records, want 3: rewriting one id must not add a record", len(got))
+		}
+		for _, rec := range got {
+			if rec.ID == "m-a" {
+				if string(rec.Sealed) != "envelope-m-a-v2" || rec.Seq != 9 {
+					t.Errorf("rewritten record = %q seq %d, want the newer values", rec.Sealed, rec.Seq)
+				}
+			}
+		}
+	})
+
+	t.Run("RemoveIsItsOwnWrite", func(t *testing.T) {
+		v := mustOpen(t, open).Outbox()
+
+		now := time.Now().UTC()
+		for i, id := range []string{"keep", "drop"} {
+			if err := v.SavePending(alice, datastore.PeerOutboxRecord{
+				ID: id, To: bob, Sealed: []byte(id), Seq: uint64(i + 1),
+				SentAt: now.Add(time.Duration(i) * time.Second), ExpiresAt: now.Add(time.Hour),
+			}); err != nil {
+				t.Fatalf("SavePending(%s): %v", id, err)
+			}
+		}
+		if err := v.RemovePending(alice, "drop"); err != nil {
+			t.Fatalf("RemovePending: %v", err)
+		}
+		got, err := v.LoadPending(alice)
+		if err != nil {
+			t.Fatalf("LoadPending: %v", err)
+		}
+		if len(got) != 1 || got[0].ID != "keep" {
+			t.Fatalf("after remove = %+v, want exactly the other message", got)
+		}
+
+		// Removing an unknown id is a sentinel, not a silent success.
+		if err := v.RemovePending(alice, "drop"); !errors.Is(err, datastore.ErrOutboxNotFound) {
+			t.Errorf("RemovePending(unknown) = %v, want ErrOutboxNotFound", err)
+		}
+	})
+
+	t.Run("PerSenderScoping", func(t *testing.T) {
+		v := mustOpen(t, open).Outbox()
+
+		now := time.Now().UTC()
+		rec := datastore.PeerOutboxRecord{
+			ID: "shared-id", To: carol, Sealed: []byte("alice-or-bob"), Seq: 1,
+			SentAt: now, ExpiresAt: now.Add(time.Hour),
+		}
+		if err := v.SavePending(alice, rec); err != nil {
+			t.Fatalf("SavePending(alice): %v", err)
+		}
+		rec.Sealed = []byte("bob-only")
+		if err := v.SavePending(bob, rec); err != nil {
+			t.Fatalf("SavePending(bob): %v", err)
+		}
+
+		// The SAME envelope id under two senders: each sees only its own.
+		gotA, err := v.LoadPending(alice)
+		if err != nil || len(gotA) != 1 || string(gotA[0].Sealed) != "alice-or-bob" {
+			t.Fatalf("alice sees %+v (%v), want only her own message", gotA, err)
+		}
+		gotB, err := v.LoadPending(bob)
+		if err != nil || len(gotB) != 1 || string(gotB[0].Sealed) != "bob-only" {
+			t.Fatalf("bob sees %+v (%v), want only his own message", gotB, err)
+		}
+
+		// Removing one sender's copy leaves the other's.
+		if err := v.RemovePending(alice, "shared-id"); err != nil {
+			t.Fatalf("RemovePending(alice): %v", err)
+		}
+		if got, err := v.LoadPending(bob); err != nil || len(got) != 1 {
+			t.Fatalf("bob's message disappeared with alice's: %+v (%v)", got, err)
+		}
+	})
+
+	t.Run("SeqHighWater", func(t *testing.T) {
+		v := mustOpen(t, open).Outbox()
+
+		if got, err := v.LoadSeqHighWater(alice); err != nil || len(got) != 0 {
+			t.Fatalf("LoadSeqHighWater(empty) = %v (%v), want empty", got, err)
+		}
+		if err := v.SaveSeqHighWater(alice, bob, 3); err != nil {
+			t.Fatalf("SaveSeqHighWater: %v", err)
+		}
+		if err := v.SaveSeqHighWater(alice, bob, 7); err != nil {
+			t.Fatalf("SaveSeqHighWater: %v", err)
+		}
+		if err := v.SaveSeqHighWater(alice, carol, 2); err != nil {
+			t.Fatalf("SaveSeqHighWater: %v", err)
+		}
+		got, err := v.LoadSeqHighWater(alice)
+		if err != nil {
+			t.Fatalf("LoadSeqHighWater: %v", err)
+		}
+		// Replace is the right semantics for a high-water mark: latest wins.
+		if got[bob.String()] != 7 {
+			t.Errorf("mark for %s = %d, want 7 (latest wins)", bob, got[bob.String()])
+		}
+		if got[carol.String()] != 2 {
+			t.Errorf("mark for %s = %d, want 2 (peers are independent)", carol, got[carol.String()])
+		}
+
+		// Per-sender scoped: bob has no marks of his own.
+		if other, err := v.LoadSeqHighWater(bob); err != nil || len(other) != 0 {
+			t.Errorf("LoadSeqHighWater(bob) = %v (%v), want empty", other, err)
+		}
+	})
+
+	t.Run("CallerMemoryIsNotAliased", func(t *testing.T) {
+		v := mustOpen(t, open).Outbox()
+
+		now := time.Now().UTC()
+		rec := datastore.PeerOutboxRecord{
+			ID: "alias", To: bob, Sealed: []byte("original-bytes"), Seq: 1,
+			SentAt: now, ExpiresAt: now.Add(time.Hour),
+		}
+		if err := v.SavePending(alice, rec); err != nil {
+			t.Fatalf("SavePending: %v", err)
+		}
+		// Mutate the caller's slice after the write.
+		rec.Sealed[0] = 'X'
+
+		got, err := v.LoadPending(alice)
+		if err != nil || len(got) != 1 {
+			t.Fatalf("LoadPending = %d records (%v), want 1", len(got), err)
+		}
+		if string(got[0].Sealed) != "original-bytes" {
+			t.Errorf("Sealed = %q, want the stored bytes (backend aliased caller memory)", got[0].Sealed)
+		}
+		// Mutating the returned slice must not affect the store either.
+		got[0].Sealed[0] = 'Y'
+		again, err := v.LoadPending(alice)
+		if err != nil || len(again) != 1 {
+			t.Fatalf("LoadPending = %d records (%v), want 1", len(again), err)
+		}
+		if string(again[0].Sealed) != "original-bytes" {
+			t.Errorf("Sealed = %q after mutating a returned record, want the stored bytes", again[0].Sealed)
+		}
+	})
+
+	t.Run("ExpiryIsCarriedNotInterpreted", func(t *testing.T) {
+		v := mustOpen(t, open).Outbox()
+
+		now := time.Now().UTC()
+		// A message already past its expiry is still returned: the store
+		// carries the bound, the peer link interprets it (ADR 0046 decision 6).
+		if err := v.SavePending(alice, datastore.PeerOutboxRecord{
+			ID: "stale", To: bob, Sealed: []byte("stale"), Seq: 1,
+			SentAt: now.Add(-2 * time.Hour), ExpiresAt: now.Add(-time.Hour),
+		}); err != nil {
+			t.Fatalf("SavePending: %v", err)
+		}
+		got, err := v.LoadPending(alice)
+		if err != nil || len(got) != 1 {
+			t.Fatalf("LoadPending = %d records (%v), want 1: the backend must not drop an expired message", len(got), err)
+		}
+		if !sameTime(got[0].ExpiresAt, now.Add(-time.Hour)) {
+			t.Errorf("ExpiresAt = %v, want the past bound carried through storage", got[0].ExpiresAt)
+		}
+	})
+}
+
 // ── the runtime's write path ────────────────────────────────────────────
 
 // ThroughTheHandle drives the backend the way the runtime does — staged on
@@ -790,6 +1054,42 @@ func ThroughTheHandle(t *testing.T, open OpenFunc) {
 	if _, err := d.Memory().Remember(datastore.MemoryRecord{Scope: datastore.ScopeSession, Content: "through the handle"}); err != nil {
 		t.Fatalf("remember through the handle: %v", err)
 	}
+
+	// The peer outbox on the same path: a message staged on the ordered
+	// writer under its PER-MESSAGE key, read back through the handle's view.
+	// This is what proves the aggregate is reachable through the handle and
+	// that the writer's key path carries distinct messages distinctly.
+	sender := principal.MustParse("navi:handle-sender")
+	recipient := principal.MustParse("navi:handle-peer")
+	now := time.Now().UTC()
+	for i, id := range []string{"outbox-1", "outbox-2"} {
+		rec := datastore.PeerOutboxRecord{
+			ID: id, To: recipient, Sealed: []byte("sealed-" + id), Seq: uint64(i + 1),
+			SentAt: now.Add(time.Duration(i) * time.Second), ExpiresAt: now.Add(time.Hour),
+		}
+		if err := d.SubmitSync(datastore.Write{
+			Aggregate: datastore.AggregatePeerOutbox,
+			Key:       "peer_outbox/" + id,
+			Apply:     func(b datastore.Backend) error { return b.Outbox().SavePending(sender, rec) },
+		}); err != nil {
+			t.Fatalf("SubmitSync outbox record: %v", err)
+		}
+	}
+	d.StageOutboxSeq(sender, recipient, 2)
+	if err := d.FlushWrites(); err != nil {
+		t.Fatalf("FlushWrites: %v", err)
+	}
+	pending, err := d.Outbox().LoadPending(sender)
+	if err != nil {
+		t.Fatalf("LoadPending through the handle: %v", err)
+	}
+	if len(pending) != 2 {
+		t.Fatalf("outbox through the handle has %d messages, want 2 (distinct keys must not coalesce)", len(pending))
+	}
+	seqs, err := d.LoadOutboxSeqs(sender)
+	if err != nil || seqs[recipient.String()] != 2 {
+		t.Fatalf("seq high-water through the handle = %v (%v), want 2 for %s", seqs, err, recipient)
+	}
 }
 
 // ── concurrency ─────────────────────────────────────────────────────────
@@ -834,6 +1134,25 @@ func ConcurrentAccess(t *testing.T, open OpenFunc) {
 					errs <- fmt.Errorf("Remember: %w", err)
 					return
 				}
+				outboxID := fmt.Sprintf("o-%d-%d", w, i)
+				sender := principal.MustParse(fmt.Sprintf("navi:conc-%d", w))
+				if err := b.Outbox().SavePending(sender, datastore.PeerOutboxRecord{
+					ID: outboxID, To: principal.MustParse("navi:conc-peer"), Sealed: []byte(outboxID),
+					Seq: uint64(i + 1), SentAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(time.Hour),
+				}); err != nil {
+					errs <- fmt.Errorf("SavePending: %w", err)
+					return
+				}
+				if err := b.Outbox().SaveSeqHighWater(sender, principal.MustParse("navi:conc-peer"), uint64(i+1)); err != nil {
+					errs <- fmt.Errorf("SaveSeqHighWater: %w", err)
+					return
+				}
+				// Remove it again: removal is its own write, and the sentinel
+				// for an already-removed id is the documented outcome.
+				if err := b.Outbox().RemovePending(sender, outboxID); err != nil {
+					errs <- fmt.Errorf("RemovePending: %w", err)
+					return
+				}
 			}
 		}(w)
 	}
@@ -865,6 +1184,14 @@ func ConcurrentAccess(t *testing.T, open OpenFunc) {
 				}
 				if _, err := b.Memory().Recall(datastore.RecallQuery{Scope: datastore.ScopeSession}); err != nil {
 					errs <- fmt.Errorf("Recall: %w", err)
+					return
+				}
+				if _, err := b.Outbox().LoadPending(principal.MustParse(fmt.Sprintf("navi:conc-%d", r%writers))); err != nil {
+					errs <- fmt.Errorf("LoadPending: %w", err)
+					return
+				}
+				if _, err := b.Outbox().LoadSeqHighWater(principal.MustParse(fmt.Sprintf("navi:conc-%d", r%writers))); err != nil {
+					errs <- fmt.Errorf("LoadSeqHighWater: %w", err)
 					return
 				}
 			}

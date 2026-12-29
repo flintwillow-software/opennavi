@@ -9,6 +9,7 @@
 //	thoughts + thought_transcripts + thought_transcript_meta   thought/transcript aggregate
 //	todos + notes                                              stateful tool state (per navi)
 //	memories                                                   memory aggregate
+//	peer_outbox + peer_outbox_seq                              durable peer outbox (per sender)
 //
 // # Two structural properties
 //

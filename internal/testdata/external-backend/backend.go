@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/flintwillow-software/opennavi/datastore"
+	"github.com/flintwillow-software/opennavi/principal"
 	"github.com/flintwillow-software/opennavi/thought"
 )
 
@@ -30,6 +31,8 @@ type Backend struct {
 	todos       map[string][]datastore.Todo
 	notes       map[string][]datastore.Note
 	memories    map[string]datastore.MemoryRecord
+	outboxMsgs  map[principal.Ref]map[string]datastore.PeerOutboxRecord
+	outboxSeqs  map[principal.Ref]map[string]uint64
 }
 
 // New returns an empty backend.
@@ -40,6 +43,8 @@ func New() *Backend {
 		todos:       map[string][]datastore.Todo{},
 		notes:       map[string][]datastore.Note{},
 		memories:    map[string]datastore.MemoryRecord{},
+		outboxMsgs:  map[principal.Ref]map[string]datastore.PeerOutboxRecord{},
+		outboxSeqs:  map[principal.Ref]map[string]uint64{},
 	}
 }
 
@@ -58,6 +63,7 @@ var _ datastore.Backend = (*Backend)(nil)
 func (b *Backend) Thoughts() datastore.Thoughts   { return thoughts{b} }
 func (b *Backend) ToolState() datastore.ToolState { return toolState{b} }
 func (b *Backend) Memory() datastore.Memory       { return memory{b} }
+func (b *Backend) Outbox() datastore.PeerOutbox   { return outbox{b} }
 
 // ── thought/transcript ──────────────────────────────────────────────────
 

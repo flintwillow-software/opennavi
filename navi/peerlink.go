@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/flintwillow-software/opennavi/connector"
+	"github.com/flintwillow-software/opennavi/datastore"
 	"github.com/flintwillow-software/opennavi/internal/relay"
 	"github.com/flintwillow-software/opennavi/principal"
 	"github.com/flintwillow-software/opennavi/thought"
@@ -35,10 +36,15 @@ import (
 //   - Inbound: a verified peer message becomes a THOUGHT attributed to the
 //     peer principal, with a deterministic id so a redelivery collides on
 //     the queue rather than spawning a second thought.
-//   - Outbox: undelivered messages are held in memory and retried on the
-//     send cadence for as long as the navi runs. The DURABLE outbox (the
-//     datastore as outbox, ADR 0031 decision 8) is an explicit deferral
-//     recorded in ADR 0059 — a stop discards unsent mail.
+//   - Outbox: undelivered messages are retried on the send cadence, and the
+//     queue is DURABLE (ADR 0059 decision 3, ADR 0046 decision 7): each
+//     message is written to the datastore's peer_outbox aggregate under its
+//     own key, so a restart reloads the pending mail and resends it rather
+//     than discarding it. An entry leaves the outbox only when its ACK
+//     envelope arrives, and it is given up when it passes its sender-set
+//     ExpiresAt (ADR 0046 decision 6) — expiry is the outer bound that keeps
+//     the outbox finite. A navi with no datastore bound keeps the older
+//     memory-only behaviour (ADR 0011).
 //
 // Only ROSTER peers may deliver to this navi: a delivery from a principal
 // the navi did not declare (and whose key its trust store does not pin) is
@@ -91,21 +97,15 @@ type peerLink struct {
 	addrs   map[string][]string // principal ref -> learned dial addresses
 	peerids map[string]peer.ID  // principal ref -> learned PeerID
 	seq     map[string]uint64   // per-peer last-sent sequence
-	outbox  []*outboxEntry
+	outbox  []datastore.PeerOutboxRecord
 	seenIDs map[string]bool
 	order   map[string]uint64 // per-sender last-delivered seq
 	buffer  map[string][]*Envelope
 
 	live  *connector.Live[*peerLink]
 	deps  connector.Deps
+	ds    *datastore.Datastore // the durable outbox's handle; unbound = memory-only
 	close context.CancelFunc
-}
-
-type outboxEntry struct {
-	sealed []byte
-	id     string
-	to     string
-	at     time.Time
 }
 
 // peerLinkFor builds the link from the navi's declarations, or nil when the
@@ -151,6 +151,12 @@ func (n *Navi) peerLinkFor() (*peerLink, error) {
 		order:       map[string]uint64{},
 		buffer:      map[string][]*Envelope{},
 		live:        n.peerSendLive,
+		// The handle is NOT claimed here: a peer link may run without a
+		// datastore (ADR 0011), and claiming would make assembly refuse a
+		// navi that declares peers but no datastore candidate. The handle
+		// level outbox helpers read the bound backend, so an unbound handle
+		// simply leaves the outbox memory-only.
+		ds: n.Datastores.Handle(),
 	}, nil
 }
 
@@ -186,6 +192,11 @@ func (l *peerLink) Start(ctx context.Context, deps connector.Deps) error {
 		go l.mailboxLoop(run)
 	}
 
+	// Reload the durable outbox BEFORE the retry loop runs: the messages a
+	// previous process staged and never had acknowledged are pending work,
+	// not lost mail.
+	l.loadOutbox()
+
 	// Drain the outbox on the retry cadence.
 	go l.outboxLoop(run)
 
@@ -193,9 +204,9 @@ func (l *peerLink) Start(ctx context.Context, deps connector.Deps) error {
 	return nil
 }
 
-// Stop stops the link and clears the egress gate. In-memory state — the
-// outbox, the learned keys — is discarded with it (ADR 0059: the durable
-// outbox is a recorded deferral).
+// Stop stops the link and clears the egress gate. The learned keys are
+// discarded with it; the OUTBOX is not — its pending messages are durable
+// (ADR 0059 decision 3), and the next process reloads and resends them.
 func (l *peerLink) Stop() error {
 	if l.close != nil {
 		l.close()
@@ -549,21 +560,46 @@ func (l *peerLink) sealTo(signed *signedPeerEnvelope, env *Envelope) ([]byte, er
 // nextSeq hands out the per-peer sequence number.
 func (l *peerLink) nextSeq(to principal.Ref) uint64 {
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	l.seq[to.String()]++
-	return l.seq[to.String()]
+	seq := l.seq[to.String()]
+	l.mu.Unlock()
+	// Persist the high-water mark so a restart resumes numbering here rather
+	// than reusing a sequence the receiver has already seen.
+	l.persistOutboxSeq(to, seq)
+	return seq
 }
 
-// stage records an undelivered message for the retry loop.
+// stage records an undelivered message for the retry loop — in memory, and
+// in the durable outbox under the message's own key (ADR 0046 decision 7:
+// per-message keys are what keep distinct messages from coalescing into the
+// last one written). The sealed envelope is stored VERBATIM: a resend reuses
+// the same bytes, id and sequence, so the receiver's dedup and ordering still
+// recognise it.
 func (l *peerLink) stage(env *Envelope, sealed []byte) {
+	to, err := principal.Parse(env.To)
+	if err != nil {
+		l.deps.Log.Error("peer-link: undelivered envelope could not be staged",
+			"envelope", env.ID, "err", err)
+		return
+	}
+	rec := datastore.PeerOutboxRecord{
+		ID:        env.ID,
+		To:        to,
+		Sealed:    sealed,
+		Seq:       env.Seq,
+		SentAt:    l.now(),
+		ExpiresAt: env.ExpiresAt,
+	}
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	for _, e := range l.outbox {
-		if e.id == env.ID {
+		if e.ID == env.ID {
+			l.mu.Unlock()
 			return
 		}
 	}
-	l.outbox = append(l.outbox, &outboxEntry{sealed: sealed, id: env.ID, to: env.To, at: l.now()})
+	l.outbox = append(l.outbox, rec)
+	l.mu.Unlock()
+	l.persistOutboxRecord(rec)
 }
 
 // rosterPeer returns the declared peer for ref, or nil.
@@ -731,14 +767,111 @@ func (l *peerLink) verifySender(from principal.Ref, payload, sig []byte) error {
 // decision 3: the sender's copy is cleared on ack, and not before).
 func (l *peerLink) acked(id string) {
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	kept := l.outbox[:0]
 	for _, e := range l.outbox {
-		if e.id != id {
+		if e.ID != id {
 			kept = append(kept, e)
 		}
 	}
 	l.outbox = kept
+	l.mu.Unlock()
+	l.removeOutboxRecord(id)
+}
+
+// ── durable outbox (ADR 0059 decision 3, ADR 0046 decisions 6-7) ─────────
+//
+// The in-memory slice above is the retry queue; these helpers are the
+// persistence beneath it. A navi with no datastore bound (ADR 0011) runs
+// memory-only, which is the older behaviour — the helpers no-op.
+
+// outboxAvailable reports whether the durable outbox can be reached.
+func (l *peerLink) outboxAvailable() bool {
+	return l.ds != nil && l.ds.Bound()
+}
+
+// persistOutboxRecord writes one pending message durably. It is the
+// SYNCHRONOUS path: the loss of this write loses a message the sender's Send
+// already returned an id for, and Send is a tool call, not the run loop.
+func (l *peerLink) persistOutboxRecord(rec datastore.PeerOutboxRecord) {
+	if !l.outboxAvailable() {
+		return
+	}
+	if err := l.ds.SaveOutboxRecord(l.id.Ref(), rec); err != nil {
+		l.deps.Log.Error("peer-link: pending message could not be persisted; retry is memory-only",
+			"envelope", rec.ID, "err", err)
+	}
+}
+
+// removeOutboxRecord drops a pending message durably (the ack path, and
+// expiry). It is asynchronous: a lost removal costs a redelivery the receiver
+// dedupes by id.
+func (l *peerLink) removeOutboxRecord(id string) {
+	if !l.outboxAvailable() {
+		return
+	}
+	l.ds.DeleteOutboxRecord(l.id.Ref(), id)
+}
+
+// persistOutboxSeq stages the per-peer sequence high-water mark. The key is
+// per peer, where replace semantics is correct (latest wins).
+func (l *peerLink) persistOutboxSeq(peer principal.Ref, seq uint64) {
+	if !l.outboxAvailable() {
+		return
+	}
+	l.ds.StageOutboxSeq(l.id.Ref(), peer, seq)
+}
+
+// loadOutbox restores the pending messages a previous process staged. It runs
+// at Start, before the retry loop. Messages already past their ExpiresAt are
+// given up on here (ADR 0046 decision 6) rather than carried forward and
+// retried; the per-peer sequence high-water mark is restored too, recovering
+// a mark lost in the writer's unflushed tail from the messages themselves.
+func (l *peerLink) loadOutbox() {
+	if !l.outboxAvailable() {
+		l.deps.Log.Info("peer-link: no datastore bound; the outbox is memory-only (ADR 0011)")
+		return
+	}
+	recs, err := l.ds.LoadOutbox(l.id.Ref())
+	if err != nil {
+		l.deps.Log.Error("peer-link: durable outbox could not be loaded", "err", err)
+		return
+	}
+	seqs, err := l.ds.LoadOutboxSeqs(l.id.Ref())
+	if err != nil {
+		l.deps.Log.Error("peer-link: outbox sequence marks could not be loaded", "err", err)
+	}
+	now := l.now()
+	var restored, dropped int
+	l.mu.Lock()
+	for _, rec := range recs {
+		if !rec.ExpiresAt.IsZero() && !rec.ExpiresAt.After(now) {
+			dropped++
+			l.mu.Unlock()
+			l.removeOutboxRecord(rec.ID)
+			l.deps.Log.Info("peer-link: outbox message expired on load; given up", "envelope", rec.ID)
+			l.mu.Lock()
+			continue
+		}
+		l.outbox = append(l.outbox, rec)
+		restored++
+	}
+	// The high-water mark is the max of the persisted mark and the highest
+	// sequence among the restored messages, so a mark lost in the unflushed
+	// tail cannot make the next send reuse a sequence the receiver has seen.
+	for peer, seq := range seqs {
+		if seq > l.seq[peer] {
+			l.seq[peer] = seq
+		}
+	}
+	for _, rec := range l.outbox {
+		if key := rec.To.String(); rec.Seq > l.seq[key] {
+			l.seq[key] = rec.Seq
+		}
+	}
+	l.mu.Unlock()
+	if restored > 0 || dropped > 0 {
+		l.deps.Log.Info("peer-link: durable outbox restored", "restored", restored, "expired", dropped)
+	}
 }
 
 // ── loops ───────────────────────────────────────────────────────────────
@@ -945,11 +1078,30 @@ func (l *peerLink) outboxLoop(ctx context.Context) {
 
 func (l *peerLink) drainOutbox(ctx context.Context) {
 	l.mu.Lock()
-	pending := append([]*outboxEntry(nil), l.outbox...)
+	now := l.now()
+	kept := l.outbox[:0]
+	var expired []string
+	for _, e := range l.outbox {
+		if !e.ExpiresAt.IsZero() && !e.ExpiresAt.After(now) {
+			expired = append(expired, e.ID)
+			continue
+		}
+		kept = append(kept, e)
+	}
+	l.outbox = kept
+	pending := append([]datastore.PeerOutboxRecord(nil), l.outbox...)
 	l.mu.Unlock()
+	// Expiry is the outer bound (ADR 0046 decision 6): a message past its
+	// ExpiresAt is given up on, not retried forever.
+	for _, id := range expired {
+		l.removeOutboxRecord(id)
+		l.deps.Log.Info("peer-link: outbox message expired; given up", "envelope", id)
+	}
 	for _, e := range pending {
-		env := &Envelope{ID: e.id, To: e.to}
-		if err := l.deliverDirect(ctx, env, e.sealed); err == nil {
+		// The retry carries the record's own id and expiry: the relay
+		// bounds its mailbox entry by the same instant the sender does.
+		env := &Envelope{ID: e.ID, To: e.To.String(), ExpiresAt: e.ExpiresAt}
+		if err := l.deliverDirect(ctx, env, e.Sealed); err == nil {
 			// Direct-delivered: the synchronous ack came back on the stream.
 			// The outbox entry is cleared by the ACK envelope too; nothing
 			// to do here but note the delivery worked.
@@ -957,7 +1109,7 @@ func (l *peerLink) drainOutbox(ctx context.Context) {
 		}
 		for _, relayAddr := range l.relays {
 			rctx, cancel := context.WithTimeout(ctx, l.ackTimeout)
-			err := l.mailboxPut(rctx, relayAddr, env, e.sealed)
+			err := l.mailboxPut(rctx, relayAddr, env, e.Sealed)
 			cancel()
 			if err == nil {
 				break // one relay holding it is enough for now

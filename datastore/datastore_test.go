@@ -95,7 +95,7 @@ func TestResolveRoutingUnknownBackendFails(t *testing.T) {
 
 func TestAggregatesCoverTheContract(t *testing.T) {
 	got := Aggregates()
-	want := []Aggregate{AggregateThoughts, AggregateToolState, AggregateMemory}
+	want := []Aggregate{AggregateThoughts, AggregateToolState, AggregateMemory, AggregatePeerOutbox}
 	if len(got) != len(want) {
 		t.Fatalf("Aggregates() = %v, want %v", got, want)
 	}
