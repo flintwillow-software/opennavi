@@ -80,7 +80,16 @@ func (f BackendFunc) Call(ctx context.Context, caller principal.Ref, operation s
 // verified caller may call the service at all. A nil gate allows any verified
 // caller — the SDK's fail-closed default is on IDENTITY (an unverifiable call
 // is refused), and admission is the service's to set, not the SDK's to guess.
-type CallerAllowed func(caller principal.Ref) error
+//
+// It receives the OPERATION the call names, because a service's own admission
+// is per-operation: a navi provider's gate is its compiled policy consulted
+// for `call:<service>.<op>` (ADR 0064 decision 3), which asks "may this
+// verified principal call this operation of this service?" and cannot be
+// answered from the caller alone. The operation is the one the call CLAIMS —
+// the gate runs before the declaration is consulted — so a gate is asked
+// about an operation the service does not declare too, and a policy with no
+// capability for it refuses, which is the fail-closed direction.
+type CallerAllowed func(caller principal.Ref, operation string) error
 
 // Config is a service's configuration. Declaration and Backend are required.
 type Config struct {
@@ -249,9 +258,12 @@ func (s *Server) handleCall(ctx context.Context, rw io.ReadWriter, negotiated in
 		return s.writeError(rw, call.ID, err)
 	}
 
-	// The service's own admission gate (ADR 0032 decision 5).
+	// The service's own admission gate (ADR 0032 decision 5). It is asked
+	// about the operation the call CLAIMS (see CallerAllowed), before the
+	// declaration is consulted, so a gate that IS a compiled policy answers
+	// "may this verified caller call this operation of this service?".
 	if s.allow != nil {
-		if err := s.allow(caller); err != nil {
+		if err := s.allow(caller, call.Operation); err != nil {
 			return s.writeError(rw, call.ID, fmt.Errorf("%w: %v", service.ErrCallerRefused, err))
 		}
 	}
