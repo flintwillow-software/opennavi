@@ -258,9 +258,10 @@ func TestInputOwnsKeyboardIsTheOnePredicate(t *testing.T) {
 		// owns a keyboard as text, so a printable rune is never input.
 		{ModeHome, true, false},
 		{ModeHome, false, false},
-		// The steer box lives on `current`.
-		{ModeCurrent, true, true},
+		// The chats tab is a table (NAVI-749): it has no text field of its own.
+		{ModeCurrent, true, false},
 		{ModeCurrent, false, false},
+		// The steer box lives on the pushed conversation.
 		{ModeLive, true, true},
 		{ModeLive, false, false},
 		{ModeList, true, false},

@@ -36,7 +36,7 @@ func awaitingModel(t *testing.T) (*tuiModel, *thought.Queue, *multiSurface) {
 	}
 	m := newMultiModel(t, q, s)
 	m.refreshList()
-	m.goTab(tabChats)
+	m.openConversationForTest("conv")
 	return m, q, s
 }
 
@@ -64,8 +64,8 @@ func TestAwaitingConversationIsItsOwnStateOnCurrent(t *testing.T) {
 	m.theme = newThemeFor(false)
 	resize(m, 100, 30)
 
-	if m.currentID != "conv" {
-		t.Fatalf("current target = %q, want the awaiting conversation conv", m.currentID)
+	if m.liveID != "conv" {
+		t.Fatalf("open conversation = %q, want the awaiting conversation conv", m.liveID)
 	}
 	if got := m.conversationStatus("conv"); got != "awaiting input" {
 		t.Errorf("conversationStatus = %q, want %q", got, "awaiting input")
@@ -73,7 +73,7 @@ func TestAwaitingConversationIsItsOwnStateOnCurrent(t *testing.T) {
 	if got := m.chatStatus(); !strings.HasPrefix(got, "awaiting input") {
 		t.Errorf("chatStatus = %q, want an awaiting-input prefix", got)
 	}
-	if !m.currentIsSteerable() {
+	if !m.naviThoughtSteerable(m.liveID) {
 		t.Error("an awaiting conversation has no reply box; it must accept a message")
 	}
 
@@ -310,7 +310,7 @@ func runningConversationModel(t *testing.T) (*tuiModel, *thought.Queue, *multiSu
 	}
 	m := newMultiModel(t, q, s)
 	m.refreshList()
-	m.goTab(tabChats)
+	m.openConversationForTest("conv")
 	return m, q, s
 }
 
@@ -329,8 +329,8 @@ func TestStopGestureStopsRunningConversation(t *testing.T) {
 	// the way the runner does when a stop aborts its inference.
 	q.SetTurnStopper(func(id string) error { return q.PauseWithCheckpoint(id, nil) })
 
-	if m.currentID != "conv" {
-		t.Fatalf("current target = %q, want the running conversation conv", m.currentID)
+	if m.liveID != "conv" {
+		t.Fatalf("open conversation = %q, want the running conversation conv", m.liveID)
 	}
 
 	ty, ok := m.currentType()

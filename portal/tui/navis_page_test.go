@@ -317,7 +317,7 @@ func TestNaviPageNoSteerBoxForFinishedThought(t *testing.T) {
 	m.naviRegion = int(naviRegionRunning)
 	m.mode = ModeNaviPage
 	m.naviPage = PeerRow{Name: "bastilli", Kind: "navi", Status: "busy"}
-	m.currentID = ""
+	m.liveID = ""
 	if m.naviRunningSteerable() {
 		t.Error("a model with no steerable thought reports steerable")
 	}

@@ -1,0 +1,24 @@
+ home [1] │ navis [2] │ chats [3] │ queue [4] │ settings [5]                    
+ ────────────────────────────────────────────────────────────────────────────── 
+                                                                                
+ chats                                                                          
+                                                                                
+    navi         thought                      status           last reply       
+ ────────────────────────────────────────────────────────────────────────────   
+  ▸  bastilli     task conv                    awaiting_input   0s              
+     bastilli     task live                    running          1m              
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+ ────────────────────────────────────────────────────────────────────────────── 
+ bastilli      transcript live: object: unknown detail       ? to view keybinds 

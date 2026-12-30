@@ -70,9 +70,8 @@ func TestDigitStaysDataInTheEnqueueFlow(t *testing.T) {
 // stale transcript.
 func TestTranscriptIsNotDuplicated(t *testing.T) {
 	m, _, _ := runningModel(t)
-	m.goTab(tabChats)
-	if m.currentID == "" {
-		t.Fatal("current has no thought to steer")
+	if m.liveID == "" {
+		t.Fatal("no conversation is open to steer")
 	}
 
 	before := len(m.chat.turns)
@@ -81,7 +80,7 @@ func TestTranscriptIsNotDuplicated(t *testing.T) {
 		t.Fatalf("addTurn appended %d turns, want 1", got-before)
 	}
 	// Re-attaching renders the same conversation, not the old one plus the new.
-	m.loadTranscript(m.currentID)
+	m.loadTranscript(m.liveID)
 	count := 0
 	for _, tr := range m.chat.turns {
 		if tr.text == "the steered line" {
@@ -234,7 +233,6 @@ func TestSteerBoxWrapsIntoItsInterior(t *testing.T) {
 	m, _, _ := runningModel(t)
 	m.theme = newThemeFor(false)
 	resize(m, 80, 24)
-	m.goTab(tabChats)
 
 	const msg = "please focus on the failing tests and tell me why the datastore write is slow"
 	keyRunes(t, m, msg)

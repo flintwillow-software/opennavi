@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"strings"
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -42,46 +43,31 @@ func currentFixture(t *testing.T) *tuiModel {
 	return m
 }
 
-// TestCurrentTabShowsTheRunningThought: entering `current` shows what is
-// running, not a stale selection.
-func TestCurrentTabShowsTheRunningThought(t *testing.T) {
+// TestChatsTabShowsTheForegroundConversations: entering the chats tab shows
+// the foreground conversations table (NAVI-749; UX doc §3), not a single
+// conversation — the conversation is a pushed screen reached from a row.
+func TestChatsTabShowsTheForegroundConversations(t *testing.T) {
 	m := currentFixture(t)
-	m.currentID = "done" // pretending the tab had been left on a finished thought
 	m.goTab(tabChats)
-	if m.currentID != "live" {
-		t.Fatalf("current shows %q, want the running thought live", m.currentID)
+	if m.mode != ModeCurrent {
+		t.Fatalf("chats tab mode = %q, want current", m.mode)
+	}
+	view := m.View()
+	if !strings.Contains(view, "chats") {
+		t.Errorf("chats tab does not draw:\n%s", view)
 	}
 }
 
-// TestCurrentTabFollowsTurnover: while the reader is ON the tab, the finished
-// thought hands over to the next runner.
-func TestCurrentTabFollowsTurnover(t *testing.T) {
+// TestChatsTabKeepsTheConversationWhenIdle: a finished conversation stays in
+// the table (a chat is never dropped because its thought finished), and `enter`
+// opens the finished conversation read-only.
+func TestChatsTabKeepsTheConversationWhenIdle(t *testing.T) {
 	m := currentFixture(t)
-	m.goTab(tabChats)
-	if m.currentID != "live" {
-		t.Fatalf("precondition: current shows %q, want live", m.currentID)
-	}
-
-	m.setBadge("live", func(b *badge) { b.status = "complete" })
-	m.setBadge("next", func(b *badge) { b.status = "running" })
-	m.refreshList()
-	m.trackRunning("live")
-
-	if m.currentID != "next" {
-		t.Fatalf("current still shows %q after turnover, want next", m.currentID)
-	}
-}
-
-// TestCurrentTabKeepsTheLastThoughtWhenIdle: with nothing running the finished
-// conversation stays readable rather than blanking to an empty state.
-func TestCurrentTabKeepsTheLastThoughtWhenIdle(t *testing.T) {
-	m := currentFixture(t)
-	m.goTab(tabChats)
 	m.setBadge("live", func(b *badge) { b.status = "complete" })
 	m.refreshList()
-	m.trackRunning("live")
-	if m.currentID != "live" {
-		t.Fatalf("current dropped to %q; a finished conversation should stay", m.currentID)
+	m.goTab(tabChats)
+	if m.mode != ModeCurrent {
+		t.Fatalf("mode = %q, want current", m.mode)
 	}
 }
 

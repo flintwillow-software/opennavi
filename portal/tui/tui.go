@@ -224,9 +224,9 @@ const (
 	// fit (ADR 0050, superseding ADR 0038 decision 3). It is the default screen
 	// because it answers the first question — what is running and what follows.
 	ModeHome ModeKind = "home"
-	// ModeCurrent is the `current` tab: one thought's conversation, with the
-	// steer box for a thought that is not finished. This is where the single
-	// thought lives now; the transcript left home.
+	// ModeCurrent is the `chats` tab (NAVI-749; UX doc §3): the cross-navi
+	// table of foreground conversations. A conversation itself is a pushed
+	// screen (ModeLive), reached with enter from the table.
 	ModeCurrent ModeKind = "current"
 	// ModeList is the `queue` tab: the thought table, enter opening a row in
 	// current.
@@ -362,6 +362,13 @@ type tuiModel struct {
 	// currently holds, so a region that redraws every frame does not re-reset
 	// the component to the same conversation.
 	chatThought string
+	// chatsSel is the selected row of the chats table (NAVI-749); chatPins is
+	// the local pin set (`f` pins a chat; pinned chats sort first).
+	chatsSel int
+	chatPins map[string]bool
+	// enqueueFromTab is the tab the staged enqueue flow was started from, so
+	// finishing (or cancelling) returns there rather than always to the queue.
+	enqueueFromTab int
 	// nowFn is the clock the age renders read (a stale box's "last seen 4m").
 	// Nil until installed; a nil clock falls back to time.Now.
 	nowFn func() time.Time
@@ -383,12 +390,8 @@ type tuiModel struct {
 	// home it is what the tile grid's selection rests on; it follows the queue
 	// (see trackRunning) so the cursor is never stranded on a gone thought.
 	// It is deliberately separate from liveID (a pushed conversation you
-	// leave) and from currentID (the thought the `current` tab is showing).
+	// leave).
 	homeID string
-	// currentID is the thought the `current` tab is showing: set by choosing a
-	// tile, a queue row, or the running thought. It outlives the queue page
-	// moving on, so `current` does not blank itself mid-run.
-	currentID string
 	// naviLabel is the name this navi declares, when the transport can supply
 	// it (local in-process: the composition root's name). It is empty when the
 	// name is not known, and the footer then omits the name rather than
@@ -889,8 +892,6 @@ func (m *tuiModel) queueEvent(ev portal.Event) {
 	if ev.Kind != "enqueued" && status != "" {
 		if m.mode == ModeLive && ev.ThoughtID == m.liveID {
 			m.addTurn(turn{role: TurnSystem, text: status})
-		} else if m.mode == ModeCurrent && ev.ThoughtID == m.currentID {
-			m.addTurn(turn{role: TurnSystem, text: status})
 		}
 	}
 }
@@ -932,11 +933,6 @@ func (m *tuiModel) trackRunning(changed string) {
 	// An explicitly opened thought is a PUSHED page (ModeLive), not this tab, so
 	// following the runner here never yanks a reader away from something they
 	// chose.
-	if m.mode == ModeCurrent {
-		if want := m.currentTarget(); want != "" && want != m.currentID {
-			m.selectCurrent(want)
-		}
-	}
 
 	// A lifecycle change to some OTHER thought cannot move the tracked one
 	// unless that thought is now running (it may become the next target) —
@@ -1049,8 +1045,7 @@ func (m *tuiModel) ackEvent(ev portal.Event) {
 		// window, at the point they were injected (NAVI-330):
 		// context-append and resume-with-message land a user turn; a
 		// rejected delivery stays a status/rejection line.
-		if ev.Delivery != "" && ((m.mode == ModeLive && ev.ThoughtID == m.liveID) ||
-			(m.mode == ModeCurrent && ev.ThoughtID == m.currentID)) {
+		if ev.Delivery != "" && m.mode == ModeLive && ev.ThoughtID == m.liveID {
 			label := "steered"
 			if ev.Delivery == string(thought.PathRespond) {
 				label = "replied"
@@ -1174,8 +1169,7 @@ func (m *tuiModel) chatAgentEvent(ev portal.Event) {
 	// to true several times a second and the next render yanked a scrolled-
 	// back reader to the bottom — scrolling a live conversation was
 	// impossible.
-	if (m.mode == ModeLive && m.liveID == ev.ThoughtID) ||
-		(m.mode == ModeCurrent && m.currentID == ev.ThoughtID) {
+	if m.mode == ModeLive && m.liveID == ev.ThoughtID {
 		m.chat.sync(tr)
 	}
 }
@@ -1453,6 +1447,9 @@ func (m *tuiModel) key(k tea.KeyMsg) bool {
 			return true
 		case "esc", "escape":
 			m.mode = ModeList
+			if m.enqueueFromTab == tabChats {
+				m.mode = ModeCurrent
+			}
 			m.input = m.input.Reset()
 			m.inputID = ""
 			m.enqueue = false
@@ -1521,13 +1518,21 @@ func (m *tuiModel) key(k tea.KeyMsg) bool {
 		return m.navisKey(k)
 	}
 
-	// The conversation screens (current, live) carry a persistent input. While it
-	// has focus every printable rune is text: a reader steering a thought
-	// writes prose, and swallowing `s` to pause would make the input unusable —
-	// the same defect as an advertised key that does nothing, in the other
-	// direction. Actions are reached with the leader above, or by blurring the
-	// input with `esc` (below) and using the plain letters.
-	if m.mode == ModeCurrent || m.mode == ModeLive {
+	// The chats tab is a table of foreground conversations (NAVI-749): its
+	// keys walk the rows, open a conversation, pin, or start a new chat — no
+	// text field of its own, so it is dispatched before the conversation path.
+	if m.mode == ModeCurrent {
+		return m.chatsKey(k)
+	}
+
+	// The conversation screen (a pushed `live` conversation, or the navi
+	// page's running region) carries a persistent input. While it has focus
+	// every printable rune is text: a reader steering a thought writes prose,
+	// and swallowing `s` to pause would make the input unusable — the same
+	// defect as an advertised key that does nothing, in the other direction.
+	// Actions are reached with the leader above, or by blurring the input with
+	// `esc` (below) and using the plain letters.
+	if m.mode == ModeLive {
 		return m.conversationKey(k)
 	}
 
@@ -1804,12 +1809,11 @@ func (m *tuiModel) inputOwnsKeyboard() bool {
 	if m.mode == ModeInput {
 		return true
 	}
-	// The steer box lives on `current` (and on a pushed live conversation);
-	// home is a grid with no text field. NAVI-661 moved the conversation off
-	// home, and this predicate had to move with it — it is the ONE place the
-	// "a printable rune is text" rule is decided, so leaving home out here
-	// would have made `?` open help over a focused steer box.
-	if m.mode == ModeCurrent || m.mode == ModeLive {
+	// The steer box lives on the pushed conversation (ModeLive) and on the
+	// navi page's running region; home and the chats table have no text field.
+	// This is the ONE place the "a printable rune is text" rule is decided, so
+	// leaving a focused box out here would have made `?` open help over it.
+	if m.mode == ModeLive {
 		return m.inputFocused
 	}
 	if m.mode == ModeNaviPage && m.naviRegion == int(naviRegionRunning) {
@@ -1849,12 +1853,6 @@ func (m *tuiModel) goHome() {
 // (pending, running, paused or an awaiting conversation), an enqueue box when
 // there is none — so there is never a message field with no target.
 func (m *tuiModel) submitConversation() {
-	if m.mode == ModeCurrent && m.stage > 0 {
-		// The staged enqueue flow owns the box right now (prompt -> priority
-		// -> defer), including when it was started from `current`.
-		m.enqueueStep()
-		return
-	}
 	switch m.mode {
 	case ModeNaviPage:
 		// The running region's steer box: the target is the thought that
@@ -1868,21 +1866,6 @@ func (m *tuiModel) submitConversation() {
 			m.sendSteer()
 			return
 		}
-	case ModeCurrent:
-		// The `current` tab's thought is the target — including an awaiting
-		// conversation, whose reply must wake it via Respond rather than
-		// enqueueing a new thought (ADR 0050 decision 12). A finished thought
-		// has no box to send from.
-		if m.currentID != "" && m.currentIsSteerable() {
-			m.sendSteer()
-			return
-		}
-		if m.currentID == "" && m.homeID == "" {
-			// No target at all: enqueue inline, reusing the staged flow rather
-			// than a second input path.
-			m.enqueueStep()
-		}
-		return
 	}
 	if m.homeID != "" {
 		m.sendSteer()
@@ -2123,13 +2106,7 @@ func menuLetter(name string) string {
 // keeps a buffer written against one thought from silently steering another
 // (see trackRunning).
 func (m *tuiModel) sendSteer() {
-	target := m.liveID
-	if m.mode == ModeCurrent {
-		// The steer box belongs to the `current` tab's thought (NAVI-661);
-		// home is a chain grid and has no steer target of its own.
-		target = m.currentID
-	}
-	m.sendSteerTo(target)
+	m.sendSteerTo(m.liveID)
 }
 
 // sendSteerTo steers the named thought with the input buffer: the shared
@@ -2226,14 +2203,14 @@ func parseMinutes(s string) int {
 // one enqueue path rather than two. It returns to the screen it started on; the
 // stream then delivers the new thought and the chain grid picks it up.
 func (m *tuiModel) enqueueStep() {
-	fromCurrent := m.mode == ModeCurrent
+	from := m.enqueueFromTab
 	finish := func() {
 		m.enqueue = false
 		m.stage = 0
 		m.input = m.input.Reset()
-		if fromCurrent {
+		m.inputFocused = false
+		if from == tabChats {
 			m.mode = ModeCurrent
-			m.inputFocused = true
 			return
 		}
 		m.mode = ModeList
@@ -2310,6 +2287,12 @@ func (m *tuiModel) focused() (string, bool) {
 	case ModeLive:
 		if m.liveID != "" {
 			return m.liveID, true
+		}
+		return "", false
+	case ModeCurrent:
+		// The chats table (NAVI-749): the selected row is the focused chat.
+		if r, ok := m.chatsSelected(m.chatRows()); ok {
+			return r.ID, true
 		}
 		return "", false
 	case ModeDetail:
@@ -2434,23 +2417,13 @@ func (m *tuiModel) render() string {
 	// or an awaiting conversation — so there is never a steer field with no live
 	// target.
 	switch {
-	case m.mode == ModeLive || (m.mode == ModeCurrent && m.currentIsSteerable()):
+	case m.mode == ModeLive:
 		f.inputPrompt = m.conversationInputPrompt()
 	case m.mode == ModeNaviPage && m.naviRegion == int(naviRegionRunning) && m.naviRunningSteerable():
 		// The navi page's running region is `current` for this navi: the steer
 		// box is present only while the thought takes a message (ADR 0049
 		// decision 3), and only while that region is the focused one.
 		f.inputPrompt = m.naviPageInputPrompt()
-	case m.mode == ModeCurrent && m.stage > 0:
-		// The staged enqueue flow is running (prompt -> priority -> defer), so
-		// the label names the field it is asking for. It is keyed on `stage`
-		// rather than the `enqueue` flag because the flow can be reached from
-		// `current` without setting it.
-		f.inputPrompt = m.enqueuePrompt()
-	case m.mode == ModeCurrent && !m.currentIsSteerable():
-		// A finished thought is readable, not steerable: no box at all, which
-		// is the honest render rather than a field that would do nothing.
-		f.inputPrompt = ""
 	}
 	// The overlay takes the whole screen: no editor region under it. The box is
 	// not reachable while help is open (any key closes it), so reserving five
@@ -2499,7 +2472,7 @@ func (m *tuiModel) render() string {
 	// following`), which used to sit in the header. A transient message still
 	// wins while it is showing, since it expires on its own and the lifecycle
 	// does not.
-	if f.status == "" && (m.mode == ModeCurrent || m.mode == ModeLive) {
+	if f.status == "" && m.mode == ModeLive {
 		f.status = m.chatStatus()
 	}
 	// The queue's filter/sort rides the footer, immediately left of the keybind
@@ -2542,7 +2515,7 @@ func (m *tuiModel) render() string {
 // usage meter (NAVI-703); on the queue the running thought's output is the
 // table's last column (NAVI-702), not a header line.
 func (m *tuiModel) headerSubtitle() string {
-	if m.mode == ModeCurrent || m.mode == ModeLive {
+	if m.mode == ModeLive {
 		// The conversation's lifecycle (`live · following`) moved to the STATUS
 		// BAR at the bottom: it is a running state, not a title, and the header
 		// row it occupied was the gap between the chrome and the transcript.
@@ -2760,7 +2733,7 @@ func (m *tuiModel) bodyLines(f frame) []string {
 	case ModeNaviPage:
 		return m.bodyNaviPage(f)
 	case ModeCurrent:
-		return m.bodyCurrent(f)
+		return m.bodyChats(f)
 	case ModeSettings:
 		return m.bodySettings(f)
 	case ModeNavis:
@@ -3838,7 +3811,7 @@ func (m *tuiModel) bodyLive(f frame) []string {
 // After the status comes the view's own state: whether the viewport follows the
 // tail, and whether the scrollback window has dropped turns.
 func (m *tuiModel) chatStatus() string {
-	if m.mode != ModeLive && m.mode != ModeCurrent {
+	if m.mode != ModeLive {
 		return ""
 	}
 	id := m.conversationID()
@@ -3877,9 +3850,6 @@ func (m *tuiModel) conversationID() string {
 	if m.mode == ModeLive {
 		return m.liveID
 	}
-	if m.mode == ModeCurrent {
-		return m.currentID
-	}
 	return ""
 }
 
@@ -3917,7 +3887,7 @@ func (m *tuiModel) conversationStatus(id string) string {
 // in, chosen from the thought's lifecycle so the state is legible at a glance.
 // Nil on a screen with no conversation, which renders the suffix plain.
 func (m *tuiModel) conversationStatusStyle() func(string) string {
-	if m.mode != ModeLive && m.mode != ModeCurrent {
+	if m.mode != ModeLive {
 		return nil
 	}
 	id := m.conversationID()

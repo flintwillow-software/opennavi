@@ -59,8 +59,8 @@ func (m *tuiModel) naviPageRunningID() string {
 	if id, ok := m.firstRunning(); ok {
 		return id
 	}
-	if m.currentID != "" && m.isOnPage(m.currentID) {
-		return m.currentID
+	if m.liveID != "" && m.isOnPage(m.liveID) {
+		return m.liveID
 	}
 	if id, ok := m.firstAwaiting(); ok {
 		return id
@@ -234,6 +234,7 @@ func (m *tuiModel) startEnqueue() {
 	m.inputID = ""
 	m.stage = 0
 	m.input = m.input.Reset()
+	m.enqueueFromTab = m.activeTab()
 	m.mode = ModeInput
 }
 
