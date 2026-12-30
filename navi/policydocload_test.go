@@ -240,10 +240,11 @@ func TestPolicyDocLoadRejectsUnknownResource(t *testing.T) {
 		"unknown portal":           {"connect", `"navi/bastilli/portals/nope"`},
 		"unknown peer":             {"send", `"navi/bastilli/peers/navi:ghost"`},
 		"unknown topic":            {"pub", `"navi/bastilli/topics/team/other"`},
-		// The presence gate is a capability the navi does not compile yet: the
-		// presence TYPE lands in U5 (NAVI-954), so until then naming it is a
-		// loud error rather than a silent no-op.
-		"presence not yet compiled": {"read", `"navi/bastilli/presence"`},
+		// This FIXTURE has no presence type, so the presence path names
+		// nothing compiled here and is a loud error — the clamp is over what
+		// the surface offers, and this hand-built surface offers no presence
+		// (a REAL navi always does; NAVI-954).
+		"presence not on this fixture": {"read", `"navi/bastilli/presence"`},
 		// A literal naming a DIFFERENT navi: nothing is compiled under it.
 		"another navi": {"call", `"navi/other/tools/shell_exec"`},
 	}

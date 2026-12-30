@@ -193,3 +193,42 @@ func keyOf(p *Principal) ed25519.PublicKey {
 	}
 	return nil
 }
+
+// ── the navi's own presence (NAVI-954) ──────────────────────────────────
+
+// ownPresence is the navi's own presence as the presence object type
+// projects it (ADR 0060 decision 7): its principal reference, the scopes it
+// publishes to, the addresses its peer host is listening on, and when it last
+// pushed a presence assertion. It is a LIVE read — the scopes and addresses
+// come from the running host and link, never a captured snapshot — so a navi
+// that is assembled but not served reports its ref with empty scopes and
+// addresses and a zero last-seen.
+//
+// It is the one accessor the presence provider reads, so the row's shape is
+// decided here rather than in the provider.
+type ownPresenceView struct {
+	// Ref is the navi's own principal reference (`navi:<name>`).
+	Ref string
+	// Scopes are the scopes this navi publishes to (WithPeerScopes).
+	Scopes []string
+	// Addrs are the running peer host's listening addresses, empty when no
+	// host runs.
+	Addrs []string
+	// LastSeen is when this navi last pushed a presence assertion, zero when
+	// it never has.
+	LastSeen time.Time
+}
+
+// ownPresence reads the navi's own presence. RAM is the source of truth, so a
+// navi with no datastore still answers, and every fact is read at call time.
+func (n *Navi) ownPresence() ownPresenceView {
+	v := ownPresenceView{
+		Ref:    n.serviceRef().String(),
+		Scopes: append([]string(nil), n.peerScopeList...),
+		Addrs:  n.PeerHostAddrs(),
+	}
+	if l := n.runningPeerLink(); l != nil {
+		v.LastSeen = l.LastPublished()
+	}
+	return v
+}

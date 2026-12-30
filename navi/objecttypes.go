@@ -57,6 +57,15 @@ const (
 	// it exists only when the navi serves a service — a navi that serves none
 	// has no declaration to show (fail closed).
 	TypeServiceDeclaration = "service_declaration"
+	// TypePresence is the navi's OWN presence as a read-only object
+	// (NAVI-954, ADR 0060 decision 7): the navi's principal reference, the
+	// scopes it publishes to, the addresses it is reachable at, and when its
+	// presence was last asserted. It is a SINGLETON (id = the navi's own
+	// reference), always registered — every navi has a presence — and
+	// addressable only at `navi/<n>/presence`, which grants `read:presence`,
+	// distinct from `navi/<n>/types/*` and `navi/<n>/tools/*`. Read-only,
+	// no actions (see objecttypes_presence.go).
+	TypePresence = "presence"
 	// TypeServiceOperation is one operation of the served declaration, reached
 	// through the service_declaration type's `operations` detail collection
 	// (NAVI-947). Its fields are the operation's name, its declared kind
@@ -91,6 +100,12 @@ func (n *Navi) builtinTypes() []TypeRegistration {
 		{Type: memoryType(n), Provider: &memoryProvider{n: n}},
 		{Type: trustEventType(), Provider: trustEventProvider{n: n}},
 		{Type: naviConfigType(), Provider: naviConfigProvider{n: n}},
+		// The navi's OWN presence is ALWAYS registered: every navi has a
+		// presence, and "can a principal see that this navi exists" is exactly
+		// the question ADR 0060 decision 7 makes a grant (unlike the peer_state
+		// opt-in). Reading it is gated by `read:presence` — the path
+		// `navi/<n>/presence` — which is NOT reachable through types/*.
+		{Type: presenceType(), Provider: presenceProvider{n: n}},
 	}
 	// The peer roster is exposed only when peers are declared: a navi with no
 	// peers has no roster, and adding an always-empty `peer` type would put a
