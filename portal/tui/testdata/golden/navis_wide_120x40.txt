@@ -1,0 +1,40 @@
+ home [1] │ navis [2] │ chats [3] │ queue [4] │ settings [5]                                                            
+ ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── 
+                                                                                                                        
+ navis                                                                                                                  
+                                                                                                                        
+    peer           kind   status       queue      memory mem    via  endpoint                                           
+ ────────────────────────────────────────────────────────────────────────────────────────────────────                   
+  ▸★ bastilli       navi   busy         2/3        41%    1.2k   local  http://10.0.0.51:8090                           
+     keeper         navi   idle         0/0        12%    380    relay:home  keeper.tail:8090                           
+     home-relay     relay  idle         team/alpha —      —      local  relay.flintwillow.software                      
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+ ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── 
+                                                                                                     ? to view keybinds 

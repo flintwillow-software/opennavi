@@ -342,10 +342,26 @@ type tuiModel struct {
 	// favouriteToggle persists a favourite pin (the hub's settings file) when
 	// one is installed; nil means the pin is local to this process.
 	favouriteToggle func(name string) bool
+	// clipper copies text to the terminal clipboard when installed (the
+	// navis-tab `c` connect command, NAVI-748); nil puts it on the status bar.
+	clipper func(text string)
+	// navisFilter / navisFilterText are the navis tab's active filter and the
+	// bar text it was parsed from (NAVI-748).
+	navisFilter     navisFilter
+	navisFilterText string
 	// The home fleet grid (NAVI-747): homeSel is the selected box index, and
 	// naviPage is the peer the pushed navi page (NAVI-748) is showing.
 	homeSel  int
 	naviPage PeerRow
+	// naviRegion is which of the navi page's four regions is focused (UX doc
+	// §2a) and naviSteerID is the thought its running region is showing — the
+	// target a steer typed there goes to.
+	naviRegion  int
+	naviSteerID string
+	// chatThought is the thought whose transcript the shared chat component
+	// currently holds, so a region that redraws every frame does not re-reset
+	// the component to the same conversation.
+	chatThought string
 	// nowFn is the clock the age renders read (a stale box's "last seen 4m").
 	// Nil until installed; a nil clock falls back to time.Now.
 	nowFn func() time.Time
@@ -1259,6 +1275,7 @@ func (m *tuiModel) enterLive(thoughtID string) {
 // transcript otherwise. It is the one place a conversation is attached to the
 // chat, so home and live cannot drift.
 func (m *tuiModel) loadTranscript(thoughtID string) {
+	m.chatThought = thoughtID
 	if tr := m.transcripts[thoughtID]; len(tr) > 0 {
 		// The accumulated stream may have started mid-run: the prompt opens
 		// the conversation when nothing else does.
@@ -1383,10 +1400,18 @@ func (m *tuiModel) key(k tea.KeyMsg) bool {
 		case "esc", "escape":
 			// Abandon the edit: restore the text the bar opened with, so esc
 			// is a true cancel rather than an implicit apply.
-			m.filterInput = m.filter.text
+			if m.mode == ModeNavis {
+				m.filterInput = m.navisFilterText
+			} else {
+				m.filterInput = m.filter.text
+			}
 			m.filtering = false
 		case "enter":
-			m.applyFilterInput()
+			if m.mode == ModeNavis {
+				m.applyNavisFilterInput()
+			} else {
+				m.applyFilterInput()
+			}
 			m.filtering = false
 		case "backspace":
 			if r := []rune(m.filterInput); len(r) > 0 {
@@ -1787,6 +1812,9 @@ func (m *tuiModel) inputOwnsKeyboard() bool {
 	if m.mode == ModeCurrent || m.mode == ModeLive {
 		return m.inputFocused
 	}
+	if m.mode == ModeNaviPage && m.naviRegion == int(naviRegionRunning) {
+		return m.inputFocused
+	}
 	return false
 }
 
@@ -1828,6 +1856,13 @@ func (m *tuiModel) submitConversation() {
 		return
 	}
 	switch m.mode {
+	case ModeNaviPage:
+		// The running region's steer box: the target is the thought that
+		// region is showing.
+		if m.naviSteerID != "" && m.naviThoughtSteerable(m.naviSteerID) {
+			m.sendSteerTo(m.naviSteerID)
+			return
+		}
 	case ModeLive:
 		if m.liveID != "" {
 			m.sendSteer()
@@ -2088,17 +2123,21 @@ func menuLetter(name string) string {
 // keeps a buffer written against one thought from silently steering another
 // (see trackRunning).
 func (m *tuiModel) sendSteer() {
-	msg := strings.TrimSpace(m.input.String())
-	if msg == "" {
-		return
-	}
 	target := m.liveID
 	if m.mode == ModeCurrent {
 		// The steer box belongs to the `current` tab's thought (NAVI-661);
 		// home is a chain grid and has no steer target of its own.
 		target = m.currentID
 	}
-	if target == "" {
+	m.sendSteerTo(target)
+}
+
+// sendSteerTo steers the named thought with the input buffer: the shared
+// delivery path for the `live` conversation, `current`, and the navi page's
+// running region.
+func (m *tuiModel) sendSteerTo(target string) {
+	msg := strings.TrimSpace(m.input.String())
+	if msg == "" || target == "" {
 		return
 	}
 	action := m.messageAction(target)
@@ -2397,6 +2436,11 @@ func (m *tuiModel) render() string {
 	switch {
 	case m.mode == ModeLive || (m.mode == ModeCurrent && m.currentIsSteerable()):
 		f.inputPrompt = m.conversationInputPrompt()
+	case m.mode == ModeNaviPage && m.naviRegion == int(naviRegionRunning) && m.naviRunningSteerable():
+		// The navi page's running region is `current` for this navi: the steer
+		// box is present only while the thought takes a message (ADR 0049
+		// decision 3), and only while that region is the focused one.
+		f.inputPrompt = m.naviPageInputPrompt()
 	case m.mode == ModeCurrent && m.stage > 0:
 		// The staged enqueue flow is running (prompt -> priority -> defer), so
 		// the label names the field it is asking for. It is keyed on `stage`

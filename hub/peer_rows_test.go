@@ -75,3 +75,33 @@ func TestPeerRowsQueueFormatting(t *testing.T) {
 		t.Errorf("itoaShort(1200) = %q, want a k-suffixed count", got)
 	}
 }
+
+// TestPeerRowsRelayScopesAndQueueShort: a relay row carries its declared
+// scopes (or `*` for "everything I may see"), and a navi row carries the
+// compact queue summary the navis table shows beside the descriptive one.
+func TestPeerRowsRelayScopesAndQueueShort(t *testing.T) {
+	settings := DefaultSettings()
+	m := NewPeerManager([]Peer{
+		{Name: "bastilli", URL: "http://10.0.0.51:8090", Kind: KindNavi},
+		{Name: "home-relay", URL: "https://relay.example", Kind: KindRelay, Scopes: []string{"team/alpha", "team/beta"}},
+		{Name: "all-relay", URL: "https://relay2.example", Kind: KindRelay},
+	}, settings, "")
+	m.mu.Lock()
+	m.byName["bastilli"].Status = StatusBusy
+	m.byName["bastilli"].Queue = &QueueStats{Running: 2, Pending: 3}
+	m.mu.Unlock()
+
+	rows := m.PeerRows(settings.IsFavourite)
+	if rows[0].QueueShort != "2/3" {
+		t.Errorf("QueueShort = %q, want 2/3", rows[0].QueueShort)
+	}
+	if rows[1].Scopes != "team/alpha, team/beta" {
+		t.Errorf("relay scopes = %q, want the declared list", rows[1].Scopes)
+	}
+	if rows[2].Scopes != "*" {
+		t.Errorf("relay with no declared scopes = %q, want *", rows[2].Scopes)
+	}
+	if rows[0].Scopes != "" {
+		t.Errorf("navi row carries scopes: %q", rows[0].Scopes)
+	}
+}

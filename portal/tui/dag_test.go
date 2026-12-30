@@ -506,10 +506,12 @@ func TestBoxesShowTheirPriority(t *testing.T) {
 	m.setBadge("parent", func(b *badge) { b.status = "running" })
 	m.setBadge("child", func(b *badge) { b.status = "blocked" })
 	m.refreshList()
-	resize(m, 140, 20)
+	// The chain grid lives in the navi page's DAG region (NAVI-748); render
+	// that region at a size that fits the whole two-node chain so the test
+	// pins the BOXES' priority cells rather than the page's row budget.
 	m.openNavipageForTest("navi")
-
-	view := m.View()
+	resize(m, 140, 40)
+	view := strings.Join(m.naviPageDAG(140, 24), "\n")
 	for _, want := range []string{"p4", "p1"} {
 		if !strings.Contains(view, want) {
 			t.Errorf("box does not show %q:\n%s", want, view)

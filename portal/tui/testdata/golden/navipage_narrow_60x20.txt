@@ -1,0 +1,20 @@
+ home [1] │ navis [2] │ chats [3] │ queue [4] │ settings [5]
+ ────────────────────────────────────────────────────────── 
+ bastilli · busy                                            
+ ─────────────────────────────────────────────────────────  
+ ▸dag                                                       
+┌────────────────────────┐                                  
+│▸ ● summarise the r…  p2│                                  
+└────────────────────────┘                                  
+                                                            
+                                                            
+  +1 more                                                   
+  running                                                   
+▌ summarise the release notes                               
+  queue                                                     
+  Id         │ Prompt       │ Output                        
+  config                                                    
+ no configuration reported                                  
+                                                            
+ ────────────────────────────────────────────────────────── 
+                                         ? to view keybinds 

@@ -222,6 +222,47 @@ func TestGoldenHomeEmptyAtFixedSizes(t *testing.T) {
 	}
 }
 
+// TestGoldenNavisAtFixedSizes pins the navis tab's fleet directory (NAVI-748;
+// UX doc §2): the table's columns, the favourite star, the relay row's scopes
+// in place of queue/memory.
+func TestGoldenNavisAtFixedSizes(t *testing.T) {
+	for _, size := range fixedSizes {
+		t.Run(size.name, func(t *testing.T) {
+			m := newGoldenModel(t)
+			m.SetPeers(func() []PeerRow {
+				return []PeerRow{
+					{Name: "bastilli", Kind: "navi", Via: "local", Endpoint: "http://10.0.0.51:8090",
+						Status: "busy", Queue: "2 running · 3 pending", QueueShort: "2/3", Memory: "41%", MemNotes: "1.2k", Favourite: true},
+					{Name: "keeper", Kind: "navi", Via: "relay:home", Endpoint: "keeper.tail:8090",
+						Status: "idle", Queue: "0/0", QueueShort: "0/0", Memory: "12%", MemNotes: "380"},
+					{Name: "home-relay", Kind: "relay", Via: "local", Endpoint: "relay.flintwillow.software",
+						Status: "idle", Scopes: "team/alpha"},
+				}
+			}, nil)
+			m.goTab(tabNavis)
+			resize(m, size.w, size.h)
+			checkGolden(t, "navis_"+size.name, m.View())
+		})
+	}
+}
+
+// TestGoldenNaviPageAtFixedSizes pins the pushed navi page (NAVI-748; UX doc
+// §2a): the four regions stacked — dag, running, queue, config.
+func TestGoldenNaviPageAtFixedSizes(t *testing.T) {
+	for _, size := range fixedSizes {
+		t.Run(size.name, func(t *testing.T) {
+			m := newGoldenModel(t)
+			m.SetPeers(func() []PeerRow {
+				return []PeerRow{{Name: "bastilli", Kind: "navi", Via: "local", Status: "busy"}}
+			}, nil)
+			m.goTab(tabNavis)
+			keyEnter(m)
+			resize(m, size.w, size.h)
+			checkGolden(t, "navipage_"+size.name, m.View())
+		})
+	}
+}
+
 // TestGoldenActionMenuAtFixedSizes pins the leader menu (`ctrl+a`): the
 // focused object's declared actions, which is how an action is reached while
 // the steer input owns the keyboard (NAVI-587's keymap resolution).
