@@ -101,6 +101,14 @@ type peerLink struct {
 	seenIDs map[string]bool
 	order   map[string]uint64 // per-sender last-delivered seq
 	buffer  map[string][]*Envelope
+	// seen / lastMsg are the LIVE presence facts the peer_state object type
+	// projects (NAVI-594): when this navi last heard from a peer (a verified
+	// presence assertion, or an inbound envelope) and when it last exchanged a
+	// message with one in either direction. They are stamped as the transport
+	// works and are the only time facts the link keeps — nothing is stored on
+	// the declaration, because presence is runtime state, not a declaration.
+	seen    map[string]time.Time
+	lastMsg map[string]time.Time
 
 	live  *connector.Live[*peerLink]
 	deps  connector.Deps
@@ -150,6 +158,8 @@ func (n *Navi) peerLinkFor() (*peerLink, error) {
 		seenIDs:     map[string]bool{},
 		order:       map[string]uint64{},
 		buffer:      map[string][]*Envelope{},
+		seen:        map[string]time.Time{},
+		lastMsg:     map[string]time.Time{},
 		live:        n.peerSendLive,
 		// The handle is NOT claimed here: a peer link may run without a
 		// datastore (ADR 0011), and claiming would make assembly refuse a
@@ -248,6 +258,11 @@ func (l *peerLink) Send(ctx context.Context, to principal.Ref, text string, re s
 // agreement key, a misdeclared peer): a message that could not be delivered
 // YET is staged and retried, which is not an error.
 func (l *peerLink) deliver(ctx context.Context, signed *signedPeerEnvelope, env *Envelope) error {
+	// Sending is message activity with the peer, whether it lands direct or
+	// goes to a relay's mailbox (NAVI-594).
+	l.mu.Lock()
+	l.lastMsg[env.To] = l.now()
+	l.mu.Unlock()
 	sealed, err := l.sealTo(signed, env)
 	if err != nil {
 		return err
@@ -544,6 +559,9 @@ func (l *peerLink) learn(a *PresenceAssertion) {
 	if id, err := peer.Decode(a.PeerID); err == nil {
 		l.peerids[a.Ref] = id
 	}
+	// A verified assertion is hearing from the peer (NAVI-594): the presence
+	// fact the object surface reports.
+	l.seen[a.Ref] = l.now()
 }
 
 // sealTo seals a signed envelope to its recipient's learned agreement key.
@@ -651,6 +669,7 @@ func (l *peerLink) accept(sealed []byte, via string) (*Envelope, error) {
 	// it, so a reply can be sealed to it without a relay round trip.
 	l.mu.Lock()
 	l.xkeys[env.From] = append([]byte(nil), senderXKey...)
+	l.seen[env.From] = now
 	if env.Kind == peerKindAck {
 		l.mu.Unlock()
 		l.acked(env.Re)
@@ -721,6 +740,10 @@ func (l *peerLink) inbound(env *Envelope, via string) {
 		return // already parsed once in accept; unreachable
 	}
 	now := l.now()
+	l.mu.Lock()
+	l.seen[env.From] = now
+	l.lastMsg[env.From] = now
+	l.mu.Unlock()
 	t := &thought.Thought{
 		ID:     fmt.Sprintf("peer-%s-%s", from.Name(), env.ID),
 		Prompt: string(env.Body),
@@ -771,6 +794,10 @@ func (l *peerLink) acked(id string) {
 	for _, e := range l.outbox {
 		if e.ID != id {
 			kept = append(kept, e)
+		} else {
+			// An ack is the peer answering: it is message activity with the
+			// recipient (NAVI-594).
+			l.lastMsg[e.To.String()] = l.now()
 		}
 	}
 	l.outbox = kept
@@ -1188,6 +1215,52 @@ func mailboxEntryBytes(id string, expires time.Time, sealed []byte) []byte {
 	copy(out[2:], idb)
 	binary.BigEndian.PutUint64(out[2+len(idb):2+len(idb)+8], uint64(expires.Unix()))
 	copy(out[2+len(idb)+8:], sealed)
+	return out
+}
+
+// peerState is one peer's live transport facts, snapshotted under the link's
+// lock so the object surface (NAVI-594) reads a consistent view rather than
+// reaching into the maps. It is READ-ONLY state the transport actually
+// maintains: the learned PeerID and dial addresses, the last time this navi
+// heard from the peer, and the last message time in either direction.
+type peerState struct {
+	Ref     string
+	PeerID  string
+	Addrs   []string
+	Seen    time.Time
+	LastMsg time.Time
+}
+
+// PeerStates snapshots every peer the transport has learned anything about,
+// keyed by principal reference. It is the peer_state object type's source
+// (NAVI-594): the link's own live state, taken under its lock, so a read
+// never races the transport. An empty map means the link has learned nobody —
+// which the surface renders as an empty list, not an error.
+func (l *peerLink) PeerStates() map[string]peerState {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := make(map[string]peerState, len(l.peerids)+len(l.addrs)+len(l.seen))
+	note := func(ref string) {
+		if _, ok := out[ref]; ok {
+			return
+		}
+		out[ref] = peerState{
+			Ref:     ref,
+			PeerID:  l.peerids[ref].String(),
+			Addrs:   append([]string(nil), l.addrs[ref]...),
+			Seen:    l.seen[ref],
+			LastMsg: l.lastMsg[ref],
+		}
+	}
+	for ref := range l.peerids {
+		note(ref)
+	}
+	for ref := range l.addrs {
+		note(ref)
+	}
+	for ref := range l.seen {
+		note(ref)
+	}
 	return out
 }
 
