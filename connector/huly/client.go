@@ -53,6 +53,16 @@ type Client struct {
 
 	mu   sync.Mutex
 	sess *session
+
+	// authorMu guards personBySocial, the social-id → Person-id cache the
+	// inbound half fills (NAVI-943). It is deliberately separate from mu, which
+	// session() holds while it reads the API, so a resolution does not deadlock
+	// against a reconnect.
+	authorMu sync.Mutex
+	// personBySocial caches one comment author's social id → Person document
+	// _id, including the empty answer (an account attached to no Person), so an
+	// unlinked author is not re-read every poll.
+	personBySocial map[string]string
 }
 
 // session is the workspace-scoped connection the API calls need.
@@ -338,6 +348,51 @@ func (c *Client) lookupPersonID(ctx context.Context, endpoint, workspace, token,
 		return "", nil
 	}
 	return stringField(envelope.Value[0], "_id"), nil
+}
+
+// personIDForSocial resolves a comment author's SOCIAL id to the Person
+// document _id a Huly link is spelled with (ADR 0068 decision 1,
+// `huly:<Person id>`, NAVI-943). A comment's `createdBy` is a
+// `contact:class:SocialIdentity` `_id` — the account's social handle, not the
+// Person the workspace's directory knows — so the stable subject the connector
+// hands the seam is not the raw social id but the Person it is attached to.
+//
+// The read is one find-all on `contact:class:SocialIdentity` filtered by `_id`,
+// whose `attachedTo` field is the Person `_id`. It is cached per social id,
+// including the empty answer, so a busy issue does not re-read the same author
+// every poll; a miss (an unknown social id, or an account attached to no
+// Person) returns "", which the seam reads as "no account" and falls back to
+// the declared service principal rather than guessing a Person.
+func (c *Client) personIDForSocial(ctx context.Context, socialID string) (string, error) {
+	socialID = strings.TrimSpace(socialID)
+	if socialID == "" {
+		return "", nil
+	}
+	c.authorMu.Lock()
+	if id, ok := c.personBySocial[socialID]; ok {
+		c.authorMu.Unlock()
+		return id, nil
+	}
+	c.authorMu.Unlock()
+
+	// Huly's find-all uses the query as an exclusion projection as well as a
+	// filter, so `_id` comes back stripped; findAll restores it.
+	docs, err := c.findAll(ctx, classSocialIdentity,
+		map[string]any{"_id": socialID}, map[string]any{"limit": 1})
+	if err != nil {
+		return "", err
+	}
+	personID := ""
+	if len(docs) > 0 {
+		personID = strings.TrimSpace(stringField(docs[0], "attachedTo"))
+	}
+	c.authorMu.Lock()
+	if c.personBySocial == nil {
+		c.personBySocial = map[string]string{}
+	}
+	c.personBySocial[socialID] = personID
+	c.authorMu.Unlock()
+	return personID, nil
 }
 
 // findAll reads documents of one class. Huly answers with a TotalArray envelope

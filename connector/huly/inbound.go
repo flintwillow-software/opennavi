@@ -146,8 +146,19 @@ type inboundEvent struct {
 	Identifier string
 	Title      string
 	Body       string
-	Author     string
-	Status     string
+	// Author is the comment's `createdBy` — the author's SOCIAL id, the only
+	// author fact an inbound event carries. It is the self-write filter's key and
+	// the display the prompt and metadata show; it is NOT the stable account id a
+	// Huly link is keyed on (see AuthorID).
+	Author string
+	// AuthorID is the author's STABLE Huly account id — the contact Person
+	// document `_id` the social id is attached to — which is the subject half
+	// of a `huly:<Person id>` link (ADR 0068 decision 1, NAVI-943). It is empty
+	// for an issue-derived event (which carries no author at all) and for a
+	// comment whose social id resolves to no Person, and an empty subject is what
+	// the seam reads as "no account" (ExternalIdentity.IsZero).
+	AuthorID string
+	Status   string
 	// Priority is the ISSUE's own priority name (Huly's scale), when the
 	// event came from an issue. Empty for an event that has none (a mention
 	// or a comment), so the subscription's hint is the fallback.
@@ -554,7 +565,18 @@ func (c *Connector) pollSubscription(ctx context.Context, deps connector.Deps, c
 			default:
 				continue
 			}
-			out = append(out, commentEvent(kind, cm, text, author))
+			// The stable account id a Huly link is keyed on is the Person the social
+			// id is attached to (ADR 0068 decision 1, NAVI-943). A read that fails
+			// degrades the event to an author-less one rather than dropping it: a
+			// notification is never lost for a side read, and the seam then falls
+			// back to the declared service principal (or drops under
+			// RequireKnownAuthor) exactly as for an unlinked author.
+			authorID, aerr := cl.personIDForSocial(ctx, author)
+			if aerr != nil && deps.Log != nil {
+				deps.Log.Warn("huly: resolving a comment author to a Person failed; the event is emitted without the stable id",
+					"subscription", sub.Name, "comment", stringField(cm, "_id"), "err", aerr.Error())
+			}
+			out = append(out, commentEvent(kind, cm, text, author, authorID))
 		}
 	}
 	return out, nil
@@ -624,14 +646,18 @@ func issuePriorityName(is map[string]any) string {
 	}
 }
 
-// commentEvent projects a comment document to a normalized event.
-func commentEvent(kind EventKind, cm map[string]any, text, author string) inboundEvent {
+// commentEvent projects a comment document to a normalized event. author is the
+// comment's `createdBy` (the social id) and authorID the Person document `_id` it
+// resolves to — the stable subject a Huly link is keyed on (NAVI-943). authorID
+// is "" when the author has no Person, which the seam reads as no account.
+func commentEvent(kind EventKind, cm map[string]any, text, author, authorID string) inboundEvent {
 	return inboundEvent{
-		Kind:    kind,
-		ID:      stringField(cm, "_id"),
-		IssueID: stringField(cm, "attachedTo"),
-		Body:    text,
-		Author:  author,
+		Kind:     kind,
+		ID:       stringField(cm, "_id"),
+		IssueID:  stringField(cm, "attachedTo"),
+		Body:     text,
+		Author:   author,
+		AuthorID: authorID,
 	}
 }
 
@@ -738,28 +764,42 @@ func (c *Connector) enqueueEvent(ctx context.Context, deps connector.Deps, sub S
 		}
 		actor = ref
 	}
-	// Who caused this event (ADR 0068): a comment's `createdBy` is the
-	// account's primary social id — the only author an inbound event carries.
-	// An issue-derived event has none, so its evidence is zero and it keeps the
-	// declared service principal.
-	//
-	// The subject spelled here is the SOCIAL ID the connector observes, while
-	// ADR 0068 decision 1 spells the Huly link as `huly:<Person id>`. The two
-	// are reconciled where the link is declared and resolved (NAVI-939 stage 2);
-	// the connector hands up the fact it has rather than guessing a Person id.
+	// Who caused this event (ADR 0068): a comment's `createdBy` is a social id, and
+	// the connector resolves it to the contact Person it is attached to, which is
+	// the STABLE account id ADR 0068 decision 1 spells a Huly link with
+	// (`huly:<Person id>`, NAVI-943). An issue-derived event carries no author, so
+	// its evidence is zero and it keeps the declared service principal; a comment
+	// whose social id resolves to no Person is the same (an empty subject is "no
+	// account", never a guessed Person).
 	att := connector.AttributeAuthor(ctx, deps, connector.AuthorRequest{
 		Resolve:      sub.ResolveAuthor,
 		RequireKnown: sub.RequireKnownAuthor,
 		Service:      actor,
 		Identity: connector.ExternalIdentity{
 			Provider: "huly",
-			Subject:  ev.Author,
+			Subject:  ev.AuthorID,
 			Display:  ev.Author,
 		},
 		Transport: "huly",
 		Channel:   connector.ChannelConnector,
 		At:        now,
 	})
+	// A comment author whose social id resolves to no Person is an author the
+	// connector cannot NAME: the stable id is empty, so the seam is handed no
+	// account to ask about (ExternalIdentity.IsZero) and returns the fallback
+	// without consulting the resolver. That is still a MISS, so a subscription
+	// that REQUIRES a known author refuses it here rather than silently
+	// delivering an unattributed comment (ADR 0068 decision 6). An issue-derived
+	// event carries no author at all and is deliberately NOT dropped: there is no
+	// fact to be unknown, which is why RequireKnownAuthor is documented for a
+	// comment-only subscription.
+	if !att.Drop && sub.RequireKnownAuthor && ev.Author != "" && ev.AuthorID == "" {
+		if deps.Log != nil {
+			deps.Log.Warn("huly: inbound author could not be resolved to a Person; the subscription requires a known author, so the event is dropped",
+				"subscription", sub.Name, "event", string(ev.Kind))
+		}
+		att.Drop = true
+	}
 	if att.Drop {
 		// A subscription that requires a known author drops an unlinked one
 		// rather than attributing it to the connector. Returning nil marks the

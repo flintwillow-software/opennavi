@@ -1000,8 +1000,8 @@ func TestInboundTwoCommentsStillSpawnTwoThoughts(t *testing.T) {
 // queue rather than spawning a thought.
 func TestInboundCommentThoughtIDIsKindIndependent(t *testing.T) {
 	cm := map[string]any{"_id": "abc", "attachedTo": "issue-1", "createdBy": "x", "message": "m"}
-	mention := commentEvent(EventIssueMentioned, cm, "m", "x")
-	comment := commentEvent(EventCommentOnMyIssue, cm, "m", "x")
+	mention := commentEvent(EventIssueMentioned, cm, "m", "x", "")
+	comment := commentEvent(EventCommentOnMyIssue, cm, "m", "x", "")
 
 	if thoughtID("s", mention) != thoughtID("s", comment) {
 		t.Fatalf("the two comment kinds produce different thought ids (%q vs %q), so the id backstop cannot collapse them",
@@ -1043,8 +1043,8 @@ func TestInboundDuplicateCommentIDIsCollapsedByTheQueueBackstop(t *testing.T) {
 	}}})
 
 	cm := f.comments[0]
-	mention := commentEvent(EventIssueMentioned, cm, "m", "social-9")
-	comment := commentEvent(EventCommentOnMyIssue, cm, "m", "social-9")
+	mention := commentEvent(EventIssueMentioned, cm, "m", "social-9", "")
+	comment := commentEvent(EventCommentOnMyIssue, cm, "m", "social-9", "")
 	deps := connector.Deps{ThoughtSystem: q}
 
 	if err := c.enqueueEvent(context.Background(), deps, c.cfg.Subscriptions[0], mention, c.clock()); err != nil {
@@ -2439,7 +2439,7 @@ func TestHulyEnqueueResolvesALinkedCommentAuthor(t *testing.T) {
 
 	comment := inboundEvent{
 		Kind: EventIssueMentioned, ID: "cm-1", IssueID: "issue-1",
-		Identifier: "NAVI-408", Author: "social-9", Body: "hey",
+		Identifier: "NAVI-408", Author: "social-9", AuthorID: "6aa2a3038376b1c099c0403d", Body: "hey",
 	}
 	if err := c.enqueueEvent(context.Background(), deps, sub, comment, time.Now()); err != nil {
 		t.Fatalf("enqueueEvent: %v", err)
@@ -2451,8 +2451,11 @@ func TestHulyEnqueueResolvesALinkedCommentAuthor(t *testing.T) {
 	if got.Metadata[connector.MetadataAuthorPrincipal] != human.String() {
 		t.Errorf("author_principal = %q, want %q", got.Metadata[connector.MetadataAuthorPrincipal], human)
 	}
-	if len(asked) != 1 || asked[0].Provider != "huly" || asked[0].Subject != "social-9" {
-		t.Fatalf("resolver evidence = %+v, want one huly question about the comment's author", asked)
+	if len(asked) != 1 || asked[0].Provider != "huly" || asked[0].Subject != "6aa2a3038376b1c099c0403d" {
+		t.Fatalf("resolver evidence = %+v, want one huly question keyed on the comment author's PERSON id, not the social id", asked)
+	}
+	if asked[0].Display != "social-9" {
+		t.Errorf("resolver display = %q, want the observed social id (display is never the link key)", asked[0].Display)
 	}
 
 	// An issue-derived event carries no author: the resolver must not be asked
@@ -2513,4 +2516,233 @@ func TestHulyRequireKnownAuthorNeedsAResolver(t *testing.T) {
 		t.Fatalf("Start with a resolver composed: %v", err)
 	}
 	defer func() { _ = c2.Stop() }()
+}
+
+// TestHulyCommentAuthorResolvesThroughTheStablePersonID is NAVI-943's core
+// case, driven through a REAL poll rather than the enqueue path: a comment's
+// `createdBy` is a SOCIAL id, and the subject the connector hands the seam must
+// be the STABLE Person document `_id` the social id is attached to — the id ADR
+// 0068 decision 1 spells a Huly link with (`huly:<Person id>`) — never the
+// social id and never a display name. Both comment-derived kinds are covered.
+func TestHulyCommentAuthorResolvesThroughTheStablePersonID(t *testing.T) {
+	const personID = "6aa2a3038376b1c099c0403d"
+	f := newFakeHuly(t)
+	f.comments = []map[string]any{
+		mentionComment("cm-mention", "social-9", 6000, personID),
+	}
+	human := principal.MustParse("user:alice@example.com")
+	var asked []connector.ExternalIdentity
+	deps := connector.Deps{
+		ThoughtSystem: &fakeTS{},
+		Identity: connector.IdentityResolverFunc(func(_ context.Context, id connector.ExternalIdentity) (principal.Ref, bool, error) {
+			asked = append(asked, id)
+			return human, true, nil
+		}),
+	}
+	ts := deps.ThoughtSystem.(*fakeTS)
+	c := inboundClient(t, f, Config{Subscriptions: []Subscription{{
+		Name: "m", Project: "NAVI", ResolveAuthor: true,
+		Events: []EventKind{EventIssueMentioned},
+	}}})
+	seen, _ := newSeenStore(nil)
+	c.pollOnce(context.Background(), deps, seen, time.Hour)
+
+	if ts.count() != 1 {
+		t.Fatalf("enqueued %d thoughts, want 1", ts.count())
+	}
+	if len(asked) != 1 {
+		t.Fatalf("resolver asked %d times, want 1", len(asked))
+	}
+	if asked[0].Provider != "huly" || asked[0].Subject != personID {
+		t.Fatalf("subject = %q/%q, want huly/%q (the stable Person id, not the social id)", asked[0].Provider, asked[0].Subject, personID)
+	}
+	if asked[0].Subject == "social-9" {
+		t.Fatal("the connector handed up the raw social id; the link is spelled with the Person id (ADR 0068 decision 1)")
+	}
+	if asked[0].Display != "social-9" {
+		t.Errorf("display = %q, want the observed social id (display is never the link key)", asked[0].Display)
+	}
+	got := ts.GetThoughts()[0]
+	if got.Origin != human {
+		t.Errorf("origin = %q, want the resolved human", got.Origin)
+	}
+	if got.Metadata[connector.MetadataAuthorPrincipal] != human.String() {
+		t.Errorf("author_principal = %q, want %q", got.Metadata[connector.MetadataAuthorPrincipal], human)
+	}
+}
+
+// TestHulyCommentAuthorWithNoPersonIsNotGuessed: an author whose social id is
+// attached to no Person is a MISS, not an invented account. The stable id is
+// empty, so the seam is handed no subject at all (ExternalIdentity.IsZero) and
+// the thought falls back to the declared service principal with no
+// author_principal recorded.
+func TestHulyCommentAuthorWithNoPersonIsNotGuessed(t *testing.T) {
+	const personID = "6aa2a3038376b1c099c0403d"
+	f := newFakeHuly(t)
+	// An author whose social id is NOT in the fake's SocialIdentity set.
+	f.comments = []map[string]any{mentionComment("cm-orphan", "social-orphan", 6000, personID)}
+
+	var asked []connector.ExternalIdentity
+	deps := connector.Deps{
+		ThoughtSystem: &fakeTS{},
+		Identity: connector.IdentityResolverFunc(func(_ context.Context, id connector.ExternalIdentity) (principal.Ref, bool, error) {
+			asked = append(asked, id)
+			return principal.MustParse("user:alice@example.com"), true, nil
+		}),
+	}
+	ts := deps.ThoughtSystem.(*fakeTS)
+	c := inboundClient(t, f, Config{Subscriptions: []Subscription{{
+		Name: "m", Project: "NAVI", ResolveAuthor: true,
+		Events: []EventKind{EventIssueMentioned},
+	}}})
+	seen, _ := newSeenStore(nil)
+	c.pollOnce(context.Background(), deps, seen, time.Hour)
+
+	if ts.count() != 1 {
+		t.Fatalf("enqueued %d thoughts, want 1 (a missing Person is a miss, not a drop, without RequireKnownAuthor)", ts.count())
+	}
+	if len(asked) != 0 {
+		t.Fatalf("resolver asked %d times about %+v, want 0 (no Person means no subject to ask about)", len(asked), asked)
+	}
+	got := ts.GetThoughts()[0]
+	if got.Origin.String() != "connector:huly" {
+		t.Errorf("origin = %q, want the declared service principal", got.Origin)
+	}
+	if got.Metadata[connector.MetadataAuthorPrincipal] != "" {
+		t.Errorf("author_principal = %q, want absent on a miss", got.Metadata[connector.MetadataAuthorPrincipal])
+	}
+}
+
+// TestHulyResolveAuthorOffNeverConsultsTheResolver: ResolveAuthor is off by
+// default, and with it off the composed resolver is never consulted — the
+// thought behaves exactly as it did before the seam existed (ADR 0068 decision
+// 4).
+func TestHulyResolveAuthorOffNeverConsultsTheResolver(t *testing.T) {
+	const personID = "6aa2a3038376b1c099c0403d"
+	f := newFakeHuly(t)
+	f.comments = []map[string]any{mentionComment("cm-1", "social-9", 6000, personID)}
+
+	called := 0
+	deps := connector.Deps{
+		ThoughtSystem: &fakeTS{},
+		Identity: connector.IdentityResolverFunc(func(context.Context, connector.ExternalIdentity) (principal.Ref, bool, error) {
+			called++
+			return principal.MustParse("user:alice@example.com"), true, nil
+		}),
+	}
+	ts := deps.ThoughtSystem.(*fakeTS)
+	c := inboundClient(t, f, Config{Subscriptions: []Subscription{{
+		Name: "m", Project: "NAVI",
+		Events: []EventKind{EventIssueMentioned},
+	}}})
+	seen, _ := newSeenStore(nil)
+	c.pollOnce(context.Background(), deps, seen, time.Hour)
+
+	if called != 0 {
+		t.Fatalf("resolver consulted %d times with ResolveAuthor off, want 0", called)
+	}
+	if ts.count() != 1 {
+		t.Fatalf("enqueued %d thoughts, want 1", ts.count())
+	}
+	got := ts.GetThoughts()[0]
+	if got.Origin.String() != "connector:huly" {
+		t.Errorf("origin = %q, want the declared service principal", got.Origin)
+	}
+}
+
+// TestHulyRequireKnownAuthorDropsAnAuthorWithNoPerson: with RequireKnownAuthor
+// set, a comment author the workspace attaches to no Person is DROPPED rather
+// than attributed to the connector (ADR 0068 decision 6).
+func TestHulyRequireKnownAuthorDropsAnAuthorWithNoPerson(t *testing.T) {
+	const personID = "6aa2a3038376b1c099c0403d"
+	f := newFakeHuly(t)
+	f.comments = []map[string]any{mentionComment("cm-orphan", "social-orphan", 6000, personID)}
+
+	sub := Subscription{
+		Name: "m", Project: "NAVI", ResolveAuthor: true, RequireKnownAuthor: true,
+		Events: []EventKind{EventIssueMentioned},
+	}
+	c := inboundClient(t, f, Config{Subscriptions: []Subscription{sub}})
+	seen, _ := newSeenStore(nil)
+	deps := connector.Deps{
+		ThoughtSystem: &fakeTS{},
+		Identity: connector.IdentityResolverFunc(func(context.Context, connector.ExternalIdentity) (principal.Ref, bool, error) {
+			return principal.Ref{}, false, nil // never linked
+		}),
+	}
+	ts := deps.ThoughtSystem.(*fakeTS)
+	c.pollOnce(context.Background(), deps, seen, time.Hour)
+
+	if ts.count() != 0 {
+		t.Fatalf("enqueued %d thoughts, want 0 (RequireKnownAuthor drops an unlinked author)", ts.count())
+	}
+}
+
+// TestHulyCommentAuthorIsCachedAcrossPolls: the social-id → Person read runs
+// once per author, not once per comment per poll. A second comment by the same
+// author must not re-ask the workspace.
+func TestHulyCommentAuthorIsCachedAcrossPolls(t *testing.T) {
+	const personID = "6aa2a3038376b1c099c0403d"
+	f := newFakeHuly(t)
+	f.comments = []map[string]any{
+		mentionComment("cm-1", "social-9", 6000, personID),
+		mentionComment("cm-2", "social-9", 7000, personID),
+	}
+	deps := connector.Deps{
+		ThoughtSystem: &fakeTS{},
+		Identity: connector.IdentityResolverFunc(func(context.Context, connector.ExternalIdentity) (principal.Ref, bool, error) {
+			return principal.MustParse("user:alice@example.com"), true, nil
+		}),
+	}
+	c := inboundClient(t, f, Config{Subscriptions: []Subscription{{
+		Name: "m", Project: "NAVI", ResolveAuthor: true,
+		Events: []EventKind{EventIssueMentioned},
+	}}})
+	seen, _ := newSeenStore(nil)
+	c.pollOnce(context.Background(), deps, seen, time.Hour)
+
+	if got := f.countRequests("find-all:" + classSocialIdentity); got != 1 {
+		t.Fatalf("social-identity reads = %d, want 1 (the same author is cached across comments)", got)
+	}
+}
+
+// TestPersonIDForSocialResolvesAndCaches pins the resolution primitive on its
+// own: a known social id yields its attached Person, an unknown one yields ""
+// (no Person, not an error), and the answer is cached including the empty one.
+func TestPersonIDForSocialResolvesAndCaches(t *testing.T) {
+	f := newFakeHuly(t)
+	_, live := connectFake(t, f, map[string]string{"HULY_TOKEN": "t"})
+	client, _ := live.Get()
+
+	got, err := client.personIDForSocial(context.Background(), "social-9")
+	if err != nil {
+		t.Fatalf("personIDForSocial: %v", err)
+	}
+	if got != "6aa2a3038376b1c099c0403d" {
+		t.Errorf("person id = %q, want the attached Person", got)
+	}
+
+	missing, err := client.personIDForSocial(context.Background(), "social-unknown")
+	if err != nil {
+		t.Fatalf("personIDForSocial(unknown): %v", err)
+	}
+	if missing != "" {
+		t.Errorf("unknown social id = %q, want empty (no Person, not an error)", missing)
+	}
+
+	before := f.countRequests("find-all:" + classSocialIdentity)
+	if _, err := client.personIDForSocial(context.Background(), "social-9"); err != nil {
+		t.Fatalf("personIDForSocial (cached): %v", err)
+	}
+	if _, err := client.personIDForSocial(context.Background(), "social-unknown"); err != nil {
+		t.Fatalf("personIDForSocial (cached miss): %v", err)
+	}
+	if after := f.countRequests("find-all:" + classSocialIdentity); after != before {
+		t.Errorf("social-identity reads went %d → %d; both the hit and the miss must be cached", before, after)
+	}
+
+	// An empty social id is not an account and must not be read for.
+	if id, err := client.personIDForSocial(context.Background(), "  "); err != nil || id != "" {
+		t.Errorf("empty social id = (%q, %v), want (\"\", nil)", id, err)
+	}
 }
