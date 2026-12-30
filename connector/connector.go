@@ -46,6 +46,14 @@ type Deps struct {
 	// that declared a webhook binding must fail Start with
 	// ErrNoWebhookRouter rather than silently serving nothing.
 	Webhooks WebhookRouter
+	// Identity resolves the EVIDENCE a connector hands up about an inbound
+	// event's author to a principal through the navi's trust directory
+	// (ADR 0068 decision 3). Nil = no linking is composed: a connector's
+	// inbound work acts as its declared service principal exactly as it
+	// did before the seam existed (ADR 0068 decision 4), and no link is
+	// consulted. The navi satisfies this structurally, so the contract
+	// package imports no navi (ADR 0004 rule 2).
+	Identity IdentityResolver
 }
 
 // Connector is the transport integration interface: Start begins

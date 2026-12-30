@@ -639,3 +639,46 @@ func TestGithubSubscriptionPriorityOutOfRangeIsRejected(t *testing.T) {
 		t.Fatalf("a deliberate urgent hint must validate: %v", err)
 	}
 }
+
+// TestGithubEnqueueSetsOriginAndResolvesTheAuthor is the NAVI-939 Origin fix
+// for the GitHub connector (ADR 0068 decisions 5 and 10): the thought records
+// the subscription's service principal, and a subscription that resolves
+// authors attributes the thought to the linked human by NUMERIC id — a login
+// can be renamed, so it is the display name and never the subject.
+func TestGithubEnqueueSetsOriginAndResolvesTheAuthor(t *testing.T) {
+	human := principal.MustParse("user:alice@example.com")
+	var asked []connector.ExternalIdentity
+	deps := connector.Deps{
+		ThoughtSystem: &fakeTS{},
+		Identity: connector.IdentityResolverFunc(func(_ context.Context, id connector.ExternalIdentity) (principal.Ref, bool, error) {
+			asked = append(asked, id)
+			return human, true, nil
+		}),
+	}
+	ts := deps.ThoughtSystem.(*fakeTS)
+	c := New(Config{})
+	sub := Subscription{
+		Name: "issues", Repository: "acme/widgets", Events: []EventKind{EventIssueMention},
+		Principal: principal.MustParse("connector:github"), ResolveAuthor: true,
+	}
+	ev := inboundEvent{ID: "comment-42", Repo: "acme/widgets", Body: "hey", Author: "alice", AuthorID: 4242}
+	if err := c.enqueueEvent(context.Background(), deps, sub, EventIssueMention, ev, time.Now()); err != nil {
+		t.Fatalf("enqueueEvent: %v", err)
+	}
+	got := ts.get(0)
+	if got.Origin != human {
+		t.Errorf("origin = %q, want the resolved human", got.Origin)
+	}
+	if got.OriginInfo.Transport != "github" || got.OriginInfo.Channel != connector.ChannelConnector {
+		t.Errorf("origin info = %+v, want transport github and channel connector", got.OriginInfo)
+	}
+	if len(asked) != 1 || asked[0].Provider != "github" || asked[0].Subject != "4242" {
+		t.Fatalf("resolver evidence = %+v, want the numeric id as the subject", asked)
+	}
+	if got.Metadata[connector.MetadataAuthorPrincipal] != human.String() {
+		t.Errorf("author_principal = %q, want %q", got.Metadata[connector.MetadataAuthorPrincipal], human)
+	}
+	if got.Metadata["author"] != "alice" {
+		t.Errorf("author = %q, want the login kept as the display name", got.Metadata["author"])
+	}
+}

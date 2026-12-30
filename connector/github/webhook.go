@@ -289,7 +289,7 @@ func (c *Connector) webhookHandler(deps connector.Deps, b *webhookBinding) http.
 				return
 			}
 		}
-		if eerr := c.enqueueEvent(deps, b.sub, kind, event, now); eerr != nil {
+		if eerr := c.enqueueEvent(r.Context(), deps, b.sub, kind, event, now); eerr != nil {
 			if errors.Is(eerr, thought.ErrDuplicateID) {
 				// The deterministic thought id already exists: the seen-set was
 				// lost but the queue survived, so the event has been handled.
@@ -424,6 +424,7 @@ func parseWebhookEvent(sub Subscription, eventHeader string, body []byte) (inbou
 				HTMLURL string `json:"html_url"`
 				User    struct {
 					Login string `json:"login"`
+					ID    int64  `json:"id"`
 				} `json:"user"`
 			} `json:"issue"`
 			Repository struct {
@@ -442,12 +443,13 @@ func parseWebhookEvent(sub Subscription, eventHeader string, body []byte) (inbou
 			return inboundEvent{}, EventIssueOpened, false, nil
 		}
 		return inboundEvent{
-			ID:     fmt.Sprintf("issue-%d", p.Issue.Number),
-			Repo:   p.Repository.FullName,
-			Title:  p.Issue.Title,
-			Body:   p.Issue.Body,
-			URL:    p.Issue.HTMLURL,
-			Author: p.Issue.User.Login,
+			ID:       fmt.Sprintf("issue-%d", p.Issue.Number),
+			Repo:     p.Repository.FullName,
+			Title:    p.Issue.Title,
+			Body:     p.Issue.Body,
+			URL:      p.Issue.HTMLURL,
+			Author:   p.Issue.User.Login,
+			AuthorID: p.Issue.User.ID,
 		}, EventIssueOpened, true, nil
 	case "issue_comment":
 		var p struct {
@@ -458,6 +460,7 @@ func parseWebhookEvent(sub Subscription, eventHeader string, body []byte) (inbou
 				HTMLURL string `json:"html_url"`
 				User    struct {
 					Login string `json:"login"`
+					ID    int64  `json:"id"`
 				} `json:"user"`
 			} `json:"comment"`
 			Issue struct {
@@ -483,11 +486,12 @@ func parseWebhookEvent(sub Subscription, eventHeader string, body []byte) (inbou
 			return inboundEvent{}, EventIssueMention, false, nil
 		}
 		return inboundEvent{
-			ID:     fmt.Sprintf("comment-%d", p.Comment.ID),
-			Repo:   p.Repository.FullName,
-			Body:   p.Comment.Body,
-			URL:    p.Comment.HTMLURL,
-			Author: p.Comment.User.Login,
+			ID:       fmt.Sprintf("comment-%d", p.Comment.ID),
+			Repo:     p.Repository.FullName,
+			Body:     p.Comment.Body,
+			URL:      p.Comment.HTMLURL,
+			Author:   p.Comment.User.Login,
+			AuthorID: p.Comment.User.ID,
 		}, EventIssueMention, true, nil
 	default:
 		return inboundEvent{}, "", false, nil

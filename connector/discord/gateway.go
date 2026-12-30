@@ -656,7 +656,7 @@ func (c *Connector) dispatch(ctx context.Context, deps connector.Deps, seen *see
 			}
 			continue
 		}
-		err := c.enqueueEvent(deps, sub, EventMessageCreate, ev, now)
+		err := c.enqueueEvent(ctx, deps, sub, EventMessageCreate, ev, now)
 		switch {
 		case err == nil:
 			if seen != nil {
