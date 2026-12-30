@@ -29,13 +29,18 @@ const (
 
 // Huly class, space, and collection identifiers.
 const (
-	classIssue         = "tracker:class:Issue"
-	classIssueStatus   = "tracker:class:IssueStatus"
-	classPerson        = "contact:class:Person"
-	classChatMessage   = "chunter:class:ChatMessage"
-	classTxCreateDoc   = "core:class:TxCreateDoc"
-	spaceTx            = "core:space:Tx"
-	collectionComments = "comments"
+	classIssue       = "tracker:class:Issue"
+	classIssueStatus = "tracker:class:IssueStatus"
+	classPerson      = "contact:class:Person"
+	classChatMessage = "chunter:class:ChatMessage"
+	// classSocialIdentity is the contact class a comment's `createdBy` names: a social
+	// account (email, huly, github, …) ATTACHED to a Person document. Its `attachedTo`
+	// field is the Person `_id` a Huly link is spelled with (ADR 0068 decision 1,
+	// `huly:<Person id>`) — see Client.personIDForSocial.
+	classSocialIdentity = "contact:class:SocialIdentity"
+	classTxCreateDoc    = "core:class:TxCreateDoc"
+	spaceTx             = "core:space:Tx"
+	collectionComments  = "comments"
 )
 
 // ── tool definitions ───────────────────────────────────────────────────

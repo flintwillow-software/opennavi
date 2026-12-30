@@ -35,6 +35,11 @@ type fakeHuly struct {
 	persons  []map[string]any
 	comments []map[string]any
 	project  map[string]any
+	// socialIdentities are the `contact:class:SocialIdentity` documents a
+	// comment author's `createdBy` names; each carries the `attachedTo` Person
+	// _id a Huly link is keyed on (NAVI-943). A social id with no entry here is
+	// an author the workspace attaches to no Person.
+	socialIdentities []map[string]any
 
 	// failChatMessages makes the chat-message find-all fail, so a test can
 	// prove a failed poll window does not advance the watermark.
@@ -71,6 +76,9 @@ func newFakeHuly(t *testing.T) *fakeHuly {
 		},
 		persons: []map[string]any{
 			{"_id": "6aa2a3038376b1c099c0403d", "name": "bastilli", "personUuid": "acct-uuid"},
+		},
+		socialIdentities: []map[string]any{
+			{"_id": "social-9", "attachedTo": "6aa2a3038376b1c099c0403d", "type": "email", "value": "alice.com"},
 		},
 		tagCategories: []map[string]any{
 			{"_id": "tracker:category:Other", "targetClass": classIssue, "default": true, "label": "Other"},
@@ -161,6 +169,8 @@ func (f *fakeHuly) serveFindAll(w http.ResponseWriter, r *http.Request) {
 		data = f.persons
 	case classChatMessage:
 		data = f.comments
+	case classSocialIdentity:
+		data = f.socialIdentities
 	case classProject:
 		if f.project != nil {
 			data = []map[string]any{f.project}
