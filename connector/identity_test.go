@@ -3,6 +3,7 @@ package connector
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -179,5 +180,38 @@ func TestAttributeAuthorSkipsZeroEvidence(t *testing.T) {
 	}
 	if att.Origin != service {
 		t.Errorf("origin = %v, want the declared service principal", att.Origin)
+	}
+}
+
+// TestCheckRequireKnownAuthor pins the composition-time rule (ADR 0068
+// decisions 4 and 6): a subscription that requires a known author is only
+// meaningful when the navi actually resolves authors, so the declaration is
+// refused where it cannot be served rather than swallowing every event at
+// runtime.
+func TestCheckRequireKnownAuthor(t *testing.T) {
+	cases := []struct {
+		name                          string
+		resolve, requireKnown, hasRes bool
+		wantErr                       bool
+	}{
+		{"require without resolve", false, true, true, true},
+		{"require with no resolver", true, true, false, true},
+		{"require with a resolver", true, true, true, false},
+		{"resolve only", true, false, false, false},
+		{"neither", false, false, false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := CheckRequireKnownAuthor("room", tc.resolve, tc.requireKnown, tc.hasRes)
+			if tc.wantErr && err == nil {
+				t.Fatalf("CheckRequireKnownAuthor(%v,%v,%v) = nil, want an error", tc.resolve, tc.requireKnown, tc.hasRes)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("CheckRequireKnownAuthor(%v,%v,%v) = %v, want nil", tc.resolve, tc.requireKnown, tc.hasRes, err)
+			}
+			if tc.wantErr && !strings.Contains(err.Error(), "room") {
+				t.Errorf("error %q does not name the subscription", err)
+			}
+		})
 	}
 }

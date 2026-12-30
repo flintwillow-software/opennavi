@@ -221,10 +221,10 @@ func (e inboundEvent) contextText() string {
 // thought id is derived from it — so two declarations sharing one name collide,
 // and the duplicate is refused at composition time rather than dropped at
 // runtime.
-func validateSubscriptions(subs []Subscription) error {
+func validateSubscriptions(subs []Subscription, hasResolver bool) error {
 	seen := make(map[string]bool, len(subs))
 	for _, s := range subs {
-		if err := validateSubscription(s); err != nil {
+		if err := validateSubscription(s, hasResolver); err != nil {
 			return err
 		}
 		name := strings.TrimSpace(s.Name)
@@ -238,9 +238,15 @@ func validateSubscriptions(subs []Subscription) error {
 
 // validateSubscription rejects a declaration this binding cannot serve, at
 // composition time rather than by silently dropping events at runtime.
-func validateSubscription(s Subscription) error {
+func validateSubscription(s Subscription, hasResolver bool) error {
 	if strings.TrimSpace(s.Name) == "" {
 		return fmt.Errorf("subscription requires a name")
+	}
+	// A subscription that requires a known author but has no resolver to answer
+	// with would drop every event: refused at composition (ADR 0068 decisions 4
+	// and 6).
+	if err := connector.CheckRequireKnownAuthor(s.Name, s.ResolveAuthor, s.RequireKnownAuthor, hasResolver); err != nil {
+		return err
 	}
 	if s.Priority != nil && !connector.ValidPriority(*s.Priority) {
 		return fmt.Errorf("subscription %q: priority %d is outside the 0..10 scale", s.Name, *s.Priority)

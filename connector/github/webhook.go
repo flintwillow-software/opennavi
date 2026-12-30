@@ -168,7 +168,7 @@ func (c *Connector) startWebhooks(ctx context.Context, deps connector.Deps) (fun
 		// The binding serves the subscription's declared event kinds, so an
 		// intent or event kind the webhook transport cannot serve is refused
 		// here rather than at the first delivery.
-		if err := validateSubscription(sub); err != nil {
+		if err := validateSubscription(sub, deps.Identity != nil); err != nil {
 			c.unregisterWebhooks(deps, registered)
 			return nil, fmt.Errorf("github: %w", err)
 		}

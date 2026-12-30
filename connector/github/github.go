@@ -233,7 +233,7 @@ func (c *Connector) Start(ctx context.Context, deps connector.Deps) error {
 	// them: a declaration neither transport can serve is a composition error,
 	// and a duplicate name is ambiguous for the dedupe scope (ADR 0023
 	// decision 1, ADR 0029 decision 10).
-	if err := c.validateDeclarations(); err != nil {
+	if err := c.validateDeclarations(deps.Identity != nil); err != nil {
 		c.live.Clear()
 		return err
 	}
@@ -272,14 +272,14 @@ func (c *Connector) Start(ctx context.Context, deps connector.Deps) error {
 // validateDeclarations checks the declared subscriptions once, before either
 // transport starts, so a misconfiguration fails Start rather than silently
 // dropping events at runtime.
-func (c *Connector) validateDeclarations() error {
+func (c *Connector) validateDeclarations(hasResolver bool) error {
 	names := map[string]bool{}
 	for _, s := range c.cfg.Subscriptions {
 		if names[s.Name] {
 			return fmt.Errorf("github: duplicate subscription %q", s.Name)
 		}
 		names[s.Name] = true
-		if err := validateSubscription(s); err != nil {
+		if err := validateSubscription(s, hasResolver); err != nil {
 			return fmt.Errorf("github: %w", err)
 		}
 	}

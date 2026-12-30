@@ -194,9 +194,16 @@ func (e inboundEvent) contextText() string {
 
 // validateSubscription rejects a declaration this binding cannot serve, at
 // composition time rather than by silently dropping events at runtime.
-func validateSubscription(s Subscription) error {
+func validateSubscription(s Subscription, hasResolver bool) error {
 	if strings.TrimSpace(s.Name) == "" {
 		return fmt.Errorf("subscription requires a name")
+	}
+	// A subscription that requires a known author but has no resolver to answer
+	// with would drop every event: refused at composition (ADR 0068 decisions 4
+	// and 6). It is doubly wrong for Huly, where an issue-derived event carries
+	// no author at all and would be dropped even WITH a resolver.
+	if err := connector.CheckRequireKnownAuthor(s.Name, s.ResolveAuthor, s.RequireKnownAuthor, hasResolver); err != nil {
+		return err
 	}
 	if s.Priority != nil && !connector.ValidPriority(*s.Priority) {
 		return fmt.Errorf("subscription %q: priority %d is outside the 0..10 scale", s.Name, *s.Priority)
@@ -235,7 +242,7 @@ func (c *Connector) startInbound(ctx context.Context, deps connector.Deps, seen 
 			return fmt.Errorf("huly: duplicate subscription %q", s.Name)
 		}
 		names[s.Name] = true
-		if err := validateSubscription(s); err != nil {
+		if err := validateSubscription(s, deps.Identity != nil); err != nil {
 			return fmt.Errorf("huly: %w", err)
 		}
 	}

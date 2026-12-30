@@ -865,7 +865,7 @@ func TestSubscriptionPriorityOutOfRangeIsRejected(t *testing.T) {
 		err := validateSubscription(Subscription{
 			Name: "x", Events: []EventKind{EventIssueAssigned},
 			Priority: connector.PriorityValue(p),
-		})
+		}, true)
 		if err == nil || !strings.Contains(err.Error(), "0..10") {
 			t.Errorf("priority %d: error = %v, want an out-of-range rejection", p, err)
 		}
@@ -874,7 +874,7 @@ func TestSubscriptionPriorityOutOfRangeIsRejected(t *testing.T) {
 	if err := validateSubscription(Subscription{
 		Name: "x", Events: []EventKind{EventIssueAssigned},
 		Priority: connector.PriorityValue(0),
-	}); err != nil {
+	}, true); err != nil {
 		t.Fatalf("a deliberate urgent hint must validate: %v", err)
 	}
 }
@@ -2471,4 +2471,46 @@ func TestHulyEnqueueResolvesALinkedCommentAuthor(t *testing.T) {
 	if got.Metadata[connector.MetadataAuthorPrincipal] != "" {
 		t.Errorf("issue author_principal = %q, want absent", got.Metadata[connector.MetadataAuthorPrincipal])
 	}
+}
+
+// TestHulyRequireKnownAuthorNeedsAResolver pins the composition-time refusal
+// (ADR 0068 decisions 4 and 6): a subscription that requires a known author but
+// is composed without an identity resolver would drop every event, so Start
+// refuses it rather than serving a silently-empty inbound path.
+func TestHulyRequireKnownAuthorNeedsAResolver(t *testing.T) {
+	f := newFakeHuly(t)
+	base := func() Config {
+		return Config{
+			URL: f.srv.URL, Workspace: "flintwillowsoftware", Credential: "HULY_TOKEN",
+			Env: func(string) string { return "account-token" },
+		}
+	}
+	sub := Subscription{
+		Name: "mentions", Events: []EventKind{EventIssueMentioned},
+		ResolveAuthor: true, RequireKnownAuthor: true,
+	}
+	cfg := base()
+	cfg.Subscriptions = []Subscription{sub}
+	err := New(cfg).Start(context.Background(), connector.Deps{ThoughtSystem: &fakeTS{}})
+	if err == nil {
+		t.Fatal("Start accepted RequireKnownAuthor with no resolver composed")
+	}
+	if !strings.Contains(err.Error(), "RequireKnownAuthor") {
+		t.Fatalf("Start error = %v, want the RequireKnownAuthor refusal", err)
+	}
+
+	// With a resolver composed the same declaration is served.
+	cfg2 := base()
+	cfg2.Subscriptions = []Subscription{sub}
+	c2 := New(cfg2)
+	deps := connector.Deps{
+		ThoughtSystem: &fakeTS{},
+		Identity: connector.IdentityResolverFunc(func(context.Context, connector.ExternalIdentity) (principal.Ref, bool, error) {
+			return principal.Ref{}, false, nil
+		}),
+	}
+	if err := c2.Start(context.Background(), deps); err != nil {
+		t.Fatalf("Start with a resolver composed: %v", err)
+	}
+	defer func() { _ = c2.Stop() }()
 }

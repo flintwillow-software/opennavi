@@ -2,6 +2,7 @@ package connector
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"time"
 
@@ -218,4 +219,39 @@ func logAuthorMiss(log *slog.Logger, msg string, req AuthorRequest, err error) {
 		attrs = append(attrs, "err", err.Error())
 	}
 	log.Warn(msg, attrs...)
+}
+
+// CheckRequireKnownAuthor refuses a subscription declaration this navi cannot
+// serve, at COMPOSITION time rather than as a silent runtime surprise (ADR
+// 0068 decisions 4 and 6).
+//
+// A subscription that REQUIRES a known author makes an unresolved inbound
+// event drop rather than fall back to the declared service principal. That is
+// only meaningful when the navi actually resolves authors: with no resolver
+// composed, `Deps.Identity` is nil, every event is a miss, and the subscription
+// would drop every event it serves — a declaration that silently swallows its
+// whole inbound path. So it is refused here, where the connector is composed,
+// rather than discovered as missing work.
+//
+// name is the subscription's declared name (it is what the error must name so
+// the author can find it among the declared bindings). resolve and requireKnown
+// are the subscription's own two flags; hasResolver reports whether the navi
+// composed an IdentityResolver (Deps.Identity != nil).
+//
+// The check lives in the contract package because all three connectors answer
+// it the same way: a change to the rule lands once, exactly as with
+// AttributeAuthor (ADR 0004 rule 2 — stdlib + contract only).
+func CheckRequireKnownAuthor(name string, resolve, requireKnown, hasResolver bool) error {
+	if requireKnown && !resolve {
+		// RequireKnownAuthor is documented as ignored unless ResolveAuthor is
+		// set, so this pair is a declaration that does nothing — refused for the
+		// same reason a blank scope entry is: it declares nothing.
+		return fmt.Errorf("subscription %q: RequireKnownAuthor is set without ResolveAuthor; it would have no effect", name)
+	}
+	if requireKnown && !hasResolver {
+		// The real trap: it would drop EVERY event, because nothing can resolve
+		// an author when no resolver is composed (ADR 0068 decision 4).
+		return fmt.Errorf("subscription %q: RequireKnownAuthor needs an identity resolver, but the navi composed none (ADR 0068 decision 4)", name)
+	}
+	return nil
 }

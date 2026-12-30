@@ -310,7 +310,7 @@ func (c *Connector) startGateway(ctx context.Context, deps connector.Deps, seen 
 	if len(c.cfg.Subscriptions) == 0 {
 		return nil
 	}
-	if err := validateSubscriptions(c.cfg.Subscriptions); err != nil {
+	if err := validateSubscriptions(c.cfg.Subscriptions, deps.Identity != nil); err != nil {
 		return err
 	}
 	if deps.ThoughtSystem == nil {

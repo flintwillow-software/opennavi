@@ -628,14 +628,14 @@ func TestGithubSubscriptionPriorityOutOfRangeIsRejected(t *testing.T) {
 	for _, p := range []int{-1, 11} {
 		s := base
 		s.Priority = connector.PriorityValue(p)
-		err := validateSubscription(s)
+		err := validateSubscription(s, true)
 		if err == nil || !strings.Contains(err.Error(), "0..10") {
 			t.Errorf("priority %d: error = %v, want an out-of-range rejection", p, err)
 		}
 	}
 	s := base
 	s.Priority = connector.PriorityValue(0)
-	if err := validateSubscription(s); err != nil {
+	if err := validateSubscription(s, true); err != nil {
 		t.Fatalf("a deliberate urgent hint must validate: %v", err)
 	}
 }
@@ -680,5 +680,89 @@ func TestGithubEnqueueSetsOriginAndResolvesTheAuthor(t *testing.T) {
 	}
 	if got.Metadata["author"] != "alice" {
 		t.Errorf("author = %q, want the login kept as the display name", got.Metadata["author"])
+	}
+}
+
+// TestGithubRequireKnownAuthorNeedsAResolver pins the composition-time refusal
+// (ADR 0068 decisions 4 and 6): a subscription that requires a known author but
+// is composed without an identity resolver would drop every event, so Start
+// refuses it rather than serving a silently-empty inbound path.
+func TestGithubRequireKnownAuthorNeedsAResolver(t *testing.T) {
+	sub := Subscription{
+		Name: "issues", Repository: "acme/widgets", Events: []EventKind{EventIssueMention},
+		Mention: "navi", ResolveAuthor: true, RequireKnownAuthor: true,
+	}
+	c := New(Config{Subscriptions: []Subscription{sub}})
+	err := c.Start(context.Background(), connector.Deps{ThoughtSystem: &fakeTS{}})
+	if err == nil {
+		t.Fatal("Start accepted RequireKnownAuthor with no resolver composed")
+	}
+	if !strings.Contains(err.Error(), "RequireKnownAuthor") {
+		t.Fatalf("Start error = %v, want the RequireKnownAuthor refusal", err)
+	}
+
+	// With a resolver composed the same declaration is served.
+	c2 := New(Config{Subscriptions: []Subscription{sub}})
+	deps := connector.Deps{
+		ThoughtSystem: &fakeTS{},
+		Identity: connector.IdentityResolverFunc(func(context.Context, connector.ExternalIdentity) (principal.Ref, bool, error) {
+			return principal.Ref{}, false, nil
+		}),
+	}
+	if err := c2.Start(context.Background(), deps); err != nil {
+		t.Fatalf("Start with a resolver composed: %v", err)
+	}
+	defer func() { _ = c2.Stop() }()
+}
+
+// TestGithubEnqueueOriginAndFallback pins the remaining two NAVI-939 cases for
+// the GitHub connector (ADR 0068 decisions 4-6): with no resolver composed the
+// thought carries the subscription's service principal as Origin (the
+// pre-seam behaviour), and a resolver MISS falls back to that same principal
+// rather than guessing.
+func TestGithubEnqueueOriginAndFallback(t *testing.T) {
+	service := principal.MustParse("connector:github")
+	sub := Subscription{
+		Name: "issues", Repository: "acme/widgets", Events: []EventKind{EventIssueMention},
+		Principal: service, ResolveAuthor: true,
+	}
+	ev := inboundEvent{ID: "comment-7", Repo: "acme/widgets", Body: "hey", Author: "alice", AuthorID: 4242}
+
+	// No resolver composed: the declaration opens no identity path, so the
+	// thought keeps the declared service principal and records no author.
+	ts := &fakeTS{}
+	c := New(Config{})
+	if err := c.enqueueEvent(context.Background(), connector.Deps{ThoughtSystem: ts}, sub, EventIssueMention, ev, time.Now()); err != nil {
+		t.Fatalf("enqueueEvent: %v", err)
+	}
+	got := ts.get(0)
+	if got.Origin != service {
+		t.Errorf("origin = %q, want the declared service principal", got.Origin)
+	}
+	if got.OriginInfo.Transport != "github" || got.OriginInfo.Channel != connector.ChannelConnector {
+		t.Errorf("origin info = %+v, want transport github and channel connector", got.OriginInfo)
+	}
+	if got.Metadata[connector.MetadataAuthorPrincipal] != "" {
+		t.Errorf("author_principal = %q, want absent without a resolver", got.Metadata[connector.MetadataAuthorPrincipal])
+	}
+
+	// A resolver that misses: the thought still falls back to the service
+	// principal (ADR 0068 decision 6), and the resolved author stays absent.
+	ts2 := &fakeTS{}
+	deps := connector.Deps{
+		ThoughtSystem: ts2,
+		Identity: connector.IdentityResolverFunc(func(context.Context, connector.ExternalIdentity) (principal.Ref, bool, error) {
+			return principal.Ref{}, false, nil
+		}),
+	}
+	if err := New(Config{}).enqueueEvent(context.Background(), deps, sub, EventIssueMention, ev, time.Now()); err != nil {
+		t.Fatalf("enqueueEvent: %v", err)
+	}
+	got = ts2.get(0)
+	if got.Origin != service {
+		t.Errorf("miss origin = %q, want the declared service principal", got.Origin)
+	}
+	if got.Metadata[connector.MetadataAuthorPrincipal] != "" {
+		t.Errorf("miss author_principal = %q, want absent", got.Metadata[connector.MetadataAuthorPrincipal])
 	}
 }
