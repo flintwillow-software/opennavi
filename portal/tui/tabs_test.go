@@ -103,15 +103,24 @@ func TestOpeningAQueueRowPushesAPage(t *testing.T) {
 	}
 }
 
-// TestOpeningFromHomeKeepsHomeMarked: the same rule for a chain node.
+// TestOpeningFromHomeKeepsHomeMarked: the same rule for a home box — `enter`
+// pushes the navi page and keeps the home tab marked.
 func TestOpeningFromHomeKeepsHomeMarked(t *testing.T) {
 	m := currentFixture(t)
+	m.SetPeers(func() []PeerRow {
+		return []PeerRow{{Name: "bastilli", Kind: "navi", Via: "local", Status: "busy", Favourite: true}}
+	}, nil)
 	m.goTab(tabHome)
 	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	if m.mode != ModeLive && m.mode != ModeDetail {
-		t.Fatalf("enter opened mode %q, want a pushed page", m.mode)
+	if m.mode != ModeNaviPage {
+		t.Fatalf("enter opened mode %q, want the pushed navi page", m.mode)
 	}
 	if got := m.activeTab(); got != tabHome {
 		t.Errorf("tab bar marks tab %d after opening from home, want home", got)
+	}
+	// esc returns to the tab the page was opened from.
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if m.mode != ModeHome {
+		t.Errorf("esc returned to mode %q, want home", m.mode)
 	}
 }

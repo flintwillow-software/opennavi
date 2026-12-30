@@ -120,6 +120,7 @@ func TestAwaitingConversationAppearsInTheDAG(t *testing.T) {
 	_ = m.Init()
 	m.refreshList()
 	resize(m, 120, 30)
+	m.openNavipageForTest("navi")
 
 	grid := m.gridFor()
 	if grid == nil {

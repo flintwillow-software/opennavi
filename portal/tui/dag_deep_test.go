@@ -35,6 +35,7 @@ func TestDeepChainRendersBlocksNotTheTreeFallback(t *testing.T) {
 	}
 	m.refreshList()
 	resize(m, 200, 50)
+	m.openNavipageForTest("navi")
 	v := m.View()
 	if strings.Contains(v, "└─ ") {
 		t.Errorf("a 15-level chain fell back to the tree connector:\n%s", v)

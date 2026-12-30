@@ -35,7 +35,7 @@ func TestCanvasArrowsWalkDependencyEdges(t *testing.T) {
 	m.setBadge("leaf", func(b *badge) { b.status = "pending" })
 	resize(m, 160, 40)
 	m.refreshList()
-	m.mode = ModeHome
+	m.openNavipageForTest("navi")
 	m.dagSelID = "leaf"
 
 	// left: leaf -> its parent (left)
@@ -88,6 +88,7 @@ func TestFoldedChainDrawsEdgesBetweenFoldedBoxes(t *testing.T) {
 	}
 	resize(m, 200, 50)
 	m.refreshList()
+	m.openNavipageForTest("navi")
 	v := m.View()
 	if strings.Contains(v, "└─ ") {
 		t.Errorf("the folded chain fell back to the tree connector")

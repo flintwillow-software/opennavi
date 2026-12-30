@@ -808,13 +808,6 @@ func (m *tuiModel) bodyHomeFallback(f frame) []string {
 
 // ── interaction ─────────────────────────────────────────────────────────
 
-// gridVisible reports whether home is drawing tiles rather than the fallback
-// list. The key routing consults it so the cursor keys only move a chain cursor
-// when there is a grid to move in.
-func (m *tuiModel) gridVisible() bool {
-	return m.mode == ModeHome && m.gridFor() != nil
-}
-
 // chainSelected returns the node the grid cursor rests on: the remembered
 // choice while it is still on the grid, else the tracked thought, else the
 // first row.
@@ -1088,30 +1081,6 @@ func (m *tuiModel) chainKey(k tea.KeyMsg) bool {
 		m.goTab(tabQueue)
 	}
 	return false
-}
-
-// homeSummary is home's footer text: how many chains the grid holds and how
-// many thoughts they contain. Empty when there is no grid (the fallback queue
-// list already shows its own count).
-func (m *tuiModel) homeSummary() string {
-	grid := m.gridFor()
-	if grid == nil {
-		return ""
-	}
-	chains := len(grid.tiles)
-	nodes := 0
-	for _, t := range grid.tiles {
-		nodes += t.total
-	}
-	s := itoa(chains) + " chain"
-	if chains != 1 {
-		s += "s"
-	}
-	s += " · " + itoa(nodes) + " thought"
-	if nodes != 1 {
-		s += "s"
-	}
-	return s
 }
 
 // nextClaimable is the id of the thought the queue will claim next: among the

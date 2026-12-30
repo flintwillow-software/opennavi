@@ -239,6 +239,11 @@ const (
 	// reached (local / relay:<name>), and its endpoint. It is a HUB screen, not
 	// a per-navi one: it names many peers.
 	ModeNavis ModeKind = "navis"
+	// ModeNaviPage is the pushed navi page (NAVI-748; UX doc §2a): one navi in
+	// full — queue DAG, running thought, queue, read-only config. It is a
+	// pushed screen, not a tab, and keeps the tab it was entered from
+	// highlighted (home or navis).
+	ModeNaviPage ModeKind = "navipage"
 	// ModeDetail and ModeLive are pushed screens reached from a tab (a
 	// non-chat object's detail, and a thought opened from an outer tile or the
 	// queue). They are not tabs themselves.
@@ -334,6 +339,16 @@ type tuiModel struct {
 	navisSel     int
 	peersFn      func() []PeerRow
 	peersRefresh func()
+	// favouriteToggle persists a favourite pin (the hub's settings file) when
+	// one is installed; nil means the pin is local to this process.
+	favouriteToggle func(name string) bool
+	// The home fleet grid (NAVI-747): homeSel is the selected box index, and
+	// naviPage is the peer the pushed navi page (NAVI-748) is showing.
+	homeSel  int
+	naviPage PeerRow
+	// nowFn is the clock the age renders read (a stale box's "last seen 4m").
+	// Nil until installed; a nil clock falls back to time.Now.
+	nowFn func() time.Time
 	// configMissing is true when the surface exposes no navi_config type (as
 	// opposed to a read that failed, which lands in configErr).
 	configMissing bool
@@ -1466,8 +1481,11 @@ func (m *tuiModel) key(k tea.KeyMsg) bool {
 	// arrows walk chains and `enter` opens the selected thought on `current`.
 	// There is no text field here, which is why this is checked before the
 	// conversation path — home has no steer box to protect.
-	if m.mode == ModeHome && m.gridVisible() {
-		return m.chainKey(k)
+	if m.mode == ModeHome {
+		return m.homeKey(k)
+	}
+	if m.mode == ModeNaviPage {
+		return m.naviPageKey(k)
 	}
 
 	// The navis tab (ADR 0058; UX doc §2) is a plain table with no text field:
@@ -2452,6 +2470,9 @@ func (m *tuiModel) render() string {
 	if f.status == "" && m.mode == ModeHome {
 		f.status = m.homeSummary()
 	}
+	if f.status == "" && m.mode == ModeNaviPage {
+		f.status = m.naviPageSummary()
+	}
 	if m.mode == ModeList && m.status != "" {
 		// The running thought's output is the table's last column now, not a
 		// footer activity line (NAVI-702). A transient message still rides
@@ -2585,6 +2606,11 @@ func (m *tuiModel) panelLabel() string {
 		return ""
 	case ModeLive:
 		return "chat · " + m.liveID
+	case ModeNaviPage:
+		// The push keeps the tab it came from marked; the page's own title
+		// lives in its body (NAVI-748) rather than in the header, so the stub
+		// costs no row.
+		return ""
 	case ModeDetail:
 		if m.detail != nil {
 			return "detail · " + m.detail.Title
@@ -2686,7 +2712,9 @@ func (m *tuiModel) bodyLines(f frame) []string {
 	case ModeDetail:
 		return m.bodyDetail(f)
 	case ModeHome:
-		return m.bodyHome(f)
+		return m.bodyHomeFleet(f)
+	case ModeNaviPage:
+		return m.bodyNaviPage(f)
 	case ModeCurrent:
 		return m.bodyCurrent(f)
 	case ModeSettings:

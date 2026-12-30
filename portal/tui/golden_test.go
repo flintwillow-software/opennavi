@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -109,6 +110,22 @@ func newGoldenModel(t *testing.T) *tuiModel {
 	m.setBadge("t-pending", func(b *badge) {
 		b.status = string(thought.ThoughtPending)
 	})
+	// The home tab is the fleet grid (NAVI-747): pin two favourite navis so
+	// the home golden renders boxes rather than the empty state. The clock is
+	// fixed so the stale box's "last seen" age is deterministic.
+	now := time.Date(2026, 12, 23, 12, 10, 0, 0, time.UTC)
+	m.nowFn = func() time.Time { return now }
+	m.SetPeers(func() []PeerRow {
+		return []PeerRow{
+			{Name: "bastilli", Kind: "navi", Via: "local", Endpoint: "http://10.0.0.51:8090",
+				Status: "busy", Queue: "2 running · 3 pending", Memory: "41%", MemNotes: "1.2k", Favourite: true},
+			{Name: "tutore", Kind: "navi", Via: "local", Endpoint: "http://10.0.0.52:8090",
+				Status: "down", Stale: true, LastSeen: now.Add(-4 * time.Minute),
+				Queue: "0/0", Memory: "12%", MemNotes: "380", Favourite: true},
+			{Name: "keeper", Kind: "navi", Via: "local", Endpoint: "http://10.0.0.53:8090",
+				Status: "idle", Queue: "0/0", Memory: "8%", MemNotes: "42"},
+		}
+	}, nil)
 	return m
 }
 
@@ -176,45 +193,29 @@ func TestGoldenRendersAtFixedSizes(t *testing.T) {
 	}
 }
 
-// TestGoldenHomeAtFixedSizes pins the HOME screen: the default screen, the
-// running thought as a conversation, and the persistent steer input. It is the
-// screen NAVI-587 adds, so it gets its own golden at every form factor.
+// TestGoldenHomeAtFixedSizes pins the HOME tab: the fleet grid of favourite
+// navis (NAVI-747) — a box per favourite with name, status word and dot,
+// queue stats and memory stats, packed at natural width one band per row.
 func TestGoldenHomeAtFixedSizes(t *testing.T) {
 	for _, size := range fixedSizes {
 		t.Run(size.name, func(t *testing.T) {
 			m := newGoldenModel(t)
-			// Make the running thought home's tracked one, with a conversation
-			// worth pinning rather than an empty viewport.
-			m.homeID = "t-run"
-			// Seed the conversation directly rather than through
-			// loadTranscript: the fixture's surface has no transcript detail,
-			// so a load would only set an error status the golden would then
-			// pin as if it were the screen's real state.
-			m.chat.reset([]turn{
-				{role: TurnUser, text: "summarise the release notes"},
-				{role: TurnAssistant, text: "Here are the highlights:\n1. terminal sizing\n2. rune-correct columns"},
-				{role: TurnTool, tool: "note_write", toolIn: `{"title":"summary"}`, toolOut: "wrote summary", collapsed: true},
-				{role: TurnSystem, text: "turn_end"},
-			})
 			resize(m, size.w, size.h)
 			checkGolden(t, "home_"+size.name, m.View())
 		})
 	}
 }
 
-// TestGoldenHomeEmptyAtFixedSizes pins home's EMPTY state: nothing running, so
-// the input is contextual and becomes an enqueue box (ADR 0038 decision 3 —
-// "the screen is never a dead end").
+// TestGoldenHomeEmptyAtFixedSizes pins home's EMPTY state: no favourite navis,
+// so home says so and points at the navis tab rather than drawing an empty
+// grid.
 func TestGoldenHomeEmptyAtFixedSizes(t *testing.T) {
 	for _, size := range fixedSizes {
 		t.Run(size.name, func(t *testing.T) {
 			m := newGoldenModel(t)
-			// Nothing running: clear the overlay that marks t-run running.
-			m.setBadge("t-run", func(b *badge) { b.status = string(thought.ThoughtComplete) })
-			m.trackRunning("")
-			if m.homeID != "" {
-				t.Fatalf("precondition: nothing should be running, tracked %q", m.homeID)
-			}
+			m.SetPeers(func() []PeerRow {
+				return []PeerRow{{Name: "bastilli", Kind: "navi", Via: "local", Status: "busy"}}
+			}, nil)
 			resize(m, size.w, size.h)
 			checkGolden(t, "home_empty_"+size.name, m.View())
 		})

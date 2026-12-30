@@ -13,6 +13,7 @@ import (
 	"github.com/flintwillow-software/opennavi/object"
 	"github.com/flintwillow-software/opennavi/portal"
 	"github.com/flintwillow-software/opennavi/portal/gateway"
+	"github.com/flintwillow-software/opennavi/portal/tui"
 	"github.com/flintwillow-software/opennavi/principal"
 )
 
@@ -454,4 +455,70 @@ func (m *PeerManager) ApplyCache() {
 			st.Stale = true
 		}
 	}
+}
+
+// PeerRows projects the tracked peer states into the TUI's fleet rows (the
+// navis tab and the home fleet grid, NAVI-747/748): one row per configured
+// peer, in the peer list's order, with the favourite pin read from the hub's
+// settings. The conversion lives here so the hub owns the "what is a peer's
+// status, queue and memory" answer and portal/tui owns only rendering.
+func (m *PeerManager) PeerRows(favourites func(name string) bool) []tui.PeerRow {
+	states := m.Peers()
+	rows := make([]tui.PeerRow, 0, len(states))
+	for _, st := range states {
+		row := tui.PeerRow{
+			Name:     st.Name,
+			Kind:     st.Kind,
+			Via:      st.Via,
+			Endpoint: st.Endpoint,
+			Status:   string(st.Status),
+			Stale:    st.Stale,
+			LastSeen: st.LastSeen,
+		}
+		if favourites != nil {
+			row.Favourite = favourites(st.Name)
+		}
+		if st.Kind != KindRelay {
+			if st.Queue != nil {
+				row.Queue = formatQueueStats(st.Queue)
+			}
+			if st.Memory != nil && st.Memory.HasMemory {
+				row.Memory = itoaPct(st.Memory.Percent)
+				row.MemNotes = itoaShort(st.Memory.Notes)
+			}
+		}
+		rows = append(rows, row)
+	}
+	return rows
+}
+
+// formatQueueStats renders the queue counts the way the UX doc's home box and
+// navis table show them: `2 running · 3 pending`, with awaiting named when
+// there is any.
+func formatQueueStats(q *QueueStats) string {
+	parts := make([]string, 0, 3)
+	if q.Running > 0 {
+		parts = append(parts, fmt.Sprintf("%d running", q.Running))
+	}
+	if q.Pending > 0 {
+		parts = append(parts, fmt.Sprintf("%d pending", q.Pending))
+	}
+	if q.Awaiting > 0 {
+		parts = append(parts, fmt.Sprintf("%d awaiting", q.Awaiting))
+	}
+	if len(parts) == 0 {
+		return "0/0"
+	}
+	return strings.Join(parts, " · ")
+}
+
+// itoaPct renders a percentage for the memory column.
+func itoaPct(n int) string { return fmt.Sprintf("%d%%", n) }
+
+// itoaShort renders a count compactly (`1.2k`) for the notes column.
+func itoaShort(n int) string {
+	if n >= 1000 {
+		return fmt.Sprintf("%.1fk", float64(n)/1000)
+	}
+	return fmt.Sprintf("%d", n)
 }

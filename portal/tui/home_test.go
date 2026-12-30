@@ -178,8 +178,9 @@ func TestHomeSteerAckLandsInTheTranscript(t *testing.T) {
 }
 
 // TestHomeEmptyStateEnqueues: with nothing running, the TUI is never a dead
-// end. Since NAVI-661 home is a chain grid that falls back to the queue list
-// when there is no chain; the enqueue input lives on `current`.
+// end. Since NAVI-747 home is the fleet grid and its empty state (no favourite
+// navis) says so and points at the navis tab; the enqueue input lives on
+// `current`.
 func TestHomeEmptyStateEnqueues(t *testing.T) {
 	q := newQueue(t)
 	tport, _ := newInProcess(t, q)
@@ -188,9 +189,10 @@ func TestHomeEmptyStateEnqueues(t *testing.T) {
 	if m.homeID != "" {
 		t.Fatalf("precondition: nothing running, tracked %q", m.homeID)
 	}
-	// Home with no chain says so honestly rather than rendering a blank grid.
-	if !strings.Contains(m.View(), "queue empty") {
-		t.Fatalf("home does not show its empty fallback:\n%s", m.View())
+	// Home with no favourites says so honestly rather than rendering an empty
+	// grid.
+	if !strings.Contains(m.View(), "no favourites") {
+		t.Fatalf("home does not show its empty state:\n%s", m.View())
 	}
 	// The enqueue input is `current`'s.
 	m.goTab(tabChats)
