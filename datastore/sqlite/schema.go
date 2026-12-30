@@ -354,6 +354,28 @@ var migrations = []string{
 		seq INTEGER NOT NULL,
 		PRIMARY KEY (navi_id, peer)
 	)`,
+	// 24: the durable peer inbox (NAVI-948, ADR 0071) — the RECEIVER's dedup
+	// and ordering state: the per-sender ordering high-water mark and the set
+	// of envelope ids already processed, held so a receiver restart resumes
+	// ordering instead of buffering the next envelope as a permanent gap. Two
+	// tables, one per key space: peer_inbox_seen is one row per seen id (the
+	// primary key (navi_id, id) is what stops the ordered writer's coalescing
+	// from collapsing the set — ADR 0071 decision 2), and peer_inbox_order is
+	// one row per peer for the high-water mark, where replace semantics is
+	// correct.
+	`CREATE TABLE IF NOT EXISTS peer_inbox_seen (
+		navi_id TEXT NOT NULL,
+		id TEXT NOT NULL,
+		peer TEXT NOT NULL,
+		seq INTEGER NOT NULL,
+		PRIMARY KEY (navi_id, id)
+	)`,
+	`CREATE TABLE IF NOT EXISTS peer_inbox_order (
+		navi_id TEXT NOT NULL,
+		peer TEXT NOT NULL,
+		seq INTEGER NOT NULL,
+		PRIMARY KEY (navi_id, peer)
+	)`,
 }
 
 // migrate applies pending migrations inside a transaction. Max schema

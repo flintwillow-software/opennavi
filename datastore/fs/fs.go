@@ -67,6 +67,9 @@ const (
 	dirMemory     = "memory"
 	dirPeerOutbox = "peer-outbox"
 	dirOutboxSeq  = "seq"
+	dirPeerInbox  = "peer-inbox"
+	dirInboxSeen  = "seen"
+	dirInboxOrder = "order"
 	thoughtFile   = "thought.md"
 	manifestFile  = "manifest.md"
 	lockFile      = ".lock"
@@ -142,6 +145,7 @@ func New(root string) (*Backend, error) {
 		filepath.Join(abs, dirNotes),
 		filepath.Join(abs, dirMemory),
 		filepath.Join(abs, dirPeerOutbox),
+		filepath.Join(abs, dirPeerInbox),
 	} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return nil, fmt.Errorf("fs: create %s: %w", dir, err)
@@ -183,6 +187,7 @@ func (b *Backend) Thoughts() datastore.Thoughts   { return thoughts{b} }
 func (b *Backend) ToolState() datastore.ToolState { return toolState{b} }
 func (b *Backend) Memory() datastore.Memory       { return memory{b} }
 func (b *Backend) Outbox() datastore.PeerOutbox   { return outbox{b} }
+func (b *Backend) Inbox() datastore.PeerInbox     { return inbox{b} }
 
 // ── files ───────────────────────────────────────────────────────────────
 

@@ -24,12 +24,18 @@ const (
 	// decision 3). Each message is its own key, peer_outbox/<id>, so the
 	// ordered writer's coalescing cannot collapse distinct messages.
 	AggregatePeerOutbox Aggregate = "peer_outbox"
+	// AggregatePeerInbox is the durable peer inbox: the receiver's per-sender
+	// ordering high-water and the set of envelope ids it has processed
+	// (ADR 0071). Two key shapes: peer_inbox/order/<peer> (replace semantics)
+	// and peer_inbox/seen/<id> (one key per id, so the writer's coalescing
+	// cannot collapse the set).
+	AggregatePeerInbox Aggregate = "peer_inbox"
 )
 
 // Aggregates lists every aggregate the contract defines, in declaration
 // order.
 func Aggregates() []Aggregate {
-	return []Aggregate{AggregateThoughts, AggregateToolState, AggregateMemory, AggregatePeerOutbox}
+	return []Aggregate{AggregateThoughts, AggregateToolState, AggregateMemory, AggregatePeerOutbox, AggregatePeerInbox}
 }
 
 // Params carries a backend's runtime parameters (path, dsn, ...) from
@@ -84,6 +90,12 @@ type Backend interface {
 	// exists to prevent. A backend that cannot persist an outbox does not
 	// satisfy the contract.
 	Outbox() PeerOutbox
+	// Inbox returns the durable peer inbox view. It is REQUIRED for the same
+	// reason Outbox is (ADR 0071 decision 1): a capability discovered by
+	// assertion could silently lack durable dedup and ordering, and a receiver
+	// restart would then buffer the next envelope as a permanent gap — the
+	// exact failure the aggregate exists to prevent.
+	Inbox() PeerInbox
 }
 
 // Resolve selects the active candidate from the compiled set and the
