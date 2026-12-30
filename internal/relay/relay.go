@@ -108,6 +108,16 @@ func WithNow(now func() time.Time) Option {
 	return func(r *Relay) { r.now = now }
 }
 
+// WithPresence installs the declared presence table (NAVI-752; ADR 0042
+// decisions 5, 6, 9): who may query, which scopes each caller may be listed,
+// and which publishers are withheld. An undeclared table (the zero value)
+// filters nothing, which is the pre-NAVI-752 behaviour; a declared one is
+// fail-closed. It is the declared-table seam, so the relay stays a label-holder
+// and never a policy engine.
+func WithPresence(cfg PresenceConfig) Option {
+	return func(r *Relay) { r.presence = cfg }
+}
+
 // Relay is the relay role's server half: an authenticated libp2p host that
 // answers presence queries, holds a mailbox, and holds service registrations.
 // It authorizes nothing.
@@ -120,6 +130,7 @@ type Relay struct {
 	mail     map[string][]mailboxEntry // PeerID string -> held mail
 	services map[string]serviceEntry   // PeerID string -> latest service registration
 	now      func() time.Time
+	presence PresenceConfig // the declared presence table (NAVI-752); zero = no filtering
 
 	h host.Host
 }
@@ -195,7 +206,7 @@ func (r *Relay) Stop() {
 	_ = r.h.Close()
 }
 
-// ── presence (ADR 0042 decisions 1-2) ───────────────────────────────────
+// ── presence (ADR 0042 decisions 1-2, 5, 6, 9) ──────────────────────────
 
 // servePresence answers one presence stream. The wire is a one-byte verb
 // followed by length-prefixed frames:
@@ -208,9 +219,17 @@ func (r *Relay) Stop() {
 // frame declares. The relay never parses the assertion; the SCOPE LIST it
 // stores beside the blob is the publisher's own declared pairing, stored
 // opaquely — the relay holds a label, not a rule (ADR 0042 decision 6). A
-// query answers with the unexpired assertions whose declared scope list
-// matches; verifying them is the querier's job, against keys it already
-// pins.
+// query answers with the unexpired assertions the caller may see (the declared
+// presence table decides that; ADR 0042 decisions 5, 6, 9) whose declared
+// scope list matches; verifying them is the querier's job, against keys it
+// already pins.
+//
+// A `*` (or empty) query asks for EVERYTHING the calling principal may see; a
+// named scope asks for that scope. Either way the relay — not the querier —
+// decides the listing: the caller's identity is the transport's own
+// (s.Conn().RemotePeer()), and the table is matched against it and against the
+// labels the relay already holds. The relay never resolves a principal and
+// never verifies an assertion (ADR 0024 decision 5).
 func (r *Relay) servePresence(s network.Stream) {
 	defer s.Close()
 	who := s.Conn().RemotePeer().String()
@@ -250,7 +269,7 @@ func (r *Relay) servePresence(s network.Stream) {
 			if err != nil {
 				return
 			}
-			for _, assertion := range r.assertions(scope) {
+			for _, assertion := range r.assertionsFor(who, scope) {
 				if err := writeFrame(s, assertion); err != nil {
 					return
 				}
@@ -264,10 +283,25 @@ func (r *Relay) servePresence(s network.Stream) {
 	}
 }
 
-// assertions returns the unexpired, scope-matching assertions. A peer that
-// declared no scopes answers only an empty-scope query — its publisher chose
-// to be listed to nobody (ADR 0031 decision 3).
-func (r *Relay) assertions(scope string) [][]byte {
+// assertionsFor returns the unexpired assertions the CALLER (its
+// transport-authenticated PeerID) may be listed for the query `scope`, after
+// the declared presence table's access validation and withholding (ADR 0042
+// decisions 5, 6, 9).
+//
+// The caller is answered nothing when the table declares an allow list that
+// does not name it: a declared table is fail-closed. An undeclared table
+// filters nothing (the pre-NAVI-752 behaviour). Withheld publishers are
+// filtered from every answer, whatever the caller. A `*` or empty query lists
+// everything the caller may see — the publishers whose declared scopes overlap
+// the caller's grant — while a named query lists that scope, and only when the
+// caller's grant covers it. A publisher that declared no scopes answers only a
+// `*`/empty query that its caller is allowed to make — its publisher chose to
+// be listed to nobody (ADR 0031 decision 3) — never a named scope.
+func (r *Relay) assertionsFor(caller, scope string) [][]byte {
+	restricted, allowed, granted := r.presence.caller(caller)
+	if restricted && !allowed {
+		return [][]byte{}
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	now := r.now()
@@ -278,7 +312,17 @@ func (r *Relay) assertions(scope string) [][]byte {
 			delete(r.scopes, id)
 			continue
 		}
-		if !scopeAnswers(r.scopes[id], scope) {
+		if r.presence.withholds(id) {
+			continue // the operator refuses to list this publisher (ADR 0042 d9)
+		}
+		published := r.scopes[id]
+		// An undeclared table grants everything; a declared one grants exactly
+		// what the caller's allow entry names.
+		effective := granted
+		if !restricted {
+			effective = nil
+		}
+		if !presenceAnswer(effective, published, scope) {
 			continue
 		}
 		out = append(out, rec.assertion)

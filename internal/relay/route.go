@@ -15,10 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
-	"os"
 	"strings"
-
-	"gopkg.in/yaml.v3"
 )
 
 // MaxWebhookBody bounds a forwarded webhook body. It mirrors the navi-side
@@ -88,28 +85,14 @@ type WebhookRoute struct {
 	Burst int `yaml:"burst"`
 }
 
-// LoadWebhookConfig reads and validates a routing table from a YAML file. A
-// missing file is an error: the table is declared at deploy time (decision 6),
-// so a relay told to serve webhooks with no declaration is a misconfiguration,
-// not an empty fleet.
+// LoadWebhookConfig reads and validates the webhook half of a relay table from
+// a YAML file. A missing file is an error: the table is declared at deploy time
+// (decision 6), so a relay told to serve webhooks with no declaration is a
+// misconfiguration, not an empty fleet. It reads the same file the presence
+// half does (LoadRelayTable), so a relay's operator has one table.
 func LoadWebhookConfig(path string) (WebhookConfig, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return WebhookConfig{}, fmt.Errorf("relay: read routing table %s: %w", path, err)
-	}
-	var doc struct {
-		Webhooks WebhookConfig `yaml:"webhooks"`
-	}
-	dec := yaml.NewDecoder(strings.NewReader(string(raw)))
-	dec.KnownFields(true) // a typo'd key is a startup failure, not a silent default
-	if err := dec.Decode(&doc); err != nil {
-		return WebhookConfig{}, fmt.Errorf("relay: parse routing table %s: %w", path, err)
-	}
-	cfg := doc.Webhooks
-	if err := cfg.Validate(); err != nil {
-		return WebhookConfig{}, fmt.Errorf("relay: routing table %s: %w", path, err)
-	}
-	return cfg, nil
+	cfg, _, err := LoadRelayTable(path)
+	return cfg, err
 }
 
 // Validate checks a webhook configuration as a whole: each route on its own,

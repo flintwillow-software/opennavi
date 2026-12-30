@@ -114,6 +114,20 @@ type peerLink struct {
 	// fact about the navi's own presence the link owns. Guarded by mu; zero
 	// until the first successful push.
 	lastPublished time.Time
+	// permissions reports the capability set the assertion ADVERTISES
+	// (NAVI-752; ADR 0042 decision 2). It is a LIVE read supplied by the navi
+	// (advertisedCapabilities), so a push carries what the navi is NOW —
+	// declarations plus the runtime policy document's narrowing — rather than a
+	// snapshot taken at assembly. Nil = advertise nothing.
+	permissions func() []string
+	// surfacePublished is the fingerprint of the advertised set the last
+	// successful push carried, so policyRefreshLoop re-pushes only on a change
+	// (NAVI-752; ADR 0042 decision 1). Guarded by mu.
+	surfacePublished string
+	// policyRefresh is how often the loop compares the advertised set against
+	// surfacePublished. Default DefaultPresenceRefreshInterval; overridable in
+	// tests.
+	policyRefresh time.Duration
 
 	live *connector.Live[*peerLink]
 	deps connector.Deps
@@ -154,30 +168,32 @@ func (n *Navi) peerLinkFor() (*peerLink, error) {
 		n.peerSendLive = connector.NewLive[*peerLink]()
 	}
 	return &peerLink{
-		relays:      append([]string(nil), n.peerRelays...),
-		selfScopes:  append([]string(nil), n.peerScopeList...),
-		id:          n.identity,
-		trust:       n.trust,
-		roster:      n.peerList,
-		h:           n.peerHost.Host(),
-		mailboxPoll: DefaultMailboxPoll,
-		sendRetry:   DefaultSendRetry,
-		ackTimeout:  DefaultAckTimeout,
-		assertTTL:   DefaultAssertionTTL,
-		now:         time.Now,
-		xkeys:       map[string][]byte{},
-		addrs:       map[string][]string{},
-		peerids:     map[string]peer.ID{},
-		seq:         map[string]uint64{},
-		seenIDs:     map[string]bool{},
-		order:       map[string]uint64{},
-		buffer:      map[string][]*Envelope{},
-		seen:        map[string]time.Time{},
-		lastMsg:     map[string]time.Time{},
-		topics:      append([]string(nil), n.peerTopics...),
-		keyRefs:     append([]topicKeyRef(nil), n.peerKeys...),
-		policyGate:  n,
-		live:        n.peerSendLive,
+		relays:        append([]string(nil), n.peerRelays...),
+		selfScopes:    append([]string(nil), n.peerScopeList...),
+		id:            n.identity,
+		trust:         n.trust,
+		roster:        n.peerList,
+		h:             n.peerHost.Host(),
+		mailboxPoll:   DefaultMailboxPoll,
+		sendRetry:     DefaultSendRetry,
+		ackTimeout:    DefaultAckTimeout,
+		assertTTL:     DefaultAssertionTTL,
+		now:           time.Now,
+		xkeys:         map[string][]byte{},
+		addrs:         map[string][]string{},
+		peerids:       map[string]peer.ID{},
+		seq:           map[string]uint64{},
+		seenIDs:       map[string]bool{},
+		order:         map[string]uint64{},
+		buffer:        map[string][]*Envelope{},
+		seen:          map[string]time.Time{},
+		lastMsg:       map[string]time.Time{},
+		topics:        append([]string(nil), n.peerTopics...),
+		keyRefs:       append([]topicKeyRef(nil), n.peerKeys...),
+		policyGate:    n,
+		permissions:   n.advertisedCapabilities,
+		policyRefresh: DefaultPresenceRefreshInterval,
+		live:          n.peerSendLive,
 		// The handle is NOT claimed here: a peer link may run without a
 		// datastore (ADR 0011), and claiming would make assembly refuse a
 		// navi that declares peers but no datastore candidate. The handle
@@ -222,6 +238,14 @@ func (l *peerLink) Start(ctx context.Context, deps connector.Deps) error {
 		}
 	}
 	go l.refreshLoop(run)
+
+	// A policy change re-pushes the assertion (NAVI-752; ADR 0042 decision 1):
+	// the refresh loop above keeps the registration WARM, this one keeps it
+	// TRUE. It runs only when the link can advertise something — a navi with
+	// no declared surface has nothing that can change.
+	if l.permissions != nil {
+		go l.policyRefreshLoop(run)
+	}
 
 	// Pull for held mail on the poll cadence.
 	if len(l.relays) > 0 {
@@ -486,13 +510,11 @@ func (l *peerLink) connectRelay(ctx context.Context, relayAddr string) error {
 }
 
 // pushAssertion publishes the navi's signed presence assertion to one relay
-// (ADR 0042 decision 1: the push keeps the common path warm).
+// (ADR 0042 decision 1: the push keeps the common path warm). The assertion
+// is composed by presenceAssertion, so the advertised permissions travel with
+// every push (NAVI-752).
 func (l *peerLink) pushAssertion(ctx context.Context, rp peer.ID) error {
-	addrs := make([]string, 0, len(l.h.Addrs()))
-	for _, a := range l.h.Addrs() {
-		addrs = append(addrs, a.String())
-	}
-	assertion, err := NewPresenceAssertion(l.id, l.h.ID(), addrs, l.selfScopes, l.assertTTL, l.now())
+	assertion, err := l.presenceAssertion()
 	if err != nil {
 		return err
 	}
@@ -526,8 +548,17 @@ func (l *peerLink) pushAssertion(ctx context.Context, rp peer.ID) error {
 	}
 	// The relay stored it, so this navi's own presence was just asserted
 	// (NAVI-954): stamp the time the presence object type reports as last_seen.
+	// Remember the advertised set too, so policyRefreshLoop re-pushes only when
+	// it changes (NAVI-752).
+	var fp string
+	if l.permissions != nil {
+		fp = presenceFingerprint(l.permissions())
+	}
 	l.mu.Lock()
 	l.lastPublished = l.now()
+	if l.permissions != nil {
+		l.surfacePublished = fp
+	}
 	l.mu.Unlock()
 	return nil
 }
@@ -538,56 +569,30 @@ func (l *peerLink) pushAssertion(ctx context.Context, rp peer.ID) error {
 // hint, and verification is the querier's job (ADR 0042 decision 2). A
 // verified assertion teaches the link the peer's agreement key, addresses,
 // and PeerID, which is what later sends seal and dial with.
+//
+// The query-and-verify loop itself lives in QueryPresence (navi/presencequery.go),
+// because the hub asks the same question with no peer link at all
+// (hub/discovery.go): one implementation of the discipline is what keeps the
+// link and the hub from drifting apart on the property that matters. What stays
+// here is what is the LINK's — iterating its declared relays, skipping its own
+// echo, and teaching the link what a verified assertion says.
 func (l *peerLink) PresencePeers(ctx context.Context, scope string) ([]*PresenceAssertion, error) {
 	var out []*PresenceAssertion
 	var firstErr error
 	for _, relayAddr := range l.relays {
-		rp, err := l.dialRelay(ctx, relayAddr)
+		answers, err := QueryPresence(ctx, l.h, relayAddr, scope, l.trust.Resolve, l.now(), l.deps.Log)
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}
-			continue
+			l.deps.Log.Warn("peer-link: presence query failed", "relay", relayAddr, "err", err)
 		}
-		s, err := l.h.NewStream(ctx, rp, relay.ProtocolPresence)
-		if err != nil {
-			if firstErr == nil {
-				firstErr = err
+		for _, a := range answers {
+			if a.Ref == l.id.Ref().String() {
+				continue // our own assertion echoes back; not a peer
 			}
-			continue
-		}
-		err = func() error {
-			defer s.Close()
-			if _, err := s.Write([]byte{relay.VerbQuery}); err != nil {
-				return err
-			}
-			if err := writeFrame(s, []byte(scope)); err != nil {
-				return err
-			}
-			for {
-				blob, err := readFrame(s)
-				if err != nil {
-					return err
-				}
-				if len(blob) == 0 {
-					return nil // end marker
-				}
-				a, err := VerifyPresenceAssertion(blob, l.now(), l.trust.Resolve)
-				if err != nil {
-					// One bad answer does not poison the rest; it is
-					// reported, not swallowed.
-					l.deps.Log.Warn("peer-link: presence assertion refused", "err", err)
-					continue
-				}
-				if a.Ref == l.id.Ref().String() {
-					continue // our own assertion echoes back; not a peer
-				}
-				l.learn(a)
-				out = append(out, a)
-			}
-		}()
-		if err != nil && firstErr == nil {
-			firstErr = err
+			l.learn(a)
+			out = append(out, a)
 		}
 	}
 	if len(out) == 0 && firstErr != nil {
