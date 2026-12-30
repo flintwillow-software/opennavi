@@ -127,6 +127,12 @@ settles one question and reopens nothing.
    registration makes the provider *findable*, never *permitted*, and adding a
    service connector remains a human's act.
 
+   **Wired by [ADR 0067](./0067-navi-service-registration.md)**: the
+   declaration spelling is `navi.WithServiceRegistration(relays…)` — a distinct
+   option, absent which nothing registers and the provider stays direct-only —
+   reusing `WithPeerScopes` as the record's scope list, published at half the
+   TTL.
+
 5. **What this does NOT reopen.** Every unit of ADR 0032's decomposition — U1
    (the protocol and the standalone SDK), U1b (`service/p2p`), U2
    (`connector/service`), U3 (the rendezvous record and the relay surface), U4
@@ -238,4 +244,5 @@ settles one question and reopens nothing.
 - [ADR 0044](./0044-the-peer-host-declaration.md) — the peer host a direct-only provider is reached on
 - [ADR 0061](./0061-service-rendezvous-registration-and-relay-surface.md) — the rendezvous registration path a declared provider reuses
 - [ADR 0063](./0063-service-streaming-semantics.md) — streaming semantics, reused unchanged
+- [ADR 0067](./0067-navi-service-registration.md) — the service registration a declared provider publishes (decision 4 wired)
 - [NAVI-563](https://huly.flintwillow.software) — the issue tracking ADR 0032 and its decomposition
