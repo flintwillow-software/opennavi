@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -104,6 +105,11 @@ type PeerManager struct {
 	logf   func(msg string, kv ...any)
 	now    func() time.Time
 	dialer func(peer Peer) (*gateway.Client, error)
+	// discovery is the hub's relay querier (NAVI-752). Nil means no relay is
+	// asked: no declared relay, no pinned trust store, or no credential to
+	// build a host from — the fail-closed default, which leaves the fleet
+	// exactly the hand-listed peers it was before discovery existed.
+	discovery *Discovery
 
 	mu     sync.RWMutex
 	byName map[string]*PeerState
@@ -142,16 +148,35 @@ func NewPeerManager(peers []Peer, settings *Settings, stateDir string) *PeerMana
 // SetLogger attaches a structured logger (optional).
 func (m *PeerManager) SetLogger(logf func(msg string, kv ...any)) { m.logf = logf }
 
-// Peers returns the tracked peer states in the order the peer list declares
-// them.
+// SetDiscovery installs the hub's relay querier (NAVI-752). Without one a
+// relay peer is tracked but never asked — the pre-NAVI-752 behaviour, and the
+// fail-closed default for a hub with no trust store or no credential.
+func (m *PeerManager) SetDiscovery(d *Discovery) { m.discovery = d }
+
+// Peers returns the tracked peer states: the configured peers in the order the
+// peer list declares them, then any discovered navis in a stable name order.
+// Discovered navis sort AFTER the configured list so a hand-curated list never
+// churns as discovery answers come and go.
 func (m *PeerManager) Peers() []PeerState {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	out := make([]PeerState, 0, len(m.peers))
+	out := make([]PeerState, 0, len(m.byName))
+	seen := map[string]bool{}
 	for _, p := range m.peers {
 		if st, ok := m.byName[p.Name]; ok {
 			out = append(out, *st)
+			seen[p.Name] = true
 		}
+	}
+	discovered := make([]string, 0, len(m.byName)-len(seen))
+	for name := range m.byName {
+		if !seen[name] {
+			discovered = append(discovered, name)
+		}
+	}
+	sort.Strings(discovered)
+	for _, name := range discovered {
+		out = append(out, *m.byName[name])
 	}
 	return out
 }
@@ -168,16 +193,67 @@ func (m *PeerManager) Get(name string) (PeerState, bool) {
 }
 
 // Refresh dials every configured navi peer once, updates its state and stats,
-// and writes the last-known stats to the state cache. A relay peer is a later
-// slice: its status is tracked as unreachable without a dial attempt until
-// relay discovery lands. Refresh is safe to call concurrently and is the one
+// and writes the last-known stats to the state cache. A relay peer is ASKED
+// for the navis it lists (NAVI-752), and each verified answer joins the fleet
+// as a discovered peer. Refresh is safe to call concurrently and is the one
 // entry point the TUI's refresh/redial action calls.
 func (m *PeerManager) Refresh(ctx context.Context) {
 	for _, p := range m.peers {
 		m.refreshOne(ctx, p)
 	}
+	if m.discovery != nil {
+		m.mergeDiscovered(m.discovery.Discover(ctx))
+	}
 	if m.state != nil {
 		m.state.save(m.Peers())
+	}
+}
+
+// mergeDiscovered folds verified discovery answers into the fleet. A relay
+// peer's own state is set from its answer (idle when it answered, unreachable
+// when it could not be asked); a discovered navi is added under
+// `via: relay:<name>` UNLESS the operator has hand-listed a peer of that name
+// — the operator's declaration always wins, because a discovery answer is a
+// hint and a hand-listed peer is a decision (ADR 0042 decisions 5 and 9). A
+// discovered navi is not dialable yet (its assertion carries multiaddresses,
+// not a gateway URL, and the navi's p2p portal binding is unbuilt, ADR 0031
+// decision 10), so it is recorded unreachable with a reason that says so
+// rather than pretending otherwise.
+func (m *PeerManager) mergeDiscovered(results []RelayResult) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	handListed := map[string]bool{}
+	for _, p := range m.peers {
+		handListed[p.Name] = true
+	}
+	for _, res := range results {
+		if st, ok := m.byName[res.Relay]; ok {
+			st.Kind = KindRelay
+			if res.Err != nil {
+				st.Status = StatusUnreachable
+				st.Reason = res.Err.Error()
+			} else {
+				st.Status = StatusIdle
+				st.Reason = ""
+				st.LastSeen = m.now().UTC()
+			}
+		}
+		for _, d := range res.Found {
+			if handListed[d.Name] {
+				continue // a hand-listed peer keeps its own state
+			}
+			m.byName[d.Name] = &PeerState{
+				Name:     d.Name,
+				Kind:     KindNavi,
+				Via:      "relay:" + res.Relay,
+				Endpoint: d.Endpoint,
+				Scopes:   append([]string(nil), d.Scopes...),
+				Status:   StatusUnreachable,
+				Reason:   DiscoveryNotDrivable,
+				Stale:    true,
+				LastSeen: d.Seen,
+			}
+		}
 	}
 }
 

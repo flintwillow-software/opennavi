@@ -569,56 +569,30 @@ func (l *peerLink) pushAssertion(ctx context.Context, rp peer.ID) error {
 // hint, and verification is the querier's job (ADR 0042 decision 2). A
 // verified assertion teaches the link the peer's agreement key, addresses,
 // and PeerID, which is what later sends seal and dial with.
+//
+// The query-and-verify loop itself lives in QueryPresence (navi/presencequery.go),
+// because the hub asks the same question with no peer link at all
+// (hub/discovery.go): one implementation of the discipline is what keeps the
+// link and the hub from drifting apart on the property that matters. What stays
+// here is what is the LINK's — iterating its declared relays, skipping its own
+// echo, and teaching the link what a verified assertion says.
 func (l *peerLink) PresencePeers(ctx context.Context, scope string) ([]*PresenceAssertion, error) {
 	var out []*PresenceAssertion
 	var firstErr error
 	for _, relayAddr := range l.relays {
-		rp, err := l.dialRelay(ctx, relayAddr)
+		answers, err := QueryPresence(ctx, l.h, relayAddr, scope, l.trust.Resolve, l.now(), l.deps.Log)
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}
-			continue
+			l.deps.Log.Warn("peer-link: presence query failed", "relay", relayAddr, "err", err)
 		}
-		s, err := l.h.NewStream(ctx, rp, relay.ProtocolPresence)
-		if err != nil {
-			if firstErr == nil {
-				firstErr = err
+		for _, a := range answers {
+			if a.Ref == l.id.Ref().String() {
+				continue // our own assertion echoes back; not a peer
 			}
-			continue
-		}
-		err = func() error {
-			defer s.Close()
-			if _, err := s.Write([]byte{relay.VerbQuery}); err != nil {
-				return err
-			}
-			if err := writeFrame(s, []byte(scope)); err != nil {
-				return err
-			}
-			for {
-				blob, err := readFrame(s)
-				if err != nil {
-					return err
-				}
-				if len(blob) == 0 {
-					return nil // end marker
-				}
-				a, err := VerifyPresenceAssertion(blob, l.now(), l.trust.Resolve)
-				if err != nil {
-					// One bad answer does not poison the rest; it is
-					// reported, not swallowed.
-					l.deps.Log.Warn("peer-link: presence assertion refused", "err", err)
-					continue
-				}
-				if a.Ref == l.id.Ref().String() {
-					continue // our own assertion echoes back; not a peer
-				}
-				l.learn(a)
-				out = append(out, a)
-			}
-		}()
-		if err != nil && firstErr == nil {
-			firstErr = err
+			l.learn(a)
+			out = append(out, a)
 		}
 	}
 	if len(out) == 0 && firstErr != nil {

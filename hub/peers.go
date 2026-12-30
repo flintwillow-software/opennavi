@@ -130,6 +130,13 @@ func (f *PeersFile) Validate() error {
 
 // normalise fills defaults a loaded entry may omit: kind defaults to navi, url
 // is trimmed and bare host:port gets an http:// scheme, name is trimmed.
+//
+// The SCHEME rule applies to a NAVI entry only. A relay entry's url is a
+// libp2p multiaddress (`/ip4/.../tcp/7300/p2p/<id>`), which the hub DIALS as a
+// libp2p peer rather than fetching over HTTP (NAVI-752), so prepending a
+// scheme would mangle it into something no host can parse. Trailing slashes are
+// trimmed for both kinds: a multiaddress never ends in one, and a hand-written
+// http url may.
 func (p *Peer) normalise() error {
 	p.Name = strings.TrimSpace(p.Name)
 	p.URL = strings.TrimSpace(p.URL)
@@ -137,7 +144,8 @@ func (p *Peer) normalise() error {
 		p.Kind = KindNavi
 	}
 	p.Kind = strings.ToLower(strings.TrimSpace(p.Kind))
-	if p.URL != "" && !strings.HasPrefix(p.URL, "http://") && !strings.HasPrefix(p.URL, "https://") {
+	if p.Kind == KindNavi && p.URL != "" &&
+		!strings.HasPrefix(p.URL, "http://") && !strings.HasPrefix(p.URL, "https://") {
 		p.URL = "http://" + p.URL
 	}
 	p.URL = strings.TrimRight(p.URL, "/")
