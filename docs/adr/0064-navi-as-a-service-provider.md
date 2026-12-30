@@ -226,8 +226,12 @@ settles one question and reopens nothing.
    none and ADR 0063's no-resumption and flow-control semantics unchanged.
 3. **A portal-side view of a navi's own served declaration.** Whether an
    operator sees "what this navi exposes" as an object (a read-only view of the
-   composed declaration) or only in `main.go` and the logs. A presentation
-   question, not a capability one; the portal lane owns it.
+   composed declaration) or only in `main.go` and the logs. Settled by
+   [ADR 0069](./0069-portal-view-of-a-served-service.md): it is a read-only
+   object on the ADR 0017 surface, declared at the navi level — the composed
+   declaration projected as a singleton with its operations as a declared
+   detail, no actions, no new capability, present only when the navi serves a
+   service.
 
 ## Related
 
@@ -245,4 +249,5 @@ settles one question and reopens nothing.
 - [ADR 0061](./0061-service-rendezvous-registration-and-relay-surface.md) — the rendezvous registration path a declared provider reuses
 - [ADR 0063](./0063-service-streaming-semantics.md) — streaming semantics, reused unchanged
 - [ADR 0067](./0067-navi-service-registration.md) — the service registration a declared provider publishes (decision 4 wired)
+- [ADR 0069](./0069-portal-view-of-a-served-service.md) — the read-only object view of a served declaration (open question 3 settled)
 - [NAVI-563](https://huly.flintwillow.software) — the issue tracking ADR 0032 and its decomposition
