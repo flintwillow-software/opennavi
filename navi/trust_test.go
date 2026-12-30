@@ -18,6 +18,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -446,6 +447,290 @@ func TestFileTrustStoreLinkIndexFollowsTheDocument(t *testing.T) {
 	// The principal itself is untouched by the link's removal.
 	if _, err := store.Resolve(principal.MustParse("user:alice")); err != nil {
 		t.Errorf("Resolve after the link was removed: %v", err)
+	}
+}
+
+// ── external identity links: the resolver seam (ADR 0068 decisions 3, 5, 6) ─
+
+// linkSource is a trust source that also resolves external links, recording
+// every (provider, subject) it was asked about so a test can see whether a
+// source was consulted at all.
+type linkSource struct {
+	name  string
+	links map[string]principal.Ref
+	calls []string
+}
+
+func (l *linkSource) Resolve(principal.Ref) (*Principal, error) {
+	return nil, fmt.Errorf("%w: %s resolves links, not references", ErrUnknownPrincipal, l.name)
+}
+
+func (l *linkSource) ResolveExternal(_ context.Context, provider, subject string, _ time.Time) (*Principal, error) {
+	l.calls = append(l.calls, provider+":"+subject)
+	ref, ok := l.links[provider+":"+subject]
+	if !ok {
+		return nil, fmt.Errorf("%w: %s:%s", ErrUnknownPrincipal, provider, subject)
+	}
+	return NewResolvedPrincipal(ref, map[string]string{"provider": provider}, nil)
+}
+
+// failingLinkSource is a link source that cannot answer — a trust store that
+// cannot be read.
+type failingLinkSource struct{ err error }
+
+func (f failingLinkSource) Resolve(principal.Ref) (*Principal, error) { return nil, f.err }
+
+func (f failingLinkSource) ResolveExternal(context.Context, string, string, time.Time) (*Principal, error) {
+	return nil, f.err
+}
+
+// TestTrustSourcesResolveExternalWalksInOrder: the declared sources are walked
+// in order and the FIRST hit wins; a later source is never consulted, and a
+// source that does not implement LinkSource is skipped rather than failing the
+// walk (ADR 0068 decision 3).
+func TestTrustSourcesResolveExternalWalksInOrder(t *testing.T) {
+	first := &linkSource{name: "first", links: map[string]principal.Ref{
+		"discord:123456789012345678": principal.MustParse("user:alice"),
+	}}
+	second := &linkSource{name: "second", links: map[string]principal.Ref{
+		"discord:123456789012345678": principal.MustParse("user:bob"),
+		"github:42":                  principal.MustParse("user:carol"),
+	}}
+	// A source that cannot answer at all, declared first: it must not stop the
+	// walk, exactly as an unreachable identity provider does not stop Resolve.
+	// A reference-only source is skipped for a link and never consulted.
+	referenceOnly, err := NewPrincipals()
+	if err != nil {
+		t.Fatalf("NewPrincipals: %v", err)
+	}
+	ts, err := NewTrustSources(
+		failingLinkSource{err: fmt.Errorf("%w: store is unreadable", ErrTrustSource)},
+		referenceOnly,
+		first,
+		second,
+	)
+	if err != nil {
+		t.Fatalf("NewTrustSources: %v", err)
+	}
+
+	got, err := ts.ResolveExternal(context.Background(), "discord", "123456789012345678", time.Now())
+	if err != nil {
+		t.Fatalf("ResolveExternal: %v", err)
+	}
+	if got.Ref() != principal.MustParse("user:alice") {
+		t.Errorf("first hit = %s, want user:alice", got.Ref())
+	}
+	if len(second.calls) != 0 {
+		t.Errorf("a later source was consulted after a hit: %v", second.calls)
+	}
+
+	// A link only the second source knows still resolves.
+	got, err = ts.ResolveExternal(context.Background(), "github", "42", time.Now())
+	if err != nil {
+		t.Fatalf("ResolveExternal past an unknown link: %v", err)
+	}
+	if got.Ref() != principal.MustParse("user:carol") {
+		t.Errorf("second source's link = %s, want user:carol", got.Ref())
+	}
+
+	// No source knowing the link fails closed, and the unavailable source is
+	// reported inside the refusal rather than masking a later source.
+	_, err = ts.ResolveExternal(context.Background(), "discord", "999", time.Now())
+	if !errors.Is(err, ErrUnknownPrincipal) {
+		t.Fatalf("unknown link = %v, want ErrUnknownPrincipal", err)
+	}
+	if !errors.Is(err, ErrTrustSource) {
+		t.Errorf("an unavailable source should be reported: %v", err)
+	}
+}
+
+// TestTrustSourcesResolveExternalWithoutLinkSource: a navi whose sources only
+// resolve references (or bearer tokens) knows no link, and says so — fail
+// closed, never a default principal.
+func TestTrustSourcesResolveExternalWithoutLinkSource(t *testing.T) {
+	compiled, err := NewPrincipals()
+	if err != nil {
+		t.Fatalf("NewPrincipals: %v", err)
+	}
+	ts, err := NewTrustSources(compiled)
+	if err != nil {
+		t.Fatalf("NewTrustSources: %v", err)
+	}
+	if _, err := ts.ResolveExternal(context.Background(), "discord", "1", time.Now()); !errors.Is(err, ErrUnknownPrincipal) {
+		t.Errorf("no link source = %v, want ErrUnknownPrincipal", err)
+	}
+}
+
+// TestTrustSourcesResolveExternalRefusesEmptyHalves: a link needs BOTH halves,
+// and a blank one is refused rather than matched (ADR 0068 decision 1).
+func TestTrustSourcesResolveExternalRefusesEmptyHalves(t *testing.T) {
+	source := &linkSource{name: "s", links: map[string]principal.Ref{}}
+	ts, err := NewTrustSources(source)
+	if err != nil {
+		t.Fatalf("NewTrustSources: %v", err)
+	}
+	for _, tc := range []struct{ name, provider, subject string }{
+		{"no provider", "", "123456789012345678"},
+		{"no subject", "discord", ""},
+		{"neither", "", ""},
+		{"whitespace only", "  ", "\t"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := ts.ResolveExternal(context.Background(), tc.provider, tc.subject, time.Now()); !errors.Is(err, ErrUnknownPrincipal) {
+				t.Errorf("an empty link half = %v, want ErrUnknownPrincipal", err)
+			}
+			if len(source.calls) != 0 {
+				t.Errorf("an empty half reached a source: %v", source.calls)
+			}
+		})
+	}
+}
+
+// TestFileTrustStoreResolveExternalAnswersFromTheIndex: the store answers a
+// declared link with the principal it names, carrying that principal's claims
+// and groups — the identity data the authorization that follows needs
+// (ADR 0068 decisions 1 and 3).
+func TestFileTrustStoreResolveExternalAnswersFromTheIndex(t *testing.T) {
+	store := writeTrustStore(t, `
+principals:
+  - ref: user:alice
+    claims:
+      email: alice@example.com
+      team: platform
+    groups:
+      - group:readers
+      - group:moderators
+    identities:
+      - provider: discord
+        subject: "123456789012345678"
+`)
+
+	p, err := store.ResolveExternal(context.Background(), "discord", "123456789012345678", time.Now())
+	if err != nil {
+		t.Fatalf("ResolveExternal: %v", err)
+	}
+	if p.Ref() != principal.MustParse("user:alice") {
+		t.Errorf("ResolveExternal = %s, want user:alice", p.Ref())
+	}
+	if got := p.Claims()["email"]; got != "alice@example.com" {
+		t.Errorf("claims[email] = %q, want alice@example.com", got)
+	}
+	if got := p.Claims()["team"]; got != "platform" {
+		t.Errorf("claims[team] = %q, want platform", got)
+	}
+	if !p.InGroup(principal.MustParse("group:readers")) || !p.InGroup(principal.MustParse("group:moderators")) {
+		t.Errorf("groups = %v, want readers and moderators", p.Groups())
+	}
+
+	// The provider half is part of the key, and an undeclared subject resolves
+	// nothing (ADR 0068 decision 7).
+	if _, err := store.ResolveExternal(context.Background(), "gitlab", "123456789012345678", time.Now()); !errors.Is(err, ErrUnknownPrincipal) {
+		t.Errorf("same subject on another provider = %v, want ErrUnknownPrincipal", err)
+	}
+	if _, err := store.ResolveExternal(context.Background(), "discord", "999", time.Now()); !errors.Is(err, ErrUnknownPrincipal) {
+		t.Errorf("unknown subject = %v, want ErrUnknownPrincipal", err)
+	}
+	// A document that failed to load resolves nothing through the index.
+	broken := writeTrustStore(t, "principals: [{ref: user:a, identities: [{provider: discord}]}]")
+	if _, err := broken.ResolveExternal(context.Background(), "discord", "x", time.Now()); !errors.Is(err, ErrInvalidTrustStore) {
+		t.Errorf("ResolveExternal over a malformed document = %v, want ErrInvalidTrustStore", err)
+	}
+}
+
+// TestTrustSourcesResolveExternalCachesBriefly: a link-resolved principal is
+// remembered for ResolvedCacheTTL — the same window a credential-resolved one
+// gets — so the claims and groups survive to the authorization that follows,
+// and a link revoked in the document is masked by at most that window
+// (ADR 0068 decisions 1 and 6).
+func TestTrustSourcesResolveExternalCachesBriefly(t *testing.T) {
+	source := &linkSource{name: "s", links: map[string]principal.Ref{
+		"discord:123456789012345678": principal.MustParse("user:alice"),
+	}}
+	ts, err := NewTrustSources(source)
+	if err != nil {
+		t.Fatalf("NewTrustSources: %v", err)
+	}
+	now := time.Now()
+	if _, err := ts.ResolveExternal(context.Background(), "discord", "123456789012345678", now); err != nil {
+		t.Fatalf("ResolveExternal: %v", err)
+	}
+	if len(source.calls) != 1 {
+		t.Fatalf("source calls = %v, want one", source.calls)
+	}
+
+	// Inside the window the remembered principal answers, and the source is not
+	// consulted again — the point of the cache.
+	if _, err := ts.ResolveExternal(context.Background(), "discord", "123456789012345678", now.Add(ResolvedCacheTTL-time.Second)); err != nil {
+		t.Fatalf("ResolveExternal inside the window: %v", err)
+	}
+	if len(source.calls) != 1 {
+		t.Errorf("source consulted again inside the window: %v", source.calls)
+	}
+
+	// Past the window the source is consulted afresh, so a link revoked on disk
+	// takes effect within the TTL rather than being masked by the cache.
+	if _, err := ts.ResolveExternal(context.Background(), "discord", "123456789012345678", now.Add(ResolvedCacheTTL+time.Second)); err != nil {
+		t.Fatalf("ResolveExternal past the window: %v", err)
+	}
+	if len(source.calls) != 2 {
+		t.Errorf("source calls after expiry = %v, want two", source.calls)
+	}
+}
+
+// TestTrustSourcesResolveExternalRecordsTheLedger: every link decision is
+// recorded — a hit with the principal, a refusal with the link and a reason,
+// the mechanism named, and never a credential (ADR 0021 decision 12, ADR 0068
+// decisions 1 and 6, ADR 0027 decision 5).
+func TestTrustSourcesResolveExternalRecordsTheLedger(t *testing.T) {
+	store := writeTrustStore(t, `
+principals:
+  - ref: user:alice
+    identities:
+      - provider: discord
+        subject: "123456789012345678"
+`)
+	ts, err := NewTrustSources(store)
+	if err != nil {
+		t.Fatalf("NewTrustSources: %v", err)
+	}
+	now := time.Now()
+	if _, err := ts.ResolveExternal(context.Background(), "discord", "123456789012345678", now); err != nil {
+		t.Fatalf("ResolveExternal: %v", err)
+	}
+	if _, err := ts.ResolveExternal(context.Background(), "discord", "999", now); !errors.Is(err, ErrUnknownPrincipal) {
+		t.Fatalf("unknown link = %v, want ErrUnknownPrincipal", err)
+	}
+
+	events := ts.Ledger().Events()
+	if len(events) != 2 {
+		t.Fatalf("ledger events = %d, want 2", len(events))
+	}
+	hit, refusal := events[0], events[1]
+	if hit.Kind != TrustAuthenticated || hit.Principal != principal.MustParse("user:alice") {
+		t.Errorf("hit = %+v, want authenticated user:alice", hit)
+	}
+	if hit.Scheme != TrustSchemeLink {
+		t.Errorf("hit scheme = %q, want %q", hit.Scheme, TrustSchemeLink)
+	}
+	if hit.Detail != "discord:123456789012345678" {
+		t.Errorf("hit detail = %q, want the link it resolved", hit.Detail)
+	}
+	if refusal.Kind != TrustRefused || !refusal.Principal.IsZero() {
+		t.Errorf("refusal = %+v, want refused with no principal", refusal)
+	}
+	if refusal.Scheme != TrustSchemeLink {
+		t.Errorf("refusal scheme = %q, want %q", refusal.Scheme, TrustSchemeLink)
+	}
+	if !strings.Contains(refusal.Detail, "discord:999") {
+		t.Errorf("refusal detail = %q, want it to name the link", refusal.Detail)
+	}
+	// A refusal for a blank half is legible rather than a bare colon.
+	if _, err := ts.ResolveExternal(context.Background(), "discord", "", now); !errors.Is(err, ErrUnknownPrincipal) {
+		t.Fatalf("blank subject = %v, want ErrUnknownPrincipal", err)
+	}
+	last := ts.Ledger().Events()[2]
+	if !strings.Contains(last.Detail, "no subject") {
+		t.Errorf("blank-half refusal detail = %q, want it to say the subject was missing", last.Detail)
 	}
 }
 

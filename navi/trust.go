@@ -35,6 +35,13 @@ import (
 // (FileTrustStore). A navi composes them in one ordered TrustSources set, so
 // an unreachable identity provider never disables the compiled principals that
 // remain — the accepted break-glass.
+//
+// ADR 0068 adds a second QUESTION a source may answer: not only "who is this
+// reference", but "which principal does this provider account belong to". A
+// source that can answer it implements LinkSource (beside BearerSource), and
+// TrustSources.ResolveExternal walks the same ordered set for a link the way
+// Resolve walks it for a reference. The link is identity data and never a
+// permission (decision 2); resolving one says who acted and grants nothing.
 
 // Trust-source errors. Callers test with errors.Is.
 var (
@@ -65,6 +72,17 @@ type TrustSources struct {
 	// Only VerifyToken populates it; a reference resolved from a store is
 	// cheap and stays uncached, so a revocation there takes effect at once.
 	resolved map[principal.Ref]resolvedPrincipal
+	// resolvedLinks caches principals an EXTERNAL LINK resolved, keyed by
+	// (provider, subject). It is populated only by ResolveExternal, and only
+	// for the same reason resolved is: a link carries the principal's CLAIMS
+	// and GROUPS, which the authorization that follows the resolution needs —
+	// a link resolution is not a bare lookup the way a store reference is, so
+	// the answer has to survive from the resolution to the authorization.
+	// Unlike a reference it IS cached, and that is the deliberate asymmetry:
+	// a store-resolved reference stays uncached so a revocation lands at once,
+	// while a link is remembered for the same short ResolvedCacheTTL a
+	// credential is, so a revocation is masked by at most that window.
+	resolvedLinks map[trustIdentityKey]resolvedPrincipal
 	// ledger records the trust decisions the navi makes (ADR 0021 decision 12,
 	// ADR 0027). It is operator-facing and separate from the interaction
 	// record; the authenticator appends to it.
@@ -162,6 +180,135 @@ func (ts *TrustSources) VerifyToken(ctx context.Context, token string, now time.
 	return nil, fmt.Errorf("%w: no OIDC trust source is declared", ErrUnauthenticated)
 }
 
+// LinkSource is a trust source that can also resolve an EXTERNAL identity
+// link: a connector hands up the evidence it observed — the namespace of the
+// provider the event arrived from, and the STABLE subject of an account there
+// (a discord snowflake, a github numeric id, a huly Person id) — and receives
+// the principal that link names (ADR 0068 decision 3). The provider link is
+// identity data, never a permission (decision 2): resolving one says WHO
+// acted and grants nothing.
+//
+// It is deliberately the sibling of BearerSource: both answer "which principal
+// is this, and what may the navi know about it", one from a presented
+// credential and one from a declared link. The connector never names a
+// principal itself and never holds the link table — the navi owns resolution,
+// refusal, and the ledger entry.
+type LinkSource interface {
+	TrustSource
+	// ResolveExternal returns the principal the declared (provider, subject)
+	// link names, or an ErrUnknownPrincipal refusal when no link matches.
+	ResolveExternal(ctx context.Context, provider, subject string, now time.Time) (*Principal, error)
+}
+
+// TrustSchemeLink is the TrustEvent.Scheme value for a decision made by
+// resolving an external identity link (ADR 0068): the mechanism is the link
+// index, not a presented credential. The (provider, subject) it resolved or
+// refused is carried in Detail.
+const TrustSchemeLink = "link"
+
+// ResolveExternal resolves an external identity link (ADR 0068 decision 3): it
+// walks the declared sources IN ORDER and returns the first that knows the
+// link. A source that does not implement LinkSource is skipped, so a navi's
+// OIDC provider or its compiled inline principals cost the walk nothing. No
+// source knowing the link is ErrUnknownPrincipal — fail closed, mirroring
+// Resolve's walk — and a source that fails is reported inside that refusal only
+// when nothing else resolved, so it can never mask a source that does know.
+//
+// An empty provider or subject is refused rather than matched: a link needs
+// BOTH halves (ADR 0068 decision 1), and a blank half could only ever match a
+// blank link, which the document refuses at load.
+//
+// A resolved link is remembered briefly, like a credential-resolved principal
+// and for the same reason: the link carries the principal's claims and groups,
+// and the authorization that follows needs them. The window is ResolvedCacheTTL
+// and no longer — a link resolution is a store read whose revocation must not
+// be masked by the cache for longer than a credential's is.
+//
+// Every decision is recorded in the trust ledger (ADR 0021 decision 12): the
+// principal and the link on a hit, the link and the reason on a refusal, and
+// never a credential (ADR 0027 decision 5).
+func (ts *TrustSources) ResolveExternal(ctx context.Context, provider, subject string, now time.Time) (*Principal, error) {
+	provider = strings.TrimSpace(provider)
+	subject = strings.TrimSpace(subject)
+	if provider == "" || subject == "" {
+		err := fmt.Errorf("%w: an external identity link needs both a provider and a subject", ErrUnknownPrincipal)
+		ts.recordLink(now, TrustRefused, principal.Ref{}, provider, subject, err.Error())
+		return nil, err
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if p, ok := ts.rememberedLink(provider, subject, now); ok {
+		ts.recordLink(now, TrustAuthenticated, p.Ref(), provider, subject, "")
+		return p, nil
+	}
+	var unavailable error
+	for _, source := range ts.Sources() {
+		linker, ok := source.(LinkSource)
+		if !ok {
+			continue
+		}
+		p, err := linker.ResolveExternal(ctx, provider, subject, now)
+		switch {
+		case err == nil:
+			ts.rememberLink(p, provider, subject, now)
+			ts.recordLink(now, TrustAuthenticated, p.Ref(), provider, subject, "")
+			return p, nil
+		case errors.Is(err, ErrUnknownPrincipal):
+			continue
+		default:
+			unavailable = err
+		}
+	}
+	key := trustIdentityKey{provider: provider, subject: subject}
+	err := fmt.Errorf("%w: %s", ErrUnknownPrincipal, key)
+	if unavailable != nil {
+		err = fmt.Errorf("%w: %s: %w", ErrUnknownPrincipal, key, unavailable)
+	}
+	ts.recordLink(now, TrustRefused, principal.Ref{}, provider, subject, err.Error())
+	return nil, err
+}
+
+// recordLink appends a link decision to the trust ledger (ADR 0021 decision 12,
+// ADR 0068 decisions 1 and 6). The event names the MECHANISM ("link"), the
+// principal on a hit, and the (provider, subject) it resolved or refused —
+// never a credential, and never anything else secret (ADR 0027 decision 5). A
+// refusal is recorded as visibly as a hit, which is what makes a link that
+// never fires measurable.
+func (ts *TrustSources) recordLink(now time.Time, kind TrustEventKind, ref principal.Ref, provider, subject, reason string) {
+	if ts == nil {
+		return
+	}
+	if l := ts.Ledger(); l != nil {
+		l.Append(TrustEvent{
+			At: now.UTC(), Kind: kind, Principal: ref,
+			Scheme: TrustSchemeLink, Detail: linkDetail(provider, subject, reason),
+		})
+	}
+}
+
+// linkDetail spells the link a decision was about, with the reason appended on
+// a refusal. It is the link's two halves and a reason — never a credential. A
+// missing half is named as missing rather than rendered as a bare colon, so a
+// refusal of a blank link is legible in the ledger.
+func linkDetail(provider, subject, reason string) string {
+	var key string
+	switch {
+	case provider == "" && subject == "":
+		key = "(empty link)"
+	case provider == "":
+		key = "(no provider):" + subject
+	case subject == "":
+		key = provider + ":(no subject)"
+	default:
+		key = provider + ":" + subject
+	}
+	if reason == "" {
+		return key
+	}
+	return key + ": " + reason
+}
+
 // Resolve implements TrustSource: it returns the first source's answer, or
 // ErrUnknownPrincipal when no source knows the reference. A source that fails
 // (an unreachable identity provider) is reported inside ErrUnknownPrincipal
@@ -216,6 +363,41 @@ func (ts *TrustSources) remember(p *Principal, now time.Time) {
 func (ts *TrustSources) remembered(ref principal.Ref, now time.Time) (*Principal, bool) {
 	ts.mu.RLock()
 	entry, ok := ts.resolved[ref]
+	ts.mu.RUnlock()
+	if !ok || now.After(entry.expires) {
+		return nil, false
+	}
+	return entry.principal, true
+}
+
+// rememberLink records a principal an external link resolved, for
+// ResolvedCacheTTL — the same window and the same rationale as remember: the
+// link carried claims and groups, and the authorization that follows needs
+// them. The window stays short so a link revoked in the document takes effect
+// within it rather than being masked by the cache.
+func (ts *TrustSources) rememberLink(p *Principal, provider, subject string, now time.Time) {
+	if p == nil || p.Ref().IsZero() {
+		return
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	if ts.resolvedLinks == nil {
+		ts.resolvedLinks = map[trustIdentityKey]resolvedPrincipal{}
+	}
+	ts.resolvedLinks[trustIdentityKey{provider: provider, subject: subject}] = resolvedPrincipal{
+		principal: p,
+		expires:   now.Add(ResolvedCacheTTL),
+	}
+}
+
+// rememberedLink returns the principal remembered for a (provider, subject)
+// link while it is still fresh.
+func (ts *TrustSources) rememberedLink(provider, subject string, now time.Time) (*Principal, bool) {
+	ts.mu.RLock()
+	entry, ok := ts.resolvedLinks[trustIdentityKey{provider: provider, subject: subject}]
 	ts.mu.RUnlock()
 	if !ok || now.After(entry.expires) {
 		return nil, false
@@ -739,7 +921,9 @@ type FileTrustStoreConfig struct {
 // from the file, and the file is re-read so a revocation or expiry narrows
 // what is accepted at runtime (ADR 0021 decisions 4 and 8). It is the "keyed
 // trust store" of decision 6 in its file form; a database-backed store
-// implements the same TrustSource interface.
+// implements the same TrustSource interface. It also implements LinkSource
+// (ADR 0068 decision 3): the document's `identities` entries are the reverse
+// index a connector's evidence is resolved against.
 //
 // The document is not a secret — it holds public keys and claims — but it is a
 // trust anchor, so its path is a reference (an environment variable name or a
@@ -840,6 +1024,52 @@ func (s *FileTrustStore) Resolve(ref principal.Ref) (*Principal, error) {
 	p, ok := loaded[ref]
 	if !ok {
 		return nil, fmt.Errorf("%w: %s", ErrUnknownPrincipal, ref)
+	}
+	return p, nil
+}
+
+// ResolveExternal implements LinkSource (ADR 0068 decisions 1, 3 and 7): it
+// answers (provider, subject) from the reverse index the document builds, and
+// returns the principal that link names WITH its claims and groups — the
+// identity data the authorization that follows the resolution needs. A link
+// that matches nothing is ErrUnknownPrincipal; so is a link naming a principal
+// this store does not carry, which the index does not hold either: the link
+// indexes principals, it does not create them.
+//
+// Both halves are required, as at load: an empty provider or subject is refused
+// rather than matched. Expiry is checked against the caller's now, so the
+// document's own reload and a key's validity window are evaluated at the same
+// instant the decision is made (ADR 0060 decision 8).
+//
+// The store itself keeps no ledger and records nothing — it answers, and
+// TrustSources.ResolveExternal is where a link decision is audited — and it
+// reads, never mutates, so it stays safe for concurrent use. ctx is the
+// caller's request context and is unused here: the answer comes from an
+// in-memory index, and the read that refreshes it is bounded by the reload TTL
+// rather than by a remote call.
+func (s *FileTrustStore) ResolveExternal(_ context.Context, provider, subject string, now time.Time) (*Principal, error) {
+	provider = strings.TrimSpace(provider)
+	subject = strings.TrimSpace(subject)
+	if provider == "" || subject == "" {
+		return nil, fmt.Errorf("%w: an external identity link needs both a provider and a subject", ErrUnknownPrincipal)
+	}
+	if now.IsZero() {
+		now = s.now()
+	}
+	loaded, links, err := s.load(now)
+	if err != nil {
+		return nil, err
+	}
+	key := trustIdentityKey{provider: provider, subject: subject}
+	ref, ok := links[key]
+	if !ok {
+		return nil, fmt.Errorf("%w: %s", ErrUnknownPrincipal, key)
+	}
+	p, ok := loaded[ref]
+	if !ok {
+		// The index is built only where the store carries the principal, so this
+		// is unreachable; fail closed rather than invent an identity.
+		return nil, fmt.Errorf("%w: %s", ErrUnknownPrincipal, key)
 	}
 	return p, nil
 }
@@ -1117,5 +1347,6 @@ var (
 	_ TrustSource          = (*FileTrustStore)(nil)
 	_ TrustSource          = (*OIDC)(nil)
 	_ BearerSource         = (*OIDC)(nil)
+	_ LinkSource           = (*FileTrustStore)(nil)
 	_ portal.Authenticator = PortalAuthenticator{}
 )
