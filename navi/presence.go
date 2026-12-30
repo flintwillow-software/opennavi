@@ -54,15 +54,39 @@ type PresenceAssertion struct {
 	// The navi's choice of scope IS its discoverability decision (ADR 0042
 	// decision 6).
 	Scopes []string `json:"scopes,omitempty"`
+	// Permissions are the capabilities the navi ADVERTISES (ADR 0042
+	// decision 2): its own declared surface, as `verb:target` strings
+	// (`call:todo_read`, `pub:team/alpha/notices`). They are a HINT, not a
+	// grant — being listed is not permission (ADR 0042 decision 5) — and a
+	// querier authorizes a request against its OWN policy. Inside the signed
+	// payload, so a verified assertion binds them.
+	Permissions []string `json:"permissions,omitempty"`
 	// PublishedAt / ExpiresAt are the assertion's validity window (UTC).
 	PublishedAt time.Time `json:"published_at"`
 	ExpiresAt   time.Time `json:"expires_at"`
 }
 
+// PresenceOption adjusts an assertion as it is built.
+type PresenceOption func(*PresenceAssertion)
+
+// WithAssertionPermissions attaches the capabilities the navi advertises
+// (ADR 0042 decision 2). They are a HINT the relay forwards and a querier
+// reads; they grant nothing (ADR 0042 decision 5).
+func WithAssertionPermissions(perms ...string) PresenceOption {
+	return func(a *PresenceAssertion) {
+		a.Permissions = append([]string(nil), perms...)
+	}
+}
+
 // NewPresenceAssertion builds and signs an assertion for the navi identity:
-// the roster's scopes, the host's observed addresses, and the identity's
-// agreement key, all valid for ttl.
-func NewPresenceAssertion(id *Identity, peerID peer.ID, addrs, scopes []string, ttl time.Duration, now time.Time) ([]byte, error) {
+// the roster's scopes, the host's observed addresses, the capabilities the
+// navi advertises, and the identity's agreement key, all valid for ttl.
+//
+// It is variadic so the assertion grew a field (the advertised permissions of
+// NAVI-752) without changing the meaning of a call written before it existed:
+// an assertion built with no options carries no permissions, exactly as one
+// built before the field did.
+func NewPresenceAssertion(id *Identity, peerID peer.ID, addrs, scopes []string, ttl time.Duration, now time.Time, opts ...PresenceOption) ([]byte, error) {
 	if id == nil || ttl <= 0 {
 		return nil, fmt.Errorf("presence: an assertion needs an identity and a positive TTL")
 	}
@@ -79,6 +103,11 @@ func NewPresenceAssertion(id *Identity, peerID peer.ID, addrs, scopes []string, 
 		Scopes:      scopes,
 		PublishedAt: now.UTC(),
 		ExpiresAt:   now.UTC().Add(ttl),
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&a)
+		}
 	}
 	payload, err := canonicalJSON(a)
 	if err != nil {
