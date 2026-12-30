@@ -14,6 +14,7 @@ import (
 	"math/big"
 	"net/http"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -644,7 +645,7 @@ func (o *OIDC) VerifyToken(ctx context.Context, token string, now time.Time) (*P
 		if err != nil {
 			return nil, fmt.Errorf("%w: OIDC subject %s is not a linked principal: %w", ErrUnauthenticated, o.linkProvider(), err)
 		}
-		return NewResolvedPrincipal(linked.Ref(), stringClaims(claims), linked.Groups())
+		return NewResolvedPrincipalWithPolicies(linked.Ref(), stringClaims(claims), linked.Groups(), linked.Policies())
 	}
 	ref, err := principal.New(o.kind, subject)
 	if err != nil {
@@ -1021,28 +1022,95 @@ type FileTrustStore struct {
 	reloadTTL time.Duration
 	now       func() time.Time
 
-	mu     sync.Mutex
-	loaded map[principal.Ref]*Principal
-	// links is the reverse index built with loaded: a declared (provider,
-	// subject) to the principal it names (ADR 0068 decision 1). It is replaced
-	// whole on each reload, so a link that disappears from the document stops
-	// resolving with the rest of the document's changes (ADR 0060 decision 8).
-	links    map[trustIdentityKey]principal.Ref
+	mu sync.Mutex
+	// dir is the parsed document — its principals, its reverse link index
+	// (ADR 0068 decision 1) and the groups it defines (ADR 0060 decision 1) —
+	// replaced whole on each reload, so a link or a group that disappears from
+	// the document stops resolving with the rest of the document's changes
+	// (ADR 0060 decision 8).
+	dir      *trustStoreDirectory
 	loadedAt time.Time
 }
 
 // trustStoreDoc is the document shape.
 type trustStoreDoc struct {
 	Principals []trustStorePrincipal `yaml:"principals"`
+	// Groups is the optional `groups:` section (ADR 0060 decision 1): the KEY is
+	// a group reference and the value names the group's members — principals or
+	// other groups — and the policy bundles attached to the group entry
+	// (decision 2a). A document without it is the flat store: membership written
+	// only on each principal, which behaves exactly as it always has.
+	Groups map[string]trustStoreGroup `yaml:"groups"`
 }
 
 type trustStorePrincipal struct {
 	Ref        string               `yaml:"ref"`
 	Claims     map[string]string    `yaml:"claims"`
 	Groups     []string             `yaml:"groups"`
+	Policies   []string             `yaml:"policies"`
 	Keys       []trustStoreKey      `yaml:"keys"`
 	Identities []trustStoreIdentity `yaml:"identities"`
 }
+
+// trustStoreGroup is one entry under the document's optional `groups:` section
+// (ADR 0060 decision 1): the group's members — each a principal or another
+// group — and the policy bundles attached to the group entry (decision 2a),
+// which propagate to every (transitive) member. Membership is the transitive
+// closure the loader computes; the loader refuses a cycle among the groups the
+// document defines.
+type trustStoreGroup struct {
+	Members  []string `yaml:"members"`
+	Policies []string `yaml:"policies"`
+}
+
+// trustStoreGroupDef is a parsed group entry plus the transitive member closure
+// computed at load (ADR 0060 decision 1). closure holds the group's members and
+// their members, recursively — every ref that is transitively a member of this
+// group — with a defined group contributing its own closure and a leaf (a
+// principal, or a group the document never defines) contributing only itself.
+type trustStoreGroupDef struct {
+	members  []principal.Ref
+	policies []string
+	closure  []principal.Ref
+}
+
+// trustStoreDirectory is a parsed trust-store document: the principals it
+// declares, the reverse index of external identity links (ADR 0068 decision 1),
+// and the groups it defines (ADR 0060 decision 1). It is what load caches and
+// what Resolve, ResolveExternal, Refs and Group read.
+type trustStoreDirectory struct {
+	principals map[principal.Ref]*Principal
+	links      map[trustIdentityKey]principal.Ref
+	groups     map[principal.Ref]GroupEntry
+}
+
+// GroupEntry is a group the trust-store document defines (ADR 0060 decision 1):
+// its DIRECT members as written (principals or other groups), the groups it is
+// itself transitively a member of (its ancestors), and the policy bundles
+// attached to the group entry (decision 2a). A group a principal lists but the
+// document never defines is not an entry — it is a leaf reference — which is
+// what keeps a flat store working unchanged.
+type GroupEntry struct {
+	ref      principal.Ref
+	members  []principal.Ref
+	groups   []principal.Ref
+	policies []string
+}
+
+// Ref returns the group's own reference.
+func (g GroupEntry) Ref() principal.Ref { return g.ref }
+
+// Members returns a copy of the group's direct members, as the document wrote
+// them.
+func (g GroupEntry) Members() []principal.Ref { return append([]principal.Ref(nil), g.members...) }
+
+// Groups returns a copy of the groups this group is transitively a member of,
+// for a caller that needs the upward closure.
+func (g GroupEntry) Groups() []principal.Ref { return append([]principal.Ref(nil), g.groups...) }
+
+// Policies returns a copy of the policy bundles attached to the group entry
+// (ADR 0060 decision 2a). They propagate to every transitive member.
+func (g GroupEntry) Policies() []string { return append([]string(nil), g.policies...) }
 
 // trustStoreIdentity is one external identity link (ADR 0068 decision 1): the
 // namespace of a provider the navi receives work from, and the STABLE subject
@@ -1105,15 +1173,34 @@ func (s *FileTrustStore) Resolve(ref principal.Ref) (*Principal, error) {
 	if err := ref.Validate(); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrUnknownPrincipal, err)
 	}
-	loaded, _, err := s.load(s.now())
+	dir, err := s.load(s.now())
 	if err != nil {
 		return nil, err
 	}
-	p, ok := loaded[ref]
+	p, ok := dir.principals[ref]
 	if !ok {
 		return nil, fmt.Errorf("%w: %s", ErrUnknownPrincipal, ref)
 	}
 	return p, nil
+}
+
+// Group returns the entry for a group the document defines (ADR 0060 decision
+// 1). A group a principal lists but the document never defines has no entry —
+// it is a leaf reference — so ok is false; a store that cannot be read returns
+// the read error rather than a false answer.
+func (s *FileTrustStore) Group(ref principal.Ref) (GroupEntry, error) {
+	if err := ref.Validate(); err != nil {
+		return GroupEntry{}, fmt.Errorf("%w: %w", ErrUnknownPrincipal, err)
+	}
+	dir, err := s.load(s.now())
+	if err != nil {
+		return GroupEntry{}, err
+	}
+	g, ok := dir.groups[ref]
+	if !ok {
+		return GroupEntry{}, fmt.Errorf("%w: %s is not a defined group", ErrUnknownPrincipal, ref)
+	}
+	return g, nil
 }
 
 // ResolveExternal implements LinkSource (ADR 0068 decisions 1, 3 and 7): it
@@ -1144,16 +1231,16 @@ func (s *FileTrustStore) ResolveExternal(_ context.Context, provider, subject st
 	if now.IsZero() {
 		now = s.now()
 	}
-	loaded, links, err := s.load(now)
+	dir, err := s.load(now)
 	if err != nil {
 		return nil, err
 	}
 	key := trustIdentityKey{provider: provider, subject: subject}
-	ref, ok := links[key]
+	ref, ok := dir.links[key]
 	if !ok {
 		return nil, fmt.Errorf("%w: %s", ErrUnknownPrincipal, key)
 	}
-	p, ok := loaded[ref]
+	p, ok := dir.principals[ref]
 	if !ok {
 		// The index is built only where the store carries the principal, so this
 		// is unreachable; fail closed rather than invent an identity.
@@ -1165,36 +1252,36 @@ func (s *FileTrustStore) ResolveExternal(_ context.Context, provider, subject st
 // Refs returns the references the store declares, for a deterministic
 // diagnostic surface. A store that cannot be read returns the read error.
 func (s *FileTrustStore) Refs() ([]principal.Ref, error) {
-	loaded, _, err := s.load(s.now())
+	dir, err := s.load(s.now())
 	if err != nil {
 		return nil, err
 	}
-	out := make([]principal.Ref, 0, len(loaded))
-	for ref := range loaded {
+	out := make([]principal.Ref, 0, len(dir.principals))
+	for ref := range dir.principals {
 		out = append(out, ref)
 	}
 	return out, nil
 }
 
-// load returns the parsed document — its principals and its link index —
-// re-reading it when the cache is stale.
-func (s *FileTrustStore) load(now time.Time) (map[principal.Ref]*Principal, map[trustIdentityKey]principal.Ref, error) {
+// load returns the parsed document — its principals, its link index and its
+// groups — re-reading it when the cache is stale.
+func (s *FileTrustStore) load(now time.Time) (*trustStoreDirectory, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.loaded != nil && now.Sub(s.loadedAt) < s.reloadTTL {
-		return s.loaded, s.links, nil
+	if s.dir != nil && now.Sub(s.loadedAt) < s.reloadTTL {
+		return s.dir, nil
 	}
 	path := resolvePathRef(s.ref)
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil, nil, fmt.Errorf("%w: %s: %w", ErrTrustSource, path, err)
+		return nil, fmt.Errorf("%w: %s: %w", ErrTrustSource, path, err)
 	}
-	loaded, links, err := parseTrustStore(data, now)
+	dir, err := parseTrustStore(data, now)
 	if err != nil {
-		return nil, nil, fmt.Errorf("%w: %s: %w", ErrInvalidTrustStore, path, err)
+		return nil, fmt.Errorf("%w: %s: %w", ErrInvalidTrustStore, path, err)
 	}
-	s.loaded, s.links, s.loadedAt = loaded, links, now
-	return loaded, links, nil
+	s.dir, s.loadedAt = dir, now
+	return dir, nil
 }
 
 // externalIdentity resolves a declared link to the principal it names, and
@@ -1203,73 +1290,184 @@ func (s *FileTrustStore) load(now time.Time) (map[principal.Ref]*Principal, map[
 // nothing: the link indexes principals, it does not create them. A store that
 // cannot be read resolves nothing — resolution never invents an identity.
 func (s *FileTrustStore) externalIdentity(provider, subject string) (principal.Ref, bool) {
-	_, links, err := s.load(s.now())
+	dir, err := s.load(s.now())
 	if err != nil {
 		return principal.Ref{}, false
 	}
-	ref, ok := links[trustIdentityKey{provider: strings.TrimSpace(provider), subject: strings.TrimSpace(subject)}]
+	ref, ok := dir.links[trustIdentityKey{provider: strings.TrimSpace(provider), subject: strings.TrimSpace(subject)}]
 	return ref, ok
 }
 
-// parseTrustStore builds the principal set and the reverse link index from a
-// document. Revoked and expired keys are dropped here, so they can never
-// verify — revocation and expiry are runtime narrowing (ADR 0021 decision 8).
+// parseTrustStore builds the directory a document describes: its principals
+// (with their claims, keys, expanded group membership and attached policy
+// bundles), the reverse index of external identity links, and the groups the
+// document defines. Revoked and expired keys are dropped here, so they can
+// never verify — revocation and expiry are runtime narrowing (ADR 0021
+// decision 8).
+//
+// Group membership is the transitive closure (ADR 0060 decision 1): a group's
+// members are principals or other groups, and a principal belongs to every
+// group that reaches it, directly or through a group. A cycle among the groups
+// the document DEFINES — including a group that names itself — is an operator's
+// error and fails the load rather than looping; a member that names a group the
+// document never defines is a leaf, and a principal that lists an undefined
+// group is in that group, which is what keeps a flat store (membership written
+// only on each principal) behaving exactly as it always has.
 //
 // Links are validated here, at load, and fail closed (ADR 0068 decision 7): a
 // link needs both halves, and one (provider, subject) maps to exactly ONE
 // principal, so a document that points the same account at two principals is
 // an operator's error rather than a race resolved at request time. The same
 // link repeated on the same principal is not a conflict.
-func parseTrustStore(data []byte, now time.Time) (map[principal.Ref]*Principal, map[trustIdentityKey]principal.Ref, error) {
+func parseTrustStore(data []byte, now time.Time) (*trustStoreDirectory, error) {
 	var doc trustStoreDoc
 	if err := yaml.Unmarshal(data, &doc); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	out := map[principal.Ref]*Principal{}
-	// named maps each declared link to the principal it names, across the whole
-	// document, so a duplicate is caught whatever entry declares it.
-	named := map[trustIdentityKey]principal.Ref{}
+
+	// The `groups:` section is parsed first: the principals' expanded
+	// membership and unioned bundles depend on it.
+	defs := map[principal.Ref]*trustStoreGroupDef{}
+	for key, g := range doc.Groups {
+		ref, err := principal.Parse(key)
+		if err != nil {
+			return nil, fmt.Errorf("group %q: %w", key, err)
+		}
+		if ref.Kind() != principal.KindGroup {
+			return nil, fmt.Errorf("group %q: %s is not a group reference", key, ref)
+		}
+		if _, dup := defs[ref]; dup {
+			return nil, fmt.Errorf("group %s is defined twice", ref)
+		}
+		members := make([]principal.Ref, 0, len(g.Members))
+		for _, m := range g.Members {
+			mref, err := principal.Parse(m)
+			if err != nil {
+				return nil, fmt.Errorf("group %s member %q: %w", ref, m, err)
+			}
+			members = append(members, mref)
+		}
+		policies, err := cleanBundleNames(g.Policies)
+		if err != nil {
+			return nil, fmt.Errorf("group %s: %w", ref, err)
+		}
+		defs[ref] = &trustStoreGroupDef{members: members, policies: policies}
+	}
+	if err := detectGroupCycles(defs); err != nil {
+		return nil, err
+	}
+
+	// A principal's entry declares membership in each group it lists, so those
+	// principals are members of the group in the closure below (the flat form).
+	declares := map[principal.Ref][]principal.Ref{}
+
+	type principalEntry struct {
+		index  int
+		ref    principal.Ref
+		entry  trustStorePrincipal
+		groups []principal.Ref
+	}
+	entries := make([]principalEntry, 0, len(doc.Principals))
 	for i, entry := range doc.Principals {
 		ref, err := principal.Parse(entry.Ref)
 		if err != nil {
-			return nil, nil, fmt.Errorf("principal %d: %w", i, err)
+			return nil, fmt.Errorf("principal %d: %w", i, err)
 		}
 		groups := make([]principal.Ref, 0, len(entry.Groups))
 		for _, g := range entry.Groups {
 			group, err := principal.Parse(g)
 			if err != nil {
-				return nil, nil, fmt.Errorf("principal %d group %q: %w", i, g, err)
+				return nil, fmt.Errorf("principal %d group %q: %w", i, g, err)
 			}
 			if group.Kind() != principal.KindGroup {
-				return nil, nil, fmt.Errorf("principal %d: %s is not a group reference", i, group)
+				return nil, fmt.Errorf("principal %d: %s is not a group reference", i, group)
 			}
 			groups = append(groups, group)
+			declares[group] = append(declares[group], ref)
 		}
-		keys, err := storeKeys(entry.Keys, now)
+		entries = append(entries, principalEntry{index: i, ref: ref, entry: entry, groups: groups})
+	}
+
+	// down[G] is the set of refs that are transitively members of a defined
+	// group G — its direct members, each defined-group member's own members,
+	// and the principals whose entry declares membership in G — computed once
+	// and shared by the principals that belong to it.
+	down := make(map[principal.Ref]map[principal.Ref]bool, len(defs))
+	for ref := range defs {
+		seen := map[principal.Ref]bool{}
+		var visit func(r principal.Ref)
+		visit = func(r principal.Ref) {
+			if seen[r] {
+				return
+			}
+			seen[r] = true
+			if def, ok := defs[r]; ok {
+				for _, m := range def.members {
+					visit(m)
+				}
+			}
+			for _, p := range declares[r] {
+				visit(p)
+			}
+		}
+		for _, m := range defs[ref].members {
+			visit(m)
+		}
+		for _, p := range declares[ref] {
+			visit(p)
+		}
+		down[ref] = seen
+	}
+
+	out := map[principal.Ref]*Principal{}
+	// named maps each declared link to the principal it names, across the whole
+	// document, so a duplicate is caught whatever entry declares it.
+	named := map[trustIdentityKey]principal.Ref{}
+	for _, pe := range entries {
+		groups := map[principal.Ref]bool{}
+		for _, g := range pe.groups {
+			groups[g] = true
+		}
+		// A group the principal belongs to transitively, and every bundle
+		// attached to the principal entry or to a group that reaches it
+		// (ADR 0060 decisions 1 and 2a).
+		bundles := append([]string(nil), pe.entry.Policies...)
+		for ref, members := range down {
+			if !members[pe.ref] {
+				continue
+			}
+			groups[ref] = true
+			bundles = append(bundles, defs[ref].policies...)
+		}
+		expandedGroups := sortedRefs(groups)
+		expandedPolicies := sortedStrings(bundles)
+
+		keys, err := storeKeys(pe.entry.Keys, now)
 		if err != nil {
-			return nil, nil, fmt.Errorf("principal %d: %w", i, err)
+			return nil, fmt.Errorf("principal %d: %w", pe.index, err)
 		}
-		p, err := NewResolvedPrincipal(ref, entry.Claims, groups, keys...)
+		p, err := NewResolvedPrincipalWithPolicies(pe.ref, pe.entry.Claims, expandedGroups, expandedPolicies, keys...)
 		if err != nil {
-			return nil, nil, fmt.Errorf("principal %d: %w", i, err)
+			return nil, fmt.Errorf("principal %d: %w", pe.index, err)
 		}
-		if _, dup := out[ref]; dup {
-			return nil, nil, fmt.Errorf("%s is declared twice", ref)
+		if _, dup := out[pe.ref]; dup {
+			return nil, fmt.Errorf("%s is declared twice", pe.ref)
 		}
-		out[ref] = p
+		out[pe.ref] = p
 		// An entry may name several providers, and a principal may hold several
 		// subjects (ADR 0068 decision 1).
-		for j, link := range entry.Identities {
+		for j, link := range pe.entry.Identities {
 			key, err := linkKey(link)
 			if err != nil {
-				return nil, nil, fmt.Errorf("principal %d identity %d: %w", i, j, err)
+				return nil, fmt.Errorf("principal %d identity %d: %w", pe.index, j, err)
 			}
-			if prior, dup := named[key]; dup && prior != ref {
-				return nil, nil, fmt.Errorf("principal %d: %s is linked to both %s and %s", i, key, prior, ref)
+			if prior, dup := named[key]; dup && prior != pe.ref {
+				return nil, fmt.Errorf("principal %d: %s is linked to both %s and %s", pe.index, key, prior, pe.ref)
 			}
-			named[key] = ref
+			named[key] = pe.ref
 		}
 	}
+
 	// The index points into the loaded principals and is built only where the
 	// principal is actually carried: a link naming a principal the store does
 	// not hold resolves to nothing (ADR 0068 decision 7).
@@ -1279,7 +1477,117 @@ func parseTrustStore(data []byte, now time.Time) (map[principal.Ref]*Principal, 
 			links[key] = ref
 		}
 	}
-	return out, links, nil
+
+	// The group lookup: each defined group with its direct members, the groups
+	// it is itself a member of (its ancestors), and its own bundle attachments.
+	groups := make(map[principal.Ref]GroupEntry, len(defs))
+	for ref, def := range defs {
+		ancestors := map[principal.Ref]bool{}
+		for other, members := range down {
+			if other != ref && members[ref] {
+				ancestors[other] = true
+			}
+		}
+		groups[ref] = GroupEntry{
+			ref:      ref,
+			members:  append([]principal.Ref(nil), def.members...),
+			groups:   sortedRefs(ancestors),
+			policies: append([]string(nil), def.policies...),
+		}
+	}
+
+	return &trustStoreDirectory{principals: out, links: links, groups: groups}, nil
+}
+
+// detectGroupCycles refuses a cycle among the groups a document DEFINES,
+// including a group that names itself (ADR 0060 decision 1). Membership of an
+// undefined group is a leaf and cannot close a cycle, so only edges between
+// defined groups are walked. The error names the cycle path.
+func detectGroupCycles(defs map[principal.Ref]*trustStoreGroupDef) error {
+	const (
+		grey  = 1
+		black = 2
+	)
+	state := map[principal.Ref]int{}
+	var walk func(ref principal.Ref, path []principal.Ref) error
+	walk = func(ref principal.Ref, path []principal.Ref) error {
+		switch state[ref] {
+		case black:
+			return nil
+		case grey:
+			cycle := append(append([]principal.Ref(nil), path...), ref)
+			names := make([]string, len(cycle))
+			for i, r := range cycle {
+				names[i] = r.String()
+			}
+			return fmt.Errorf("group membership is cyclic: %s", strings.Join(names, " -> "))
+		}
+		state[ref] = grey
+		for _, m := range defs[ref].members {
+			if _, defined := defs[m]; !defined {
+				continue
+			}
+			if err := walk(m, append(path, ref)); err != nil {
+				return err
+			}
+		}
+		state[ref] = black
+		return nil
+	}
+	refs := make([]principal.Ref, 0, len(defs))
+	for ref := range defs {
+		refs = append(refs, ref)
+	}
+	sort.Slice(refs, func(i, j int) bool { return refs[i].String() < refs[j].String() })
+	for _, ref := range refs {
+		if err := walk(ref, nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// cleanBundleNames trims the policy bundle names a group entry attaches and
+// refuses an empty one, so a group cannot attach a nameless bundle (ADR 0060
+// decision 2a). The store carries the names as opaque strings; the policy
+// engine resolves them against the compiled policy document.
+func cleanBundleNames(names []string) ([]string, error) {
+	out := make([]string, 0, len(names))
+	for _, name := range names {
+		trimmed := strings.TrimSpace(name)
+		if trimmed == "" {
+			return nil, fmt.Errorf("an empty policy bundle name")
+		}
+		out = append(out, trimmed)
+	}
+	return out, nil
+}
+
+// sortedRefs returns the refs of set in a deterministic order, for a stable
+// membership list across reloads.
+func sortedRefs(set map[principal.Ref]bool) []principal.Ref {
+	out := make([]principal.Ref, 0, len(set))
+	for ref := range set {
+		out = append(out, ref)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].String() < out[j].String() })
+	return out
+}
+
+// sortedStrings returns names deduplicated and in a deterministic order, so a
+// principal's bundle list is stable across reloads.
+func sortedStrings(names []string) []string {
+	seen := make(map[string]bool, len(names))
+	out := make([]string, 0, len(names))
+	for _, name := range names {
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // linkKey validates a declared link and reduces it to its index key. Both

@@ -160,10 +160,11 @@ func (k *Ed25519Key) Verify(challenge, proof []byte, now time.Time) error {
 type Principal struct {
 	ref principal.Ref
 
-	// claims and groups are supplied by a trust source at resolution and are
-	// immutable afterwards, so they are read without the key mutex.
-	claims map[string]string
-	groups []principal.Ref
+	// claims, groups and policies are supplied by a trust source at resolution
+	// and are immutable afterwards, so they are read without the key mutex.
+	claims   map[string]string
+	groups   []principal.Ref
+	policies []string
 
 	mu   sync.RWMutex
 	keys []Authenticator
@@ -180,6 +181,17 @@ func NewPrincipal(ref principal.Ref, keys ...Authenticator) (*Principal, error) 
 // decision 4). It is the constructor trust sources use; an author declaring a
 // principal inline uses NewPrincipal.
 func NewResolvedPrincipal(ref principal.Ref, claims map[string]string, groups []principal.Ref, keys ...Authenticator) (*Principal, error) {
+	return NewResolvedPrincipalWithPolicies(ref, claims, groups, nil, keys...)
+}
+
+// NewResolvedPrincipalWithPolicies builds a principal with the identity data a
+// trust source resolved, including the policy bundles attached to it
+// (ADR 0060 decision 2a). It is NewResolvedPrincipal plus the bundle names the
+// directory attached to the principal entry or to any group it belongs to; the
+// store carries the names as opaque strings and the policy engine unions them
+// against the compiled policy document (U2), so this constructor validates only
+// that each name is non-empty.
+func NewResolvedPrincipalWithPolicies(ref principal.Ref, claims map[string]string, groups []principal.Ref, policies []string, keys ...Authenticator) (*Principal, error) {
 	if err := ref.Validate(); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidPrincipal, err)
 	}
@@ -189,6 +201,13 @@ func NewResolvedPrincipal(ref principal.Ref, claims map[string]string, groups []
 			return nil, fmt.Errorf("%w: group: %w", ErrInvalidPrincipal, err)
 		}
 		p.groups = append(p.groups, group)
+	}
+	for _, bundle := range policies {
+		name := strings.TrimSpace(bundle)
+		if name == "" {
+			return nil, fmt.Errorf("%w: an empty policy bundle name", ErrInvalidPrincipal)
+		}
+		p.policies = append(p.policies, name)
 	}
 	for _, key := range keys {
 		if err := p.Attach(key); err != nil {
@@ -209,6 +228,13 @@ func (p *Principal) Claims() map[string]string { return cloneClaims(p.claims) }
 // Groups returns a copy of the group references the principal belongs to, as
 // the trust source supplied them (ADR 0021 decision 4).
 func (p *Principal) Groups() []principal.Ref { return append([]principal.Ref(nil), p.groups...) }
+
+// Policies returns a copy of the policy bundle names the trust source attached
+// to the principal (ADR 0060 decision 2a): the bundles named on the principal's
+// own entry unioned with those attached to every group it belongs to. They are
+// names the store carries as opaque strings; resolving them against the
+// compiled policy document is the policy engine's work (U2), not the store's.
+func (p *Principal) Policies() []string { return append([]string(nil), p.policies...) }
 
 // InGroup reports whether the trust source placed the principal in group.
 func (p *Principal) InGroup(group principal.Ref) bool {

@@ -1405,3 +1405,384 @@ func TestNaviWiresPortalAuthenticator(t *testing.T) {
 	cancel()
 	<-done
 }
+
+// ── groups and policy bundles (ADR 0060 decisions 1 and 2a) ─────────────
+
+// TestFileTrustStoreGroupMembershipIsTransitive: a group's members are
+// principals or other groups, and membership is the transitive closure — a
+// principal in the deepest group belongs to it AND to every group that reaches
+// it (ADR 0060 decision 1).
+func TestFileTrustStoreGroupMembershipIsTransitive(t *testing.T) {
+	store := writeTrustStore(t, `
+principals:
+  - ref: user:alice
+    groups: [group:B]
+  - ref: user:bob
+  - ref: user:carol
+groups:
+  group:B:
+    members: [user:bob, group:C]
+  group:C:
+    members: [user:carol]
+`)
+
+	carol, err := store.Resolve(principal.MustParse("user:carol"))
+	if err != nil {
+		t.Fatalf("Resolve carol: %v", err)
+	}
+	// carol is a direct member of C, and C is a member of B, so carol is in
+	// both — the closure reaches upward.
+	if !carol.InGroup(principal.MustParse("group:C")) || !carol.InGroup(principal.MustParse("group:B")) {
+		t.Errorf("carol groups = %v, want group:C and group:B", carol.Groups())
+	}
+	if got := len(carol.Groups()); got != 2 {
+		t.Errorf("carol groups = %d, want 2 (no duplicates)", got)
+	}
+
+	bob, err := store.Resolve(principal.MustParse("user:bob"))
+	if err != nil {
+		t.Fatalf("Resolve bob: %v", err)
+	}
+	if !bob.InGroup(principal.MustParse("group:B")) || bob.InGroup(principal.MustParse("group:C")) {
+		t.Errorf("bob groups = %v, want only group:B", bob.Groups())
+	}
+
+	alice, err := store.Resolve(principal.MustParse("user:alice"))
+	if err != nil {
+		t.Fatalf("Resolve alice: %v", err)
+	}
+	if !alice.InGroup(principal.MustParse("group:B")) || alice.InGroup(principal.MustParse("group:C")) {
+		t.Errorf("alice groups = %v, want only group:B (membership does not flow downward)", alice.Groups())
+	}
+}
+
+// TestFileTrustStoreRefusesGroupCycle: a cycle among the groups the document
+// DEFINES — including a group that names itself — is a load error, not a hang
+// (ADR 0060 decision 1).
+func TestFileTrustStoreRefusesGroupCycle(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		doc  string
+	}{
+		{"two-group cycle", `
+principals:
+  - ref: user:alice
+groups:
+  group:A:
+    members: [group:B]
+  group:B:
+    members: [group:A]
+`},
+		{"self cycle", `
+principals:
+  - ref: user:alice
+groups:
+  group:S:
+    members: [group:S]
+`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := writeTrustStore(t, tc.doc)
+			_, err := store.Resolve(principal.MustParse("user:alice"))
+			if !errors.Is(err, ErrInvalidTrustStore) {
+				t.Fatalf("cyclic group load = %v, want ErrInvalidTrustStore", err)
+			}
+			if !strings.Contains(err.Error(), "cyclic") {
+				t.Errorf("error %q does not name the cycle", err)
+			}
+		})
+	}
+}
+
+// TestFileTrustStoreFlatMembershipUnchanged: a document with no `groups:`
+// section — membership written only on each principal — resolves exactly as it
+// always has, and a principal may name a group the document never defines (a
+// leaf reference).
+func TestFileTrustStoreFlatMembershipUnchanged(t *testing.T) {
+	store := writeTrustStore(t, `
+principals:
+  - ref: service:relay
+    claims:
+      team: infra
+    groups:
+      - group:eng
+`)
+	p, err := store.Resolve(principal.MustParse("service:relay"))
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if p.Claims()["team"] != "infra" {
+		t.Errorf("claims = %v, want team=infra", p.Claims())
+	}
+	if !p.InGroup(principal.MustParse("group:eng")) {
+		t.Errorf("groups = %v, want group:eng", p.Groups())
+	}
+	if got := len(p.Groups()); got != 1 {
+		t.Errorf("groups = %d, want exactly 1", got)
+	}
+	if len(p.Policies()) != 0 {
+		t.Errorf("policies = %v, want none", p.Policies())
+	}
+	// A group the document never defines has no entry.
+	if _, err := store.Group(principal.MustParse("group:eng")); !errors.Is(err, ErrUnknownPrincipal) {
+		t.Errorf("undefined group lookup = %v, want ErrUnknownPrincipal", err)
+	}
+}
+
+// TestFileTrustStoreSurfacesPolicyBundles: a `policies:` list on a principal
+// entry attaches bundles to the resolved principal, and a bundle attached to a
+// group propagates to every transitive member (ADR 0060 decision 2a).
+func TestFileTrustStoreSurfacesPolicyBundles(t *testing.T) {
+	store := writeTrustStore(t, `
+principals:
+  - ref: user:alice
+    policies: [reader]
+    groups: [group:B]
+  - ref: user:carol
+groups:
+  group:B:
+    members: [group:C]
+    policies: [operator-full]
+  group:C:
+    members: [user:carol]
+    policies: [auditor]
+`)
+
+	alice, err := store.Resolve(principal.MustParse("user:alice"))
+	if err != nil {
+		t.Fatalf("Resolve alice: %v", err)
+	}
+	// The principal's own bundle unions with the group's, in a deterministic
+	// order.
+	if got := alice.Policies(); !trustEqualStrings(got, []string{"operator-full", "reader"}) {
+		t.Errorf("alice policies = %v, want [operator-full reader]", got)
+	}
+
+	// carol is in C, which is in B: she carries C's bundle and B's.
+	carol, err := store.Resolve(principal.MustParse("user:carol"))
+	if err != nil {
+		t.Fatalf("Resolve carol: %v", err)
+	}
+	if got := carol.Policies(); !trustEqualStrings(got, []string{"auditor", "operator-full"}) {
+		t.Errorf("carol policies = %v, want [auditor operator-full]", got)
+	}
+
+	// The identity data is not aliased: mutating the returned slice cannot
+	// change the principal.
+	got := alice.Policies()
+	if len(got) > 0 {
+		got[0] = "tampered"
+	}
+	if again := alice.Policies(); !trustEqualStrings(again, []string{"operator-full", "reader"}) {
+		t.Errorf("policies were aliased: %v", again)
+	}
+}
+
+// TestFileTrustStoreGroupLookup: the store answers a defined group's entry —
+// its direct members, the groups it is itself a member of, and its own bundle
+// attachments (ADR 0060 decisions 1 and 2a).
+func TestFileTrustStoreGroupLookup(t *testing.T) {
+	store := writeTrustStore(t, `
+principals:
+  - ref: user:alice
+groups:
+  group:B:
+    members: [user:bob, group:C]
+    policies: [operator-full]
+  group:C:
+    members: [user:carol]
+`)
+
+	g, err := store.Group(principal.MustParse("group:B"))
+	if err != nil {
+		t.Fatalf("Group: %v", err)
+	}
+	if g.Ref() != principal.MustParse("group:B") {
+		t.Errorf("Ref = %s, want group:B", g.Ref())
+	}
+	if got := len(g.Members()); got != 2 {
+		t.Errorf("Members = %v, want 2", g.Members())
+	}
+	if got := g.Policies(); !trustEqualStrings(got, []string{"operator-full"}) {
+		t.Errorf("Policies = %v, want [operator-full]", got)
+	}
+	if len(g.Groups()) != 0 {
+		t.Errorf("Groups = %v, want none (B has no ancestor)", g.Groups())
+	}
+
+	c, err := store.Group(principal.MustParse("group:C"))
+	if err != nil {
+		t.Fatalf("Group C: %v", err)
+	}
+	// C is a member of B, so B is C's ancestor.
+	if got := c.Groups(); len(got) != 1 || got[0] != principal.MustParse("group:B") {
+		t.Errorf("C groups = %v, want [group:B]", got)
+	}
+
+	if _, err := store.Group(principal.MustParse("group:absent")); !errors.Is(err, ErrUnknownPrincipal) {
+		t.Errorf("absent group = %v, want ErrUnknownPrincipal", err)
+	}
+}
+
+// TestFileTrustStoreRefusesMalformedGroups: a group key that is not a group
+// reference, a member that is not a reference, and an empty bundle name are
+// all load errors (ADR 0060 decisions 1 and 2a).
+func TestFileTrustStoreRefusesMalformedGroups(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		doc  string
+	}{
+		{"non-group key", `
+principals:
+  - ref: user:alice
+groups:
+  user:alice:
+    members: [user:bob]
+`},
+		{"malformed member", `
+principals:
+  - ref: user:alice
+groups:
+  group:B:
+    members: ["not a ref"]
+`},
+		{"empty bundle name", `
+principals:
+  - ref: user:alice
+groups:
+  group:B:
+    members: [user:bob]
+    policies: ["  "]
+`},
+		{"empty principal bundle name", `
+principals:
+  - ref: user:alice
+    policies: [""]
+`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := writeTrustStore(t, tc.doc)
+			if _, err := store.Resolve(principal.MustParse("user:alice")); !errors.Is(err, ErrInvalidTrustStore) {
+				t.Fatalf("load = %v, want ErrInvalidTrustStore", err)
+			}
+		})
+	}
+}
+
+// TestFileTrustStoreGroupClosureIsDeterministic: a diamond (two groups sharing
+// a member) yields a deduplicated closure in a stable order, so a reload does
+// not churn a principal's membership list.
+func TestFileTrustStoreGroupClosureIsDeterministic(t *testing.T) {
+	doc := `
+principals:
+  - ref: user:x
+groups:
+  group:all:
+    members: [group:a, group:b]
+  group:a:
+    members: [user:x]
+  group:b:
+    members: [user:x]
+`
+	first, err := writeTrustStore(t, doc).Resolve(principal.MustParse("user:x"))
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	got := first.Groups()
+	if len(got) != 3 {
+		t.Fatalf("groups = %v, want 3 (deduplicated)", got)
+	}
+	want := []string{"group:a", "group:all", "group:b"}
+	for i, g := range got {
+		if g.String() != want[i] {
+			t.Errorf("groups[%d] = %s, want %s (deterministic order)", i, g, want[i])
+		}
+	}
+	second, err := writeTrustStore(t, doc).Resolve(principal.MustParse("user:x"))
+	if err != nil {
+		t.Fatalf("Resolve again: %v", err)
+	}
+	if fmt.Sprint(second.Groups()) != fmt.Sprint(got) {
+		t.Errorf("membership changed across reloads: %v vs %v", second.Groups(), got)
+	}
+}
+
+// TestFileTrustStoreIdentitiesResolveBesideGroups: the external-identity links
+// (NAVI-941) keep resolving in a document that also declares groups and
+// policies.
+func TestFileTrustStoreIdentitiesResolveBesideGroups(t *testing.T) {
+	store := writeTrustStore(t, `
+principals:
+  - ref: user:alice
+    groups: [group:B]
+    identities:
+      - provider: discord
+        subject: "123456789012345678"
+groups:
+  group:B:
+    members: [user:bob]
+    policies: [reader]
+`)
+	p, err := store.ResolveExternal(context.Background(), "discord", "123456789012345678", time.Now())
+	if err != nil {
+		t.Fatalf("ResolveExternal: %v", err)
+	}
+	if p.Ref() != principal.MustParse("user:alice") {
+		t.Errorf("ResolveExternal = %s, want user:alice", p.Ref())
+	}
+	if !p.InGroup(principal.MustParse("group:B")) {
+		t.Errorf("groups = %v, want group:B", p.Groups())
+	}
+	if got := p.Policies(); !trustEqualStrings(got, []string{"reader"}) {
+		t.Errorf("policies = %v, want [reader] (the group's bundle)", got)
+	}
+}
+
+// TestOIDCLinkedTokenCarriesTheLinkedPolicies: the OIDC unification path
+// (ADR 0068 decision 9) must carry the linked principal's policy bundles, not
+// just its groups, or an OIDC-authenticated principal silently loses them.
+func TestOIDCLinkedTokenCarriesTheLinkedPolicies(t *testing.T) {
+	now := time.Now().UTC()
+	p := newIDP(t)
+	const subject = "auth0|abc123"
+	store := writeTrustStore(t, fmt.Sprintf(`
+principals:
+  - ref: user:alice@example.com
+    groups: [group:readers]
+    policies: [reader]
+    identities:
+      - provider: "oidc:%s"
+        subject: %q
+groups:
+  group:readers:
+    members: [user:alice@example.com]
+    policies: [auditor]
+`, p.srv.URL, subject))
+	o := oidcLinked(t, p, now, store)
+
+	claims := p.claims(t, now)
+	claims["sub"] = subject
+	got, err := o.VerifyToken(context.Background(), p.signRS256(t, claims), now)
+	if err != nil {
+		t.Fatalf("VerifyToken: %v", err)
+	}
+	if want := principal.MustParse("user:alice@example.com"); got.Ref() != want {
+		t.Errorf("Ref = %s, want the linked principal %s", got.Ref(), want)
+	}
+	if want := []string{"auditor", "reader"}; !trustEqualStrings(got.Policies(), want) {
+		t.Errorf("policies = %v, want %v (the linked principal's bundles)", got.Policies(), want)
+	}
+}
+
+// trustEqualStrings reports whether two string slices are equal element by element.
+func trustEqualStrings(got, want []string) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for i := range got {
+		if got[i] != want[i] {
+			return false
+		}
+	}
+	return true
+}
