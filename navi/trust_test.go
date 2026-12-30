@@ -280,6 +280,175 @@ func TestFileTrustStoreResolvesPathReference(t *testing.T) {
 	}
 }
 
+// ── external identity links (ADR 0068) ──────────────────────────────────
+
+// writeTrustStore writes a document to a temp path and returns a store over it.
+func writeTrustStore(t *testing.T, doc string) *FileTrustStore {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "trust.yaml")
+	if err := os.WriteFile(path, []byte(doc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewFileTrustStore(FileTrustStoreConfig{Path: path})
+	if err != nil {
+		t.Fatalf("NewFileTrustStore: %v", err)
+	}
+	return store
+}
+
+// TestFileTrustStoreBuildsTheLinkIndex: a declared link resolves to the
+// principal it names. One entry may name several providers, and a principal may
+// hold several subjects (ADR 0068 decision 1).
+func TestFileTrustStoreBuildsTheLinkIndex(t *testing.T) {
+	store := writeTrustStore(t, `
+principals:
+  - ref: user:alice
+    identities:
+      - provider: discord
+        subject: "123456789012345678"
+      - provider: github
+        subject: "42"
+      - provider: oidc
+        subject: "https://idp.example.com/alice"
+  - ref: service:relay
+    identities:
+      - provider: huly
+        subject: 6b3389d14462c51cc7000005
+`)
+
+	for _, want := range []struct{ provider, subject, ref string }{
+		{"discord", "123456789012345678", "user:alice"},
+		{"github", "42", "user:alice"},
+		{"oidc", "https://idp.example.com/alice", "user:alice"},
+		{"huly", "6b3389d14462c51cc7000005", "service:relay"},
+	} {
+		ref, ok := store.externalIdentity(want.provider, want.subject)
+		if !ok {
+			t.Errorf("link %s:%s resolved nothing, want %s", want.provider, want.subject, want.ref)
+			continue
+		}
+		if ref != principal.MustParse(want.ref) {
+			t.Errorf("link %s:%s = %s, want %s", want.provider, want.subject, ref, want.ref)
+		}
+	}
+
+	// An account no link declares resolves to nothing (decision 7).
+	if ref, ok := store.externalIdentity("discord", "999"); ok {
+		t.Errorf("undeclared link resolved %s, want nothing", ref)
+	}
+	// The provider half is part of the key: the same subject on another
+	// provider is not the same link.
+	if ref, ok := store.externalIdentity("gitlab", "42"); ok {
+		t.Errorf("same subject on another provider resolved %s, want nothing", ref)
+	}
+}
+
+// TestFileTrustStoreRefusesDuplicateLinkAtLoad: one (provider, subject) maps to
+// exactly one principal, and a document that says otherwise fails to LOAD —
+// fail closed at load, not at request (ADR 0068 decision 7).
+func TestFileTrustStoreRefusesDuplicateLinkAtLoad(t *testing.T) {
+	conflict := writeTrustStore(t, `
+principals:
+  - ref: user:alice
+    identities:
+      - provider: discord
+        subject: "123456789012345678"
+  - ref: user:bob
+    identities:
+      - provider: discord
+        subject: "123456789012345678"
+`)
+	if _, err := conflict.Refs(); !errors.Is(err, ErrInvalidTrustStore) {
+		t.Errorf("a duplicate link = %v, want ErrInvalidTrustStore", err)
+	}
+	if _, err := conflict.Resolve(principal.MustParse("user:alice")); !errors.Is(err, ErrInvalidTrustStore) {
+		t.Errorf("Resolve over a duplicate link = %v, want ErrInvalidTrustStore", err)
+	}
+	// The document never loaded, so nothing resolves through it.
+	if ref, ok := conflict.externalIdentity("discord", "123456789012345678"); ok {
+		t.Errorf("a document that failed to load resolved %s", ref)
+	}
+
+	// The same link repeated on the SAME principal is not a conflict: it names
+	// one principal either way.
+	repeat := writeTrustStore(t, `
+principals:
+  - ref: user:alice
+    identities:
+      - provider: discord
+        subject: "123456789012345678"
+      - provider: discord
+        subject: "123456789012345678"
+`)
+	ref, ok := repeat.externalIdentity("discord", "123456789012345678")
+	if !ok || ref != principal.MustParse("user:alice") {
+		t.Errorf("a link repeated on one principal = %s, %t, want user:alice, true", ref, ok)
+	}
+}
+
+// TestFileTrustStoreRefusesEmptyLinkHalves: a link needs BOTH halves — an empty
+// provider or subject is a malformed document and fails the load (ADR 0068
+// decision 1).
+func TestFileTrustStoreRefusesEmptyLinkHalves(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		provider, subjct string
+	}{
+		{"no provider", "", "123456789012345678"},
+		{"no subject", "discord", ""},
+		{"neither", "", ""},
+		{"whitespace only", "  ", "\t"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := writeTrustStore(t, fmt.Sprintf(`
+principals:
+  - ref: user:alice
+    identities:
+      - provider: %q
+        subject: %q
+`, tc.provider, tc.subjct))
+			if _, err := store.Refs(); !errors.Is(err, ErrInvalidTrustStore) {
+				t.Errorf("an empty link half = %v, want ErrInvalidTrustStore", err)
+			}
+		})
+	}
+}
+
+// TestFileTrustStoreLinkIndexFollowsTheDocument: the index is rebuilt with the
+// rest of the document, so a link an operator removes stops resolving — a link
+// revoked on disk takes effect at the next read (ADR 0060 decision 8).
+func TestFileTrustStoreLinkIndexFollowsTheDocument(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "trust.yaml")
+	write := func(withLink bool) {
+		t.Helper()
+		link := ""
+		if withLink {
+			link = "    identities:\n      - provider: discord\n        subject: \"123456789012345678\"\n"
+		}
+		if err := os.WriteFile(path, []byte("principals:\n  - ref: user:alice\n"+link), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(true)
+	store, err := NewFileTrustStore(FileTrustStoreConfig{Path: path, ReloadTTL: time.Nanosecond})
+	if err != nil {
+		t.Fatalf("NewFileTrustStore: %v", err)
+	}
+	ref, ok := store.externalIdentity("discord", "123456789012345678")
+	if !ok || ref != principal.MustParse("user:alice") {
+		t.Fatalf("declared link = %s, %t, want user:alice, true", ref, ok)
+	}
+
+	write(false)
+	if ref, ok := store.externalIdentity("discord", "123456789012345678"); ok {
+		t.Errorf("a removed link still resolved %s", ref)
+	}
+	// The principal itself is untouched by the link's removal.
+	if _, err := store.Resolve(principal.MustParse("user:alice")); err != nil {
+		t.Errorf("Resolve after the link was removed: %v", err)
+	}
+}
+
 // ── OIDC identity provider ──────────────────────────────────────────────
 
 // idp is a fake OIDC provider: a discovery document and a JWKS.

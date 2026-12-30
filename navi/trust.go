@@ -749,8 +749,13 @@ type FileTrustStore struct {
 	reloadTTL time.Duration
 	now       func() time.Time
 
-	mu       sync.Mutex
-	loaded   map[principal.Ref]*Principal
+	mu     sync.Mutex
+	loaded map[principal.Ref]*Principal
+	// links is the reverse index built with loaded: a declared (provider,
+	// subject) to the principal it names (ADR 0068 decision 1). It is replaced
+	// whole on each reload, so a link that disappears from the document stops
+	// resolving with the rest of the document's changes (ADR 0060 decision 8).
+	links    map[trustIdentityKey]principal.Ref
 	loadedAt time.Time
 }
 
@@ -760,11 +765,36 @@ type trustStoreDoc struct {
 }
 
 type trustStorePrincipal struct {
-	Ref    string            `yaml:"ref"`
-	Claims map[string]string `yaml:"claims"`
-	Groups []string          `yaml:"groups"`
-	Keys   []trustStoreKey   `yaml:"keys"`
+	Ref        string               `yaml:"ref"`
+	Claims     map[string]string    `yaml:"claims"`
+	Groups     []string             `yaml:"groups"`
+	Keys       []trustStoreKey      `yaml:"keys"`
+	Identities []trustStoreIdentity `yaml:"identities"`
 }
+
+// trustStoreIdentity is one external identity link (ADR 0068 decision 1): the
+// namespace of a provider the navi receives work from, and the STABLE subject
+// of an account there — a discord snowflake, a github numeric user id, a huly
+// Person id, an `oidc:<issuer>/<subject>` — carried on the principal that
+// account belongs to. It is identity data and never a permission (ADR 0068
+// decision 2): a link says WHO acted and grants nothing.
+type trustStoreIdentity struct {
+	Provider string `yaml:"provider"`
+	Subject  string `yaml:"subject"`
+}
+
+// trustIdentityKey is the reverse index's key: a provider namespace and the
+// stable subject of an account on it (ADR 0068 decision 1). Both halves are
+// trimmed of surrounding whitespace and otherwise matched EXACTLY — nothing is
+// case-folded, so a provider that spells itself with case (a self-hosted
+// instance named by URL) keeps its spelling, and the evidence a connector
+// presents has to match what the operator wrote.
+type trustIdentityKey struct {
+	provider string
+	subject  string
+}
+
+func (k trustIdentityKey) String() string { return k.provider + ":" + k.subject }
 
 type trustStoreKey struct {
 	ID        string `yaml:"id"`
@@ -803,7 +833,7 @@ func (s *FileTrustStore) Resolve(ref principal.Ref) (*Principal, error) {
 	if err := ref.Validate(); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrUnknownPrincipal, err)
 	}
-	loaded, err := s.load(s.now())
+	loaded, _, err := s.load(s.now())
 	if err != nil {
 		return nil, err
 	}
@@ -817,7 +847,7 @@ func (s *FileTrustStore) Resolve(ref principal.Ref) (*Principal, error) {
 // Refs returns the references the store declares, for a deterministic
 // diagnostic surface. A store that cannot be read returns the read error.
 func (s *FileTrustStore) Refs() ([]principal.Ref, error) {
-	loaded, err := s.load(s.now())
+	loaded, _, err := s.load(s.now())
 	if err != nil {
 		return nil, err
 	}
@@ -828,65 +858,123 @@ func (s *FileTrustStore) Refs() ([]principal.Ref, error) {
 	return out, nil
 }
 
-// load returns the parsed document, re-reading it when the cache is stale.
-func (s *FileTrustStore) load(now time.Time) (map[principal.Ref]*Principal, error) {
+// load returns the parsed document — its principals and its link index —
+// re-reading it when the cache is stale.
+func (s *FileTrustStore) load(now time.Time) (map[principal.Ref]*Principal, map[trustIdentityKey]principal.Ref, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.loaded != nil && now.Sub(s.loadedAt) < s.reloadTTL {
-		return s.loaded, nil
+		return s.loaded, s.links, nil
 	}
 	path := resolvePathRef(s.ref)
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %s: %w", ErrTrustSource, path, err)
+		return nil, nil, fmt.Errorf("%w: %s: %w", ErrTrustSource, path, err)
 	}
-	loaded, err := parseTrustStore(data, now)
+	loaded, links, err := parseTrustStore(data, now)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %s: %w", ErrInvalidTrustStore, path, err)
+		return nil, nil, fmt.Errorf("%w: %s: %w", ErrInvalidTrustStore, path, err)
 	}
-	s.loaded, s.loadedAt = loaded, now
-	return loaded, nil
+	s.loaded, s.links, s.loadedAt = loaded, links, now
+	return loaded, links, nil
 }
 
-// parseTrustStore builds the principal set from a document. Revoked and
-// expired keys are dropped here, so they can never verify — revocation and
-// expiry are runtime narrowing (ADR 0021 decision 8).
-func parseTrustStore(data []byte, now time.Time) (map[principal.Ref]*Principal, error) {
+// externalIdentity resolves a declared link to the principal it names, and
+// reports whether one matched (ADR 0068 decision 7). A subject with no link,
+// and a link naming a principal this store does not carry, both resolve to
+// nothing: the link indexes principals, it does not create them. A store that
+// cannot be read resolves nothing — resolution never invents an identity.
+func (s *FileTrustStore) externalIdentity(provider, subject string) (principal.Ref, bool) {
+	_, links, err := s.load(s.now())
+	if err != nil {
+		return principal.Ref{}, false
+	}
+	ref, ok := links[trustIdentityKey{provider: strings.TrimSpace(provider), subject: strings.TrimSpace(subject)}]
+	return ref, ok
+}
+
+// parseTrustStore builds the principal set and the reverse link index from a
+// document. Revoked and expired keys are dropped here, so they can never
+// verify — revocation and expiry are runtime narrowing (ADR 0021 decision 8).
+//
+// Links are validated here, at load, and fail closed (ADR 0068 decision 7): a
+// link needs both halves, and one (provider, subject) maps to exactly ONE
+// principal, so a document that points the same account at two principals is
+// an operator's error rather than a race resolved at request time. The same
+// link repeated on the same principal is not a conflict.
+func parseTrustStore(data []byte, now time.Time) (map[principal.Ref]*Principal, map[trustIdentityKey]principal.Ref, error) {
 	var doc trustStoreDoc
 	if err := yaml.Unmarshal(data, &doc); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	out := map[principal.Ref]*Principal{}
+	// named maps each declared link to the principal it names, across the whole
+	// document, so a duplicate is caught whatever entry declares it.
+	named := map[trustIdentityKey]principal.Ref{}
 	for i, entry := range doc.Principals {
 		ref, err := principal.Parse(entry.Ref)
 		if err != nil {
-			return nil, fmt.Errorf("principal %d: %w", i, err)
+			return nil, nil, fmt.Errorf("principal %d: %w", i, err)
 		}
 		groups := make([]principal.Ref, 0, len(entry.Groups))
 		for _, g := range entry.Groups {
 			group, err := principal.Parse(g)
 			if err != nil {
-				return nil, fmt.Errorf("principal %d group %q: %w", i, g, err)
+				return nil, nil, fmt.Errorf("principal %d group %q: %w", i, g, err)
 			}
 			if group.Kind() != principal.KindGroup {
-				return nil, fmt.Errorf("principal %d: %s is not a group reference", i, group)
+				return nil, nil, fmt.Errorf("principal %d: %s is not a group reference", i, group)
 			}
 			groups = append(groups, group)
 		}
 		keys, err := storeKeys(entry.Keys, now)
 		if err != nil {
-			return nil, fmt.Errorf("principal %d: %w", i, err)
+			return nil, nil, fmt.Errorf("principal %d: %w", i, err)
 		}
 		p, err := NewResolvedPrincipal(ref, entry.Claims, groups, keys...)
 		if err != nil {
-			return nil, fmt.Errorf("principal %d: %w", i, err)
+			return nil, nil, fmt.Errorf("principal %d: %w", i, err)
 		}
 		if _, dup := out[ref]; dup {
-			return nil, fmt.Errorf("%s is declared twice", ref)
+			return nil, nil, fmt.Errorf("%s is declared twice", ref)
 		}
 		out[ref] = p
+		// An entry may name several providers, and a principal may hold several
+		// subjects (ADR 0068 decision 1).
+		for j, link := range entry.Identities {
+			key, err := linkKey(link)
+			if err != nil {
+				return nil, nil, fmt.Errorf("principal %d identity %d: %w", i, j, err)
+			}
+			if prior, dup := named[key]; dup && prior != ref {
+				return nil, nil, fmt.Errorf("principal %d: %s is linked to both %s and %s", i, key, prior, ref)
+			}
+			named[key] = ref
+		}
 	}
-	return out, nil
+	// The index points into the loaded principals and is built only where the
+	// principal is actually carried: a link naming a principal the store does
+	// not hold resolves to nothing (ADR 0068 decision 7).
+	links := make(map[trustIdentityKey]principal.Ref, len(named))
+	for key, ref := range named {
+		if _, ok := out[ref]; ok {
+			links[key] = ref
+		}
+	}
+	return out, links, nil
+}
+
+// linkKey validates a declared link and reduces it to its index key. Both
+// halves are required: an empty provider or subject is a malformed document and
+// fails the load, rather than indexing a link that nothing can ever match
+// (ADR 0068 decision 1).
+func linkKey(link trustStoreIdentity) (trustIdentityKey, error) {
+	provider := strings.TrimSpace(link.Provider)
+	subject := strings.TrimSpace(link.Subject)
+	if provider == "" || subject == "" {
+		return trustIdentityKey{}, fmt.Errorf("an identity link needs both a provider and a subject")
+	}
+	return trustIdentityKey{provider: provider, subject: subject}, nil
 }
 
 // storeKeys builds the usable authenticators from a document's key entries.
