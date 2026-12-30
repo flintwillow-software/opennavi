@@ -12,6 +12,7 @@ import (
 	"github.com/flintwillow-software/opennavi/internal/agent"
 	"github.com/flintwillow-software/opennavi/object"
 	"github.com/flintwillow-software/opennavi/principal"
+	"github.com/flintwillow-software/opennavi/service"
 	"github.com/flintwillow-software/opennavi/thought"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -45,10 +46,32 @@ const (
 	// so a portal (the TUI's settings page) can show them through the same
 	// object surface every other screen reads, with no private data path.
 	TypeNaviConfig = "navi_config"
+	// TypeServiceDeclaration is the service THIS navi serves, as a read-only
+	// object (NAVI-947, settling ADR 0064 open question 3; ADR 0017 decisions
+	// 2-3; ADR 0038 decision 2; ADR 0069): the composed `service.Declaration` —
+	// the service name, its version, and its operations — projected through the
+	// same object surface every other screen reads, so a portal shows "what
+	// this navi exposes" with no bespoke screen and no reach into the service
+	// provider. It is read-only, declares no actions, and creates no capability
+	// (reading a type is already authorized by the existing `read:<type>` gate);
+	// it exists only when the navi serves a service — a navi that serves none
+	// has no declaration to show (fail closed).
+	TypeServiceDeclaration = "service_declaration"
+	// TypeServiceOperation is one operation of the served declaration, reached
+	// through the service_declaration type's `operations` detail collection
+	// (NAVI-947). Its fields are the operation's name, its declared kind
+	// (`response` or `stream`), and the `call:<service>.<op>` capability it is
+	// authorized as. Read-only, no actions.
+	TypeServiceOperation = "service_operation"
 )
 
 // DetailTranscript is the thought type's transcript detail collection.
 const DetailTranscript = "transcript"
+
+// DetailOperations is the service_declaration type's operations detail
+// collection (NAVI-947): one service_operation object per declared operation,
+// reached through the ordinary Detail route like a thought's transcript.
+const DetailOperations = "operations"
 
 // Page bounds for the built-in providers.
 const (
@@ -83,6 +106,16 @@ func (n *Navi) builtinTypes() []TypeRegistration {
 	// gets no peer_state type (fail closed), exactly like the roster.
 	if n.peerList.Len() > 0 || len(n.peerRelays) > 0 || strings.TrimSpace(n.peerHostAddr) != "" {
 		regs = append(regs, TypeRegistration{Type: peerStateType(), Provider: peerStateProvider{n: n}})
+	}
+	// The served service declaration is exposed only when the navi SERVES a
+	// service (WithService): a navi that serves none has no declaration to
+	// show, and an always-empty type would put a service on its surface (the
+	// peer/peer_state opt-in precedent, fail closed). The option is applied in
+	// New BEFORE builtinTypes runs, so serviceName is the declaration fact —
+	// deliberately NOT the running door, which is the lifecycle.
+	if strings.TrimSpace(n.serviceName) != "" {
+		regs = append(regs, TypeRegistration{Type: serviceDeclarationType(), Provider: serviceDeclarationProvider{n: n}})
+		regs = append(regs, TypeRegistration{Type: serviceOperationType(), Provider: serviceOperationProvider{}})
 	}
 	return regs
 }
@@ -968,4 +1001,195 @@ func effectiveMaxTurns(n int) int {
 		return n
 	}
 	return agent.DefaultMaxTurns
+}
+
+// ── service_declaration ─────────────────────────────────────────────────
+
+// serviceDeclarationType is the service THIS navi serves, as a read-only
+// object (NAVI-947, settling ADR 0064 open question 3; ADR 0069). It projects
+// the composed `service.Declaration` — the service name, its version, and its
+// operations — through the ordinary object surface (ADR 0017 decisions 2-3),
+// so a portal renders "what this navi exposes" with the generic toolkit and
+// **no bespoke screen** (ADR 0038 decision 2): the presentation is the
+// descriptor's, not a portal's, and the portal lane touches no provider.
+//
+// Every field is ReadOnly and the type declares no actions: the declaration is
+// a fact the navi composed at assembly, not a control surface, and reading it
+// creates no capability — the existing `read:<type>` object gate already
+// authorizes it (ADR 0006/0013, ADR 0021). The operations are a DECLARED detail
+// collection rather than a JSON blob, so the toolkit renders them as rows with
+// zero screen code, and each row carries the `call:<service>.<op>` capability
+// the operation is authorized as (ADR 0064 decision 3).
+//
+// The type exists only when the navi serves a service (builtinTypes), so a navi
+// that serves none has no declaration to show — fail closed, the peer/peer_state
+// precedent.
+func serviceDeclarationType() object.Type {
+	return object.Type{
+		Name:  TypeServiceDeclaration,
+		Label: "Service declaration",
+		ID:    "id",
+		Fields: []object.Field{
+			{Name: "id", Label: "ID", Kind: object.KindString, Section: "identity", ReadOnly: true},
+			{Name: "name", Label: "Service", Kind: object.KindString, Section: "identity", ReadOnly: true},
+			{Name: "version", Label: "Version", Kind: object.KindString, Section: "identity", ReadOnly: true},
+			// The registration declaration (ADR 0067, WithServiceRegistration):
+			// whether this navi PUBLISHES a rendezvous record for its service,
+			// and the relays it publishes to. Both are facts of the declaration,
+			// never of the running door.
+			{Name: "registration_declared", Label: "Registration declared", Kind: object.KindBool,
+				Section: "registration", ReadOnly: true},
+			{Name: "relays", Label: "Relays", Kind: object.KindList, ItemKind: object.KindString,
+				Section: "registration", ReadOnly: true},
+		},
+		Details: []object.Detail{
+			{Name: DetailOperations, Label: "Operations", Type: TypeServiceOperation, Key: "name"},
+		},
+		Views: []object.View{
+			// A list hint, so the singleton is reachable on its own (the type
+			// switcher offers only a type with a list view and columns).
+			{Kind: object.ViewList, Name: "service-declaration", Label: "Service declaration",
+				Columns: []string{"name", "version", "registration_declared"}},
+			{Kind: object.ViewDetail, Label: "Service declaration"},
+		},
+	}
+}
+
+// serviceOperationType is one operation of the served declaration, reached
+// through the service_declaration type's `operations` detail collection
+// (NAVI-947). It carries the operation's name, its DECLARED kind (`response` or
+// `stream`, ADR 0063 decision 1 — the shape is declared, never guessed), and
+// the `call:<service>.<op>` capability it is authorized as (ADR 0064 decision
+// 3). Read-only, no actions: it is a projection of the declaration, not a
+// callable surface.
+func serviceOperationType() object.Type {
+	return object.Type{
+		Name:  TypeServiceOperation,
+		Label: "Service operation",
+		ID:    "name",
+		Fields: []object.Field{
+			{Name: "name", Label: "Operation", Kind: object.KindString, Section: "identity", ReadOnly: true},
+			{Name: "kind", Label: "Kind", Kind: object.KindEnum, Section: "shape",
+				Enum: []string{string(service.OpKindResponse), string(service.OpKindStream)}, ReadOnly: true},
+			{Name: "capability", Label: "Capability", Kind: object.KindString, Section: "authorization", ReadOnly: true},
+		},
+		Views: []object.View{
+			{Kind: object.ViewList, Name: "service-operation", Label: "Operations",
+				Columns: []string{"name", "kind", "capability"}},
+			{Kind: object.ViewDetail, Label: "Service operation"},
+		},
+	}
+}
+
+// serviceDeclarationProvider serves the navi's served service declaration as a
+// singleton (id "declaration"), plus its `operations` detail collection. It
+// reads the declaration LAZILY at request time through the navi's own accessor
+// rather than capturing it at registration: builtinTypes runs inside New, while
+// the declaration is composed later, at validate/compilePolicy. RAM is the
+// source of truth, so a navi with no datastore still serves it.
+// serviceOperationProvider exists only so the service_operation descriptor is
+// registered; operations are reached through the declaration's `operations`
+// detail, never listed on their own (the entryProvider precedent).
+type serviceOperationProvider struct{}
+
+func (serviceOperationProvider) List(object.Query) ([]object.Object, string, error) {
+	return nil, "", object.ErrUnsupported
+}
+
+func (serviceOperationProvider) Get(string) (object.Object, error) {
+	return object.Object{}, object.ErrUnsupported
+}
+
+func (serviceOperationProvider) Detail(string, string, object.Query) ([]object.Object, string, error) {
+	return nil, "", object.ErrUnsupported
+}
+
+type serviceDeclarationProvider struct{ n *Navi }
+
+func (p serviceDeclarationProvider) List(q object.Query) ([]object.Object, string, error) {
+	objs := filterObjects(p.rows(), q.Filter)
+	start, end := pageWindow(len(objs), q)
+	return objs[start:end], nextCursor(end, len(objs)), nil
+}
+
+func (p serviceDeclarationProvider) Get(id string) (object.Object, error) {
+	for _, o := range p.rows() {
+		if o.ID == id {
+			return o, nil
+		}
+	}
+	return object.Object{}, object.ErrNotFound
+}
+
+func (p serviceDeclarationProvider) Detail(id, detail string, q object.Query) ([]object.Object, string, error) {
+	if detail != DetailOperations {
+		return nil, "", object.ErrUnknownDetail
+	}
+	decl := p.declaration()
+	if decl == nil || id != "declaration" {
+		return []object.Object{}, "", nil
+	}
+	objs := make([]object.Object, 0, len(decl.Operations))
+	for _, op := range decl.Operations {
+		objs = append(objs, serviceOperationObject(decl, op))
+	}
+	start, end := pageWindow(len(objs), q)
+	return objs[start:end], nextCursor(end, len(objs)), nil
+}
+
+// declaration reads the composed declaration off the navi, or nil when it serves
+// nothing. It is the LAZY read that keeps the provider correct across assembly
+// order, and it deliberately uses ServiceDeclaration (the declaration fact)
+// rather than reaching into the running provider (the lifecycle).
+func (p serviceDeclarationProvider) declaration() *service.Declaration {
+	if p.n == nil {
+		return nil
+	}
+	return p.n.ServiceDeclaration()
+}
+
+// rows projects the singleton declaration row. A navi that serves nothing has
+// no row: the type is not even registered (builtinTypes), so this is only a
+// belt-and-braces guard for a navi that is torn down.
+func (p serviceDeclarationProvider) rows() []object.Object {
+	decl := p.declaration()
+	if decl == nil {
+		return nil
+	}
+	relays := []string{}
+	declared := false
+	if p.n != nil {
+		declared = p.n.serviceRegistrationOn
+		relays = append(relays, p.n.serviceRegistrationRelays...)
+	}
+	return []object.Object{{
+		Type: TypeServiceDeclaration,
+		ID:   "declaration",
+		Fields: map[string]any{
+			"id":                    "declaration",
+			"name":                  decl.Name,
+			"version":               decl.Version,
+			"registration_declared": declared,
+			"relays":                relays,
+		},
+	}}
+}
+
+// serviceOperationObject projects one declared operation: its name, its
+// DECLARED kind (empty is request/response, per service.OpKind), and the
+// `call:<service>.<op>` capability it is authorized as (ADR 0064 decision 3).
+func serviceOperationObject(decl *service.Declaration, op service.Operation) object.Object {
+	kind := string(op.Kind)
+	if kind == "" {
+		kind = string(service.OpKindResponse)
+	}
+	return object.Object{
+		Type: TypeServiceOperation,
+		ID:   op.Name,
+		Fields: map[string]any{
+			"name":       op.Name,
+			"kind":       kind,
+			"capability": CallOp(decl.ServiceName(), op.Name).String(),
+		},
+	}
 }
