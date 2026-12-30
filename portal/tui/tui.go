@@ -530,6 +530,10 @@ type tuiModel struct {
 	filtering bool
 	// filterInput is the buffer the filter bar edits before it is applied.
 	filterInput string
+	// commanding/commandInput are the `:` filter command bar (NAVI-597): a
+	// predicate line parsed into the SAME queueFilter the toggles produce.
+	commanding   bool
+	commandInput string
 }
 
 // NewModel builds the model over a transport.
@@ -1403,6 +1407,32 @@ func (m *tuiModel) key(k tea.KeyMsg) bool {
 		return false
 	}
 
+	// The `:` filter command bar owns the keyboard while it is open (NAVI-597):
+	// printable runes edit the predicate line; enter parses it into the same
+	// queueFilter the toggles produce (or reports a syntax error); esc cancels.
+	if m.commanding {
+		switch k.String() {
+		case "ctrl+c":
+			return true
+		case "esc", "escape":
+			m.commanding = false
+			m.commandInput = ""
+		case "enter":
+			m.commanding = false
+			m.applyFilterCommand()
+		case "backspace":
+			if r := []rune(m.commandInput); len(r) > 0 {
+				m.commandInput = string(r[:len(r)-1])
+			}
+		case "up", "down", "left", "right", "tab":
+			// No cursor movement in the bar yet.
+		default:
+			if len(k.Runes) > 0 {
+				m.commandInput += string(k.Runes)
+			}
+		}
+		return false
+	}
 	// The filter bar owns the keyboard while it is open (NAVI-592): a
 	// printable rune edits the filter text, and only explicit keys act. This
 	// is the same rule the input follows — while a text field has focus, a
@@ -1602,6 +1632,12 @@ func (m *tuiModel) key(k tea.KeyMsg) bool {
 		// existing filter is editable rather than only replaceable.
 		m.filtering = true
 		m.filterInput = m.filter.text
+	case matchesAny(k, m.keys.Command) && m.mode == ModeList:
+		// `:` opens the filter COMMAND bar (NAVI-597), seeded with the toggle
+		// state's predicate form so the command edits it rather than
+		// replacing it.
+		m.commanding = true
+		m.commandInput = m.filter.commandText()
 	case matchesAny(k, m.keys.Sort) && m.mode == ModeList:
 		m.sortBy = nextSort(m.sortBy)
 		m.refreshList()
@@ -1840,7 +1876,7 @@ func (m *tuiModel) inputOwnsKeyboard() bool {
 	// The filter bar is a text field too (NAVI-592): while it is open a
 	// printable rune is filter text, so `?` must type a question mark rather
 	// than open help — the same rule the steer input follows.
-	if m.filtering {
+	if m.filtering || m.commanding {
 		return true
 	}
 	if m.mode == ModeInput {
@@ -3110,6 +3146,10 @@ func (m *tuiModel) bodyList(f frame) []string {
 	// (NAVI-592): the reader sees the query they are typing, and the empty
 	// state below says "no match" rather than "none exist" when a filter is
 	// what emptied the page.
+	if m.commanding {
+		out = append(out, " "+m.theme.Title(":")+" "+m.commandInput+m.theme.Subtle("_"))
+		out = append(out, " "+m.theme.Subtle("field=value · field in (a, b) — enter apply · esc cancel"))
+	}
 	if m.filtering {
 		out = append(out, " "+m.theme.Title("/")+" "+m.filterInput+m.theme.Subtle("_"))
 		out = append(out, " "+m.theme.Subtle("status: model: priority: navi: text: — enter apply · esc cancel"))

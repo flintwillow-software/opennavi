@@ -52,6 +52,10 @@ type keyMap struct {
 	Filter      key.Binding
 	Sort        key.Binding
 	ClearFilter key.Binding
+	// Command is the `:` filter command bar (NAVI-597): sugar over the toggle
+	// vocabulary — `field=value` and `field in (a,b)` parsed into the same
+	// filter state.
+	Command key.Binding
 
 	// Actions on the focused object.
 	Pause key.Binding
@@ -117,6 +121,7 @@ func defaultKeyMap() keyMap {
 		Filter:      key.NewBinding(key.WithKeys("/"), key.WithHelp("/", "filter")),
 		Sort:        key.NewBinding(key.WithKeys("S"), key.WithHelp("S", "sort")),
 		ClearFilter: key.NewBinding(key.WithKeys("ctrl+l"), key.WithHelp("ctrl+l", "clear filter")),
+		Command:     key.NewBinding(key.WithKeys(":"), key.WithHelp(":", "filter command")),
 
 		Pause:   key.NewBinding(key.WithKeys("s"), key.WithHelp("s", "pause")),
 		Stop:    key.NewBinding(key.WithKeys("x"), key.WithHelp("x", "stop")),
@@ -237,7 +242,7 @@ type listKeys struct{ km keyMap }
 
 func (l listKeys) ShortHelp() []key.Binding {
 	return []key.Binding{
-		l.km.Up, l.km.Open, l.km.Filter, l.km.Sort, l.km.New,
+		l.km.Up, l.km.Open, l.km.Filter, l.km.Command, l.km.Sort, l.km.New,
 		l.km.Pause, l.km.Cancel, l.km.Home, l.km.Help,
 	}
 }
@@ -245,7 +250,7 @@ func (l listKeys) ShortHelp() []key.Binding {
 func (l listKeys) FullHelp() [][]key.Binding {
 	return [][]key.Binding{
 		{l.km.Up, l.km.Down, l.km.Open, l.km.Types, l.km.New, l.km.Attach},
-		{l.km.Filter, l.km.Sort, l.km.ClearFilter},
+		{l.km.Filter, l.km.Command, l.km.Sort, l.km.ClearFilter},
 		{l.km.Pause, l.km.Stop, l.km.Resume, l.km.Cancel, l.km.End, l.km.Retry, l.km.RisePri, l.km.DropPri},
 		{l.km.Actions, l.km.Home, l.km.Help, l.km.Debug, l.km.Quit},
 	}
@@ -349,7 +354,7 @@ func (m *tuiModel) keyMapFor() help.KeyMap {
 	if m.menuOpen {
 		return menuKeys{m.keys}
 	}
-	if m.filtering {
+	if m.filtering || m.commanding {
 		return filterKeys{m.keys}
 	}
 	switch m.mode {
