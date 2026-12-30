@@ -228,26 +228,30 @@ func (l *peerLink) republishPresence(ctx context.Context, why string) error {
 // refresh loop does not re-push an unchanged assertion. Guarded by mu because
 // a caller may republish while the loop runs.
 func (l *peerLink) noteSurfacePublished() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	if l.permissions == nil {
 		return
 	}
-	fp := presenceFingerprint(l.permissions())
-	l.mu.Lock()
-	l.surfacePublished = fp
-	l.mu.Unlock()
+	l.surfacePublished = presenceFingerprint(l.permissions())
 }
 
 // surfaceChanged reports whether the advertised permission set differs from
 // the one the last push carried. It never mutates: the refresh loop calls it on
 // every tick.
 func (l *peerLink) surfaceChanged() bool {
-	if l.permissions == nil {
-		return false
-	}
+	// l.permissions and l.surfacePublished are both guarded by l.mu: the loop
+	// runs on its own goroutine while a caller (or a test) may swap the
+	// permission source, so the source is snapshotted under the lock and the
+	// closure is called after it is released (it must not run under l.mu).
 	l.mu.Lock()
+	perms := l.permissions
 	last := l.surfacePublished
 	l.mu.Unlock()
-	return last != presenceFingerprint(l.permissions())
+	if perms == nil {
+		return false
+	}
+	return last != presenceFingerprint(perms())
 }
 
 // policyRefreshLoop re-pushes the assertion when the advertised permission set
@@ -259,7 +263,12 @@ func (l *peerLink) surfaceChanged() bool {
 // reports a change, so the loop is a no-op ticker — which is the honest
 // outcome: a navi whose discoverability cannot change has nothing to re-push.
 func (l *peerLink) policyRefreshLoop(ctx context.Context) {
+	// Snapshot the cadence under the lock: the field is guarded by l.mu (a
+	// test or a caller may set it) and the loop reads it from its own
+	// goroutine.
+	l.mu.Lock()
 	interval := l.policyRefresh
+	l.mu.Unlock()
 	if interval <= 0 {
 		interval = DefaultPresenceRefreshInterval
 	}
@@ -289,9 +298,15 @@ func (l *peerLink) presenceAssertion() ([]byte, error) {
 	for _, a := range l.h.Addrs() {
 		addrs = append(addrs, a.String())
 	}
+	// The permission source is guarded by l.mu; snapshot it under the lock and
+	// call it outside, so a concurrent swap (or the closure own state) is not
+	// raced.
+	l.mu.Lock()
+	permsFn := l.permissions
+	l.mu.Unlock()
 	var perms []string
-	if l.permissions != nil {
-		perms = l.permissions()
+	if permsFn != nil {
+		perms = permsFn()
 	}
 	return NewPresenceAssertion(l.id, l.h.ID(), addrs, l.selfScopes, l.assertTTL, l.now(), WithAssertionPermissions(perms...))
 }

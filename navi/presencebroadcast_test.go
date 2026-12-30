@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -417,10 +418,18 @@ func TestPolicyRefreshLoopRepublishesOnAChange(t *testing.T) {
 	l := waitLink(t, alpha.n)
 
 	// Speed the loop up and give it a permission source the test controls, so
-	// the tick that matters is one a test can wait for.
+	// the tick that matters is one a test can wait for. The source is called
+	// from the link's goroutine (the refresh loop) while this goroutine moves
+	// it, so the set is guarded by its own mutex — the link's lock does not
+	// cover the closure's state.
+	var permsMu sync.Mutex
 	perms := []string{"call:todo_read"}
 	l.mu.Lock()
-	l.permissions = func() []string { return append([]string(nil), perms...) }
+	l.permissions = func() []string {
+		permsMu.Lock()
+		defer permsMu.Unlock()
+		return append([]string(nil), perms...)
+	}
 	l.policyRefresh = 10 * time.Millisecond
 	l.surfacePublished = presenceFingerprint(perms)
 	l.mu.Unlock()
@@ -428,9 +437,9 @@ func TestPolicyRefreshLoopRepublishesOnAChange(t *testing.T) {
 	before := l.LastPublished()
 
 	// The surface changes: the loop must notice and re-push.
-	l.mu.Lock()
+	permsMu.Lock()
 	perms = []string{"call:todo_read", "call:shell_exec"}
-	l.mu.Unlock()
+	permsMu.Unlock()
 
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
