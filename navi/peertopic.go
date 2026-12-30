@@ -84,6 +84,11 @@ import (
 type topicPolicyGate interface {
 	topicPubGate(topic string) error
 	topicSubGate(from principal.Ref, topic string) error
+	// peerSendGate is the point-to-point half of the same ACL: a navi
+	// consults it before a message leaves for a peer (U4, ADR 0060
+	// decision 2). It rides this seam so the link carries no second
+	// engine, exactly as the topic gates do.
+	peerSendGate(to principal.Ref) error
 }
 
 // topicSubBuffer bounds a subscription's delivery buffer. A slow reader drops
@@ -472,12 +477,22 @@ func (n *Navi) topicPubGate(topic string) error {
 		return fmt.Errorf("%w: the navi has no compiled policy", ErrInvalid)
 	}
 	cap := Pub(topic)
-	if !n.policy.Ceiling().Permits(cap, RequestContext{
+	ctx := RequestContext{
 		Now:       time.Now(),
 		Transport: "libp2p",
 		Channel:   "topic",
-	}) {
-		return fmt.Errorf("%w: %s is outside the compiled ceiling", ErrInvalid, cap)
+	}
+	// The publisher is the navi acting as ITSELF, so it decides through the
+	// EGRESS seam: a runtime document must be able to refuse the navi's own
+	// publishing (NAVI-952), and with no document declared the compiled
+	// ceiling alone bounds it, so a topic outside the declared scopes
+	// cannot be published on (NAVI-761, ADR 0070).
+	self, err := NewPrincipal(n.serviceRef())
+	if err != nil {
+		return fmt.Errorf("%w: %s: %w", ErrInvalid, cap, err)
+	}
+	if d := n.decide(self, cap, ctx, nil); !d.Allowed {
+		return fmt.Errorf("%w: %s: %s", ErrInvalid, cap, d.Reason)
 	}
 	return nil
 }
@@ -498,17 +513,45 @@ func (n *Navi) topicSubGate(from principal.Ref, topic string) error {
 		return err
 	}
 	cap := Sub(topic)
-	d := n.policy.Decide(AccessRequest{
-		Principal:  who,
-		Capability: cap,
-		Context: RequestContext{
-			Principal: who,
-			Now:       time.Now(),
-			Transport: "libp2p",
-			Channel:   "topic",
-		},
-	})
+	ctx := RequestContext{
+		Principal: who,
+		Now:       time.Now(),
+		Transport: "libp2p",
+		Channel:   "topic",
+	}
+	// The sender is a distinct principal, so it decides through the one
+	// seam: the document when one is declared, the compiled roles and
+	// groups otherwise.
+	d := n.decide(who, cap, ctx, nil)
 	if !d.Allowed {
+		return fmt.Errorf("%w: %s: %s", ErrInvalid, cap, d.Reason)
+	}
+	return nil
+}
+
+// peerSendGate is the point-to-point ACL (U4, ADR 0060 decision 2): before a
+// message leaves for a peer, the navi consults send:<peer>. The sender is the
+// navi acting as ITSELF — a navi-to-navi message is the navi's own egress,
+// not a principal's request — so it decides through the EGRESS seam: with a
+// document declared the document's statements decide send:<peer>, and with
+// none the compiled ceiling alone does. A peer outside the declared roster
+// never reaches here (the link refuses it first); this is the permission gate
+// on top of reachability.
+func (n *Navi) peerSendGate(to principal.Ref) error {
+	if n.policy == nil {
+		return fmt.Errorf("%w: the navi has no compiled policy", ErrInvalid)
+	}
+	cap := Send(to.String())
+	ctx := RequestContext{
+		Now:       time.Now(),
+		Transport: "libp2p",
+		Channel:   "peer",
+	}
+	self, err := NewPrincipal(n.serviceRef())
+	if err != nil {
+		return fmt.Errorf("%w: %s: %w", ErrInvalid, cap, err)
+	}
+	if d := n.decideEgress(self, cap, ctx); !d.Allowed {
 		return fmt.Errorf("%w: %s: %s", ErrInvalid, cap, d.Reason)
 	}
 	return nil
@@ -785,6 +828,18 @@ func (l *peerLink) topicPubGate(topic string) error {
 		return fmt.Errorf("peer-link: no policy gate wired for the topic channel")
 	}
 	return l.policyGate.topicPubGate(topic)
+}
+
+// peerSendGate is the peer link's point-to-point ACL hook (U4, ADR 0060
+// decision 2). It delegates to the navi's one decision seam, so the link
+// carries no second policy engine and a send is refused before anything is
+// built or signed. A link with no gate wired (a bare test link) sends
+// nothing: fail closed.
+func (l *peerLink) peerSendGate(to principal.Ref) error {
+	if l.policyGate == nil {
+		return fmt.Errorf("peer-link: no policy gate wired for peer send")
+	}
+	return l.policyGate.peerSendGate(to)
 }
 
 // publishGroup is the link's group egress: it checks the PUBLISHER's ACL, mints

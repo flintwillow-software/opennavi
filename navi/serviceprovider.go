@@ -442,19 +442,17 @@ func (n *Navi) serviceGate(serviceName string) server.CallerAllowed {
 			return err
 		}
 		cap := CallOp(serviceName, operation)
-		d := n.policy.Decide(AccessRequest{
-			Principal:  who,
-			Capability: cap,
-			// The binding's own facts (ADR 0022 decision 1): a transport- or
-			// channel-scoped grant can say "only over the peer transport",
-			// exactly as a portal grant can scope itself to the console.
-			Context: RequestContext{
-				Principal: who,
-				Now:       time.Now(),
-				Transport: "libp2p",
-				Channel:   "service",
-			},
-		})
+		ctx := RequestContext{
+			Principal: who,
+			Now:       time.Now(),
+			Transport: "libp2p",
+			Channel:   "service",
+		}
+		// The served-service gate goes through the one decision seam (U4,
+		// ADR 0060 decision 2), so a runtime document declared on a serving
+		// navi is the authority here too. A navi that serves no service
+		// declares no operation, so its ceiling is unchanged.
+		d := n.decide(who, cap, ctx, nil)
 		if !d.Allowed {
 			return fmt.Errorf("%s: %s", cap, d.Reason)
 		}

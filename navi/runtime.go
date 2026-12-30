@@ -200,7 +200,15 @@ func (n *Navi) assemble() error {
 	// ceiling is derived from everything declared above — the catalog and the
 	// exposed types — and the declared roles and groups are compiled against
 	// it. Last, so a policy naming something undeclared fails the run.
-	return n.compilePolicy()
+	if err := n.compilePolicy(); err != nil {
+		return err
+	}
+
+	// The runtime policy-document store (ADR 0060 decisions 2 and 6), when one
+	// is declared: the ceiling is compiled by now, so the loader the runtime
+	// compiles through has the surface it clamps against. A nil declaration is
+	// a configuration error, reported the way every other assembly failure is.
+	return n.assemblePolicyStore()
 }
 
 // assembleMemory builds the short-term memory service when the navi declares
