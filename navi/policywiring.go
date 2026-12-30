@@ -47,6 +47,13 @@ func (n *Navi) compilePolicy() error {
 	return nil
 }
 
+// memoryToolNames are the tools the short-term-memory service assembles during
+// Run. They are declared once, here, so the derived ceiling and the policy
+// document's structured surface (navi/policydocload.go) cannot drift.
+var memoryToolNames = []string{
+	"stm_write", "ltm_write", "ltm_search", "ltm_read", "ltm_prune", "ltm_backfill",
+}
+
 // capabilityCeiling is the navi's derived capability ceiling: every declared
 // tool, and every exposed type with its fields and actions. Deriving it is what
 // makes the referential rule true by construction — a capability naming
@@ -63,8 +70,7 @@ func (n *Navi) capabilityCeiling() CapabilitySet {
 	// cannot grant call:stm_write because it exceeds the ceiling at Validate()
 	// time (NAVI-656).
 	if n.shortTermMemory {
-		toolNames = append(toolNames,
-			"stm_write", "ltm_write", "ltm_search", "ltm_read", "ltm_prune", "ltm_backfill")
+		toolNames = append(toolNames, memoryToolNames...)
 	}
 	regs := n.Types.All()
 	types := make([]object.Type, 0, len(regs))
