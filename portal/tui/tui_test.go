@@ -870,6 +870,9 @@ func TestModelShowsModelColumn(t *testing.T) {
 	m := NewModel(tport)
 	_ = m.Init()
 	showList(m)
+	// The cross-navi queue table prepends a navi column (NAVI-750), so the
+	// full column set needs a wide terminal to still fit in one row.
+	resize(m, 120, 40)
 	tagged := th("mm1", 4)
 	tagged.Model = "very-long-model-name"
 	if err := q.Enqueue(tagged); err != nil {
@@ -976,6 +979,9 @@ func TestHomeViewAgentPreview(t *testing.T) {
 	m := NewModel(tport)
 	_ = m.Init()
 	showList(m)
+	// The cross-navi queue table prepends a navi column (NAVI-750); give it a
+	// wide terminal so the Output column is not pruned off the row.
+	resize(m, 120, 40)
 	if err := q.Enqueue(th("run1", 1)); err != nil {
 		t.Fatal(err)
 	}

@@ -473,10 +473,14 @@ type tuiModel struct {
 	enqueue   bool
 	stage     int
 	enqPrompt string
-	enqPrio   int
-	enqMin    int
-	status    string
-	lost      bool
+	// enqNavi is the navi the staged enqueue flow started on (NAVI-750): `n`
+	// on the queue table enqueues on the selected row's navi. Empty means the
+	// attached navi.
+	enqNavi string
+	enqPrio int
+	enqMin  int
+	status  string
+	lost    bool
 
 	// width and height are the terminal size, from tea.WindowSizeMsg
 	// (NAVI-588). NewModel seeds them with a standard terminal so a model
@@ -621,7 +625,7 @@ func (m *tuiModel) refreshList() {
 		return
 	}
 	objs = m.applyClientFilters(objs)
-	objs = sortRows(objs, m.sortBy, m.statusOf)
+	objs = m.globalOrder(objs)
 	m.list = view.ListOf(t, objs, next)
 	// The primary view's own resolution (NAVI-591): a type that declares a
 	// board or a graph renders as one, so the toolkit's grouping and edges are
@@ -673,7 +677,8 @@ func (m *tuiModel) applyFilterInput() {
 // are client-side). A row arriving mid-filter is evaluated here, so it is
 // subject to the active filter the same way a served page is.
 func (m *tuiModel) applyClientFilters(objs []object.Object) []object.Object {
-	if m.filter.priorityMin == 0 && m.filter.priorityMax == 0 && strings.TrimSpace(m.filter.text) == "" {
+	if m.filter.priorityMin == 0 && m.filter.priorityMax == 0 &&
+		strings.TrimSpace(m.filter.text) == "" && strings.TrimSpace(m.filter.navi) == "" {
 		return objs
 	}
 	out := make([]object.Object, 0, len(objs))
@@ -682,6 +687,9 @@ func (m *tuiModel) applyClientFilters(objs []object.Object) []object.Object {
 			continue
 		}
 		if !m.filter.matchesText(stringField(o, "prompt")) {
+			continue
+		}
+		if !m.queueNaviFilterMatches(o.ID, m.filter.navi) {
 			continue
 		}
 		out = append(out, o)
@@ -1591,6 +1599,15 @@ func (m *tuiModel) key(k tea.KeyMsg) bool {
 		m.inputID = ""
 		m.stage = 0
 		m.input = m.input.Reset()
+		// `n` enqueues on the SELECTED ROW'S navi (UX doc §4): the row under
+		// the cursor names the navi, falling back to the attached one when the
+		// table is empty.
+		m.enqNavi = m.naviName()
+		if len(m.list.Rows) > 0 && m.sel >= 0 && m.sel < len(m.list.Rows) {
+			if n := m.naviName(); n != "" {
+				m.enqNavi = m.queueNaviOf(m.list.Rows[m.sel].ID)
+			}
+		}
 		m.mode = ModeInput
 	case matchesAny(k, m.keys.Attach) && m.mode == ModeList && len(m.list.Rows) > 0:
 		m.enqueue = false
@@ -2247,7 +2264,11 @@ func (m *tuiModel) enqueueStep() {
 			if !notBefore.IsZero() {
 				deferNote = " (deferred)"
 			}
-			m.status = fmt.Sprintf("enqueued at p%d%s", m.enqPrio, deferNote)
+			on := ""
+			if m.enqNavi != "" {
+				on = " on " + m.enqNavi
+			}
+			m.status = fmt.Sprintf("enqueued%s at p%d%s", on, m.enqPrio, deferNote)
 		}
 		finish()
 	}
@@ -2994,6 +3015,9 @@ func (m *tuiModel) enqueuePrompt() string {
 	case 2:
 		return "defer ›"
 	}
+	if m.enqNavi != "" {
+		return "new on " + m.enqNavi + " ›"
+	}
 	return "new ›"
 }
 
@@ -3064,7 +3088,7 @@ func (m *tuiModel) bodyList(f frame) []string {
 	// what emptied the page.
 	if m.filtering {
 		out = append(out, " "+m.theme.Title("/")+" "+m.filterInput+m.theme.Subtle("_"))
-		out = append(out, " "+m.theme.Subtle("status: model: priority: text: — enter apply · esc cancel"))
+		out = append(out, " "+m.theme.Subtle("status: model: priority: navi: text: — enter apply · esc cancel"))
 	}
 	if len(m.list.Rows) == 0 {
 		if m.filter.active() {
@@ -3282,6 +3306,11 @@ func (g grid) row(th theme, m *tuiModel, i int, row view.Row) []string {
 		if c.column.Field == outputField {
 			raw = truncate(sanitizeLine(m.outputCell(row.ID)), c.width, "…")
 		}
+		// The navi column reads the transport's answer (which navi this row
+		// came from), not a declared field — a thought does not carry it.
+		if c.column.Field == naviField {
+			raw = truncate(sanitizeLine(m.naviCell(row.ID)), c.width, "…")
+		}
 		cell := alignCell(raw, c.width, c.align)
 		// Status is an enum: colour it so the eye finds a row's state without
 		// reading every word. The text is identical either way.
@@ -3411,6 +3440,12 @@ func (m *tuiModel) columnLayout(frameWidth int) []laidOutColumn {
 		return nil
 	}
 
+	// The cross-navi table's navi column is prepended (NAVI-750; UX doc §4):
+	// like the output column its cells come from the transport, not the page,
+	// so the prune cannot judge it either. It leads the row so a reader sees
+	// which navi a row came from first.
+	cols = m.withNaviColumn(cols)
+
 	// The flags gutter (checkpoint / verification markers) is part of every
 	// row, so its room is reserved before the columns are sized — otherwise
 	// the markers are the first thing squeezed off the edge, and a flag that
@@ -3447,9 +3482,18 @@ func (m *tuiModel) columnLayout(frameWidth int) []laidOutColumn {
 	// the output column when it is present — but never more than what is
 	// actually there (a one-column descriptor + Output leaves two columns and
 	// must not loop forever looking for a third).
+	// The floor is the columns that may NEVER be pruned: identity + text,
+	// plus the navi column when the cross-navi table prepended it, plus the
+	// output column when it is present — but never more than what is actually
+	// there.
 	floor := 2
+	for _, c := range keep {
+		if c.Field == naviField {
+			floor++
+		}
+	}
 	if len(keep) > 0 && keep[len(keep)-1].Field == outputField {
-		floor = 3
+		floor++
 	}
 	if floor > len(keep) {
 		floor = len(keep)
@@ -3480,6 +3524,21 @@ func (m *tuiModel) columnLayout(frameWidth int) []laidOutColumn {
 	textIdx := -1
 	for i, c := range cols {
 		w := naturalColumnWidth(c)
+		if c.Field == naviField {
+			// The navi column sizes to the navi's name (and its stale mark),
+			// capped, rather than to the generic floor: a short name must not
+			// steal the prompt's width, a long one stays readable.
+			w = displayWidth(c.Label)
+			if nw := displayWidth(m.naviCell("")); nw > w {
+				w = nw
+			}
+			if w < minColumn {
+				w = minColumn
+			}
+			if w > maxColumn {
+				w = maxColumn
+			}
+		}
 		out[i] = laidOutColumn{column: c, width: w, align: alignFor(c.Kind)}
 		total += w
 		// The live-output column is KindText but must NOT absorb the slack
@@ -3745,10 +3804,17 @@ func (m *tuiModel) bodyInput(f frame) []string {
 	// reader's eye lands near the bottom edge where they are typing rather than
 	// on an empty region above it.
 	label := "prompt"
-	if m.inputID != "" {
+	switch {
+	case m.inputID != "":
 		label = "attach to " + sanitizeLine(m.inputID)
+	case m.enqueue:
+		// The staged enqueue flow names the stage (and the navi it is on,
+		// NAVI-750): `new on bastilli ›`, `priority ›`, `defer ›`.
+		label = m.enqueuePrompt()
 	}
-	label += " ›"
+	if !strings.HasSuffix(label, "›") {
+		label += " ›"
+	}
 
 	innerW := f.innerWidth() - 2
 	if innerW < 1 {
