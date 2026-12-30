@@ -52,6 +52,7 @@ func TestBlockDiagramOfAMultiLevelChain(t *testing.T) {
 	m.setBadge("t1212", func(b *badge) { b.status = "pending" })
 	m.refreshList()
 	resize(m, 160, 40)
+	m.openNavipageForTest("navi")
 
 	view := m.View()
 	// Boxes, not an indented list.
@@ -172,6 +173,7 @@ func TestBlockDiagramDrawsAMerge(t *testing.T) {
 	m.setBadge("t1111", func(b *badge) { b.status = "pending" })
 	m.refreshList()
 	resize(m, 120, 30)
+	m.openNavipageForTest("navi")
 
 	// The merge is drawn in the gutter immediately left of its box: a bar with
 	// two joins and one arrow.
@@ -215,6 +217,7 @@ func TestSingleThoughtIsStillABox(t *testing.T) {
 	drain(m)
 	m.refreshList()
 	resize(m, 100, 20)
+	m.openNavipageForTest("navi")
 
 	view := m.View()
 	if !strings.Contains(view, "┌") || !strings.Contains(view, "│") {
@@ -223,8 +226,8 @@ func TestSingleThoughtIsStillABox(t *testing.T) {
 	if strings.Contains(view, "queue ·") {
 		t.Errorf("a lone running thought fell back to the queue list:\n%s", view)
 	}
-	if !strings.Contains(m.homeSummary(), "1 chain") {
-		t.Errorf("home summary = %q, want it to report one chain", m.homeSummary())
+	if !strings.Contains(m.naviPageSummary(), "1 chain") {
+		t.Errorf("navi page summary = %q, want it to report one chain", m.naviPageSummary())
 	}
 }
 
@@ -258,6 +261,7 @@ func TestQueuedWorkOutsideTheRunningChainAppears(t *testing.T) {
 	m.setBadge("t3", func(b *badge) { b.status = "pending" })
 	m.refreshList()
 	resize(m, 120, 30)
+	m.openNavipageForTest("navi")
 
 	grid := m.gridFor()
 	if grid == nil {
@@ -271,8 +275,8 @@ func TestQueuedWorkOutsideTheRunningChainAppears(t *testing.T) {
 	if !strings.Contains(view, "weather") {
 		t.Errorf("the queued thought is missing from home:\n%s", view)
 	}
-	if got := m.homeSummary(); !strings.Contains(got, "2 chains") {
-		t.Errorf("home summary = %q, want 2 chains", got)
+	if got := m.naviPageSummary(); !strings.Contains(got, "2 chains") {
+		t.Errorf("navi page summary = %q, want 2 chains", got)
 	}
 }
 
@@ -319,6 +323,7 @@ func TestHomeRowsAreAsTallAsTheirTiles(t *testing.T) {
 	m.setBadge("t2", func(b *badge) { b.status = "running" })
 	m.refreshList()
 	resize(m, 120, 40)
+	m.openNavipageForTest("navi")
 
 	lines := strings.Split(m.View(), "\n")
 	// Find the last row holding a box bottom, and require that the content is
@@ -367,6 +372,7 @@ func TestHomeOrdersTilesByUrgency(t *testing.T) {
 	m.setBadge("t3", func(b *badge) { b.status = "pending" })
 	m.refreshList()
 	resize(m, 120, 30)
+	m.openNavipageForTest("navi")
 
 	grid := m.gridFor()
 	if grid == nil {
@@ -501,6 +507,7 @@ func TestBoxesShowTheirPriority(t *testing.T) {
 	m.setBadge("child", func(b *badge) { b.status = "blocked" })
 	m.refreshList()
 	resize(m, 140, 20)
+	m.openNavipageForTest("navi")
 
 	view := m.View()
 	for _, want := range []string{"p4", "p1"} {

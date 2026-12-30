@@ -355,8 +355,10 @@ func (m *tuiModel) keyMapFor() help.KeyMap {
 		// field, so the footer advertises what works there (NAVI-661 moved
 		// this off home, which is a chain grid now).
 		return conversationKeys{km: m.keys, focused: m.inputFocused}
-	case ModeHome:
-		// Home is a grid with no text field: its cursor moves and opens.
+	case ModeHome, ModeNaviPage:
+		// Home is the fleet grid with no text field: its cursor walks the
+		// navi boxes and `enter` opens a box's navi page. The pushed page
+		// has the same shape (walk nodes, open), no typing.
 		return chainKeys{m.keys}
 	case ModeSettings:
 		return settingsKeys{m.keys}

@@ -133,7 +133,7 @@ func TestHomeGridScrollsToTheSelectedTile(t *testing.T) {
 	drain(m)
 	resize(m, 100, 20)
 	m.refreshList()
-	m.mode = ModeHome
+	m.openNavipageForTest("navi")
 
 	grid := m.gridFor()
 	if grid == nil {

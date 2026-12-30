@@ -52,6 +52,13 @@ func (m *tuiModel) activeTab() int {
 		return tabChats
 	case ModeSettings:
 		return tabSettings
+	case ModeNaviPage:
+		// A pushed navi page keeps the tab it was entered from (home or
+		// navis); unknown origin falls back to home.
+		if m.tabFrom >= 0 {
+			return m.tabFrom
+		}
+		return tabHome
 	case ModeDetail, ModeInput:
 		// A pushed screen keeps the tab it came from. `tabFrom` is set on
 		// open; the queue is the honest default when it is unknown, because

@@ -3,6 +3,7 @@ package tui
 import (
 	"os"
 	"strings"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 )
@@ -33,16 +34,32 @@ type PeerRow struct {
 	Favourite bool
 	// Stale marks cached last-known stats (the peer is unreachable).
 	Stale bool
+	// LastSeen is when the hub last heard from the peer, so a stale row can
+	// show its age (`down · last seen 4m`) rather than a blank that looks like
+	// zero. Zero when unknown.
+	LastSeen time.Time
 }
 
 // SetPeers installs the fleet directory the navis tab renders and the callback
 // that refreshes it (the hub's PeerManager.Refresh, typically). It is how the
 // hub feeds the TUI without portal/tui importing hub (the transport stays the
 // portal seam; the peer list is hub-owned data the caller supplies).
+//
+// A favourite toggle (`f` on the navis tab, UX doc §2) is persisted by the
+// caller through SetFavouriteToggle when one is installed; without one the
+// pin is local to this process.
 func (m *tuiModel) SetPeers(peers func() []PeerRow, refresh func()) {
 	m.peersFn = peers
 	m.peersRefresh = refresh
 	m.loadPeers()
+}
+
+// SetFavouriteToggle installs the callback a navis-tab `f` uses to persist a
+// pin (the hub's Settings.ToggleFavourite + SaveSettings) and to tell the
+// caller the new state. The callback returns the new pinned state. Without
+// one, `f` toggles only this process's row.
+func (m *tuiModel) SetFavouriteToggle(toggle func(name string) bool) {
+	m.favouriteToggle = toggle
 }
 
 // loadPeers pulls the current fleet rows from the supplied callback when the
@@ -181,7 +198,11 @@ func (m *tuiModel) navisKey(k tea.KeyMsg) bool {
 	case "f":
 		if m.navisSel >= 0 && m.navisSel < len(m.peers) {
 			p := &m.peers[m.navisSel]
-			p.Favourite = !p.Favourite
+			if m.favouriteToggle != nil {
+				p.Favourite = m.favouriteToggle(p.Name)
+			} else {
+				p.Favourite = !p.Favourite
+			}
 			m.status = "favourite " + p.Name
 			if p.Favourite {
 				m.status = "starred " + p.Name

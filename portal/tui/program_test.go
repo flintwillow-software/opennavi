@@ -133,34 +133,55 @@ func TestProgramSwitchesTabs(t *testing.T) {
 		t.Errorf("`5` did not draw the settings tab; got:\n%s", out)
 	}
 
-	// 1 returns home, which draws the chain grid as a block diagram: boxes,
-	// not the word "chains" (which was a mislabelled node count).
+	// 1 returns home, which is the fleet grid (NAVI-747): with no favourites
+	// set on this test's model it draws the empty state pointing at the navis
+	// tab, not a blank screen.
 	key1 := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}}
 	out1 := drawUntil(t, tm, &key1)
-	if !strings.Contains(out1, "┌") || !strings.Contains(out1, "▶") {
-		t.Errorf("`1` did not draw the chain grid; got:\n%s", out1)
+	if !strings.Contains(out1, "no favourites") {
+		t.Errorf("`1` did not draw the home tab; got:\n%s", out1)
 	}
 
 	tm.Send(tea.Quit())
 }
 
-// TestProgramHomeGridThenCurrent: the cursor walks the grid and enter opens the
-// selected thought on `current`, with its steer box (the thought is running).
+// TestProgramHomeGridThenCurrent: on the home fleet grid, `enter` on a
+// favourite pushes the navi page (NAVI-748), which keeps the home tab marked;
+// the chain grid and its cursor live there now.
 func TestProgramHomeGridThenCurrent(t *testing.T) {
-	tm, _ := newTestProgram(t, 120, 40)
+	tm, m := newFleetProgram(t, 120, 40)
 
 	_ = drawUntil(t, tm, nil) // settle the opening frame
 
-	down := tea.KeyMsg{Type: tea.KeyDown}
-	_ = drawUntil(t, tm, &down)
 	enter := tea.KeyMsg{Type: tea.KeyEnter}
 	out := drawUntil(t, tm, &enter)
-	// `current` names the tab and offers the steer box for the running thought.
-	if !strings.Contains(out, "steer") {
-		t.Errorf("enter did not open current with a steer box; got:\n%s", out)
+	if m.mode != ModeNaviPage {
+		t.Errorf("enter on a home box opened mode %q, want navipage", m.mode)
+	}
+	// The pushed page is the chain-grid stub (NAVI-748 fills it in): with this
+	// fixture's queue empty it says so rather than drawing a blank frame.
+	if !strings.Contains(out, "queue empty") {
+		t.Errorf("enter did not draw the navi page stub; got:\n%s", out)
 	}
 
 	tm.Send(tea.Quit())
+}
+
+// newFleetProgram is newTestProgram with one favourite navi installed BEFORE
+// the program is constructed (teatest copies the model by value, so mutating
+// it afterwards does not reach the program's copy).
+func newFleetProgram(t *testing.T, w, h int) (*teatest.TestModel, *tuiModel) {
+	t.Helper()
+	q := newQueue(t)
+	tport, _ := newInProcess(t, q)
+	m := NewModel(tport)
+	m.theme = newThemeFor(false)
+	m.SetPeers(func() []PeerRow {
+		return []PeerRow{{Name: "bastilli", Kind: "navi", Via: "local", Status: "busy", Favourite: true}}
+	}, nil)
+	tm := teatest.NewTestModel(t, m, teatest.WithInitialTermSize(w, h))
+	time.Sleep(700 * time.Millisecond)
+	return tm, m
 }
 
 // TestProgramNarrowTerminalDoesNotOverflow: below the form-factor floor the
