@@ -1,0 +1,20 @@
+ home [1] │ navis [2] │ chats [3] │ queue [4] │ settings [5]
+ ────────────────────────────────────────────────────────── 
+                                                            
+ navis                                                      
+                                                            
+    peer           kind   status       queue      memory me…
+ ────────────────────────────────────────────────────────   
+  ▸★ bastilli       navi   busy         2/3        41%  …   
+     keeper         navi   idle         0/0        12%  …   
+     home-relay     relay  idle         team/alpha —    …   
+                                                            
+                                                            
+                                                            
+                                                            
+                                                            
+                                                            
+                                                            
+                                                            
+ ────────────────────────────────────────────────────────── 
+                                         ? to view keybinds 

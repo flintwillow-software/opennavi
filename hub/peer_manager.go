@@ -64,6 +64,9 @@ type PeerState struct {
 	Via string
 	// Endpoint is the peer's url.
 	Endpoint string
+	// Scopes are a relay's declared query scopes (UX doc §2: a relay row shows
+	// its scope instead of queue/memory). Empty for a navi.
+	Scopes []string
 	// Status is the honest word for the connection/health state.
 	Status Status
 	// NameFromSurface is the navi's own name from its surface (navi_config),
@@ -129,6 +132,7 @@ func NewPeerManager(peers []Peer, settings *Settings, stateDir string) *PeerMana
 			Kind:     p.Kind,
 			Via:      "local",
 			Endpoint: p.URL,
+			Scopes:   append([]string(nil), p.Scopes...),
 			Status:   StatusUnreachable,
 		}
 	}
@@ -475,12 +479,16 @@ func (m *PeerManager) PeerRows(favourites func(name string) bool) []tui.PeerRow 
 			Stale:    st.Stale,
 			LastSeen: st.LastSeen,
 		}
+		if st.Kind == KindRelay {
+			row.Scopes = formatScopes(st.Scopes)
+		}
 		if favourites != nil {
 			row.Favourite = favourites(st.Name)
 		}
 		if st.Kind != KindRelay {
 			if st.Queue != nil {
 				row.Queue = formatQueueStats(st.Queue)
+				row.QueueShort = formatQueueShort(st.Queue)
 			}
 			if st.Memory != nil && st.Memory.HasMemory {
 				row.Memory = itoaPct(st.Memory.Percent)
@@ -510,6 +518,25 @@ func formatQueueStats(q *QueueStats) string {
 		return "0/0"
 	}
 	return strings.Join(parts, " · ")
+}
+
+// formatScopes renders a relay's declared query scopes for the navis table:
+// `team/alpha, team/beta`, or `*` when the entry asks for everything it may
+// see (an omitted list means `*`, UX doc §2).
+func formatScopes(scopes []string) string {
+	if len(scopes) == 0 {
+		return "*"
+	}
+	return strings.Join(scopes, ", ")
+}
+
+// formatQueueShort renders the compact `running/pending/awaiting` form the
+// navis table shows (`2/3`, or `0/0`), the UX doc §2 queue column.
+func formatQueueShort(q *QueueStats) string {
+	if q.Awaiting > 0 {
+		return fmt.Sprintf("%d/%d/%d", q.Running, q.Pending, q.Awaiting)
+	}
+	return fmt.Sprintf("%d/%d", q.Running, q.Pending)
 }
 
 // itoaPct renders a percentage for the memory column.

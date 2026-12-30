@@ -158,10 +158,12 @@ func TestProgramHomeGridThenCurrent(t *testing.T) {
 	if m.mode != ModeNaviPage {
 		t.Errorf("enter on a home box opened mode %q, want navipage", m.mode)
 	}
-	// The pushed page is the chain-grid stub (NAVI-748 fills it in): with this
-	// fixture's queue empty it says so rather than drawing a blank frame.
-	if !strings.Contains(out, "queue empty") {
-		t.Errorf("enter did not draw the navi page stub; got:\n%s", out)
+	// The pushed page carries the four regions (UX doc §2a): the DAG, the
+	// running thought, the queue and the config.
+	for _, want := range []string{"dag", "running", "queue", "config"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("enter did not draw the navi page region %q; got:\n%s", want, out)
+		}
 	}
 
 	tm.Send(tea.Quit())

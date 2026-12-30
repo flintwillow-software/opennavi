@@ -1,0 +1,24 @@
+ home [1] │ navis [2] │ chats [3] │ queue [4] │ settings [5]                    
+ ────────────────────────────────────────────────────────────────────────────── 
+                                                                                
+ navis                                                                          
+                                                                                
+    peer           kind   status       queue      memory mem    via  endpoint   
+ ────────────────────────────────────────────────────────────────────────────   
+  ▸★ bastilli       navi   busy         2/3        41%    1.2k   local  http…   
+     keeper         navi   idle         0/0        12%    380    relay:home …   
+     home-relay     relay  idle         team/alpha —      —      local  rela…   
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+ ────────────────────────────────────────────────────────────────────────────── 
+                                                             ? to view keybinds 

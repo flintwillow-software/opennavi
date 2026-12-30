@@ -104,6 +104,9 @@ func (m *tuiModel) goTab(i int) {
 	m.filtering = false
 	m.detail = nil
 	m.tabFrom = -1
+	// Leaving the navi page drops its steer target; the page re-derives it on
+	// its next draw.
+	m.naviSteerID = ""
 
 	switch i {
 	case tabHome:
