@@ -42,6 +42,14 @@ import (
 // TrustSources.ResolveExternal walks the same ordered set for a link the way
 // Resolve walks it for a reference. The link is identity data and never a
 // permission (decision 2); resolving one says who acted and grants nothing.
+//
+// Decision 9 unifies OIDC with the same vocabulary: a verified token names an
+// ACCOUNT — `oidc:<issuer>` and the token's subject — and the principal is the
+// one the directory links it to, so VerifyToken consults the link index rather
+// than minting a reference from the token's claims. An OIDC login is then one
+// more link on a `user:<name>` principal, in the same vocabulary as a Discord
+// or GitHub account, and the principal's reference does not move when the IdP
+// or its subject claim changes.
 
 // Trust-source errors. Callers test with errors.Is.
 var (
@@ -180,6 +188,18 @@ func (ts *TrustSources) VerifyToken(ctx context.Context, token string, now time.
 	return nil, fmt.Errorf("%w: no OIDC trust source is declared", ErrUnauthenticated)
 }
 
+// LinkResolver is the narrow half of LinkSource that answers a link and nothing
+// else: the ability to resolve a declared (provider, subject) to the principal
+// it names. A source that must CONSULT the link index holds this — an OIDC
+// identity provider wired with the trust directory (ADR 0068 decision 9) — so
+// it is handed the one question it asks rather than the rest of a trust source
+// it has no use for.
+type LinkResolver interface {
+	// ResolveExternal returns the principal the declared (provider, subject)
+	// link names, or an ErrUnknownPrincipal refusal when no link matches.
+	ResolveExternal(ctx context.Context, provider, subject string, now time.Time) (*Principal, error)
+}
+
 // LinkSource is a trust source that can also resolve an EXTERNAL identity
 // link: a connector hands up the evidence it observed — the namespace of the
 // provider the event arrived from, and the STABLE subject of an account there
@@ -195,9 +215,10 @@ func (ts *TrustSources) VerifyToken(ctx context.Context, token string, now time.
 // refusal, and the ledger entry.
 type LinkSource interface {
 	TrustSource
-	// ResolveExternal returns the principal the declared (provider, subject)
-	// link names, or an ErrUnknownPrincipal refusal when no link matches.
-	ResolveExternal(ctx context.Context, provider, subject string, now time.Time) (*Principal, error)
+	// LinkResolver is the resolving half: ResolveExternal returns the principal
+	// the declared (provider, subject) link names, or an ErrUnknownPrincipal
+	// refusal when no link matches.
+	LinkResolver
 }
 
 // TrustSchemeLink is the TrustEvent.Scheme value for a decision made by
@@ -222,7 +243,11 @@ const TrustSchemeLink = "link"
 // and for the same reason: the link carries the principal's claims and groups,
 // and the authorization that follows needs them. The window is ResolvedCacheTTL
 // and no longer — a link resolution is a store read whose revocation must not
-// be masked by the cache for longer than a credential's is.
+// be masked by the cache for longer than a credential's is. Composed with the
+// store's own reload window (ADR 0060 decision 8) that bounds a link REMOVED
+// from the document: the removal lands within the reload TTL, and this cache
+// serves the stale answer for at most ResolvedCacheTTL past it and never
+// longer, because the remembered entry expires against the caller's now.
 //
 // Every decision is recorded in the trust ledger (ADR 0021 decision 12): the
 // principal and the link on a hit, the link and the reason on a refusal, and
@@ -431,12 +456,26 @@ type OIDCConfig struct {
 	// JWKSURL overrides the key-set endpoint. Empty derives it from Issuer's
 	// `/.well-known/openid-configuration`.
 	JWKSURL string
-	// SubjectClaim names the claim that supplies the principal name. Default
-	// "sub".
+	// SubjectClaim names the claim that supplies the token's SUBJECT — the
+	// stable account identifier this provider's links are spelled with and,
+	// when no link directory is declared, the principal's name. Default "sub",
+	// which an account's owner cannot change (ADR 0068 decision 1).
 	SubjectClaim string
-	// PrincipalKind is the kind of the resolved principal. Default KindUser:
-	// a human authenticates through an OIDC session (ADR 0021 decision 8).
+	// PrincipalKind is the kind of the principal when the token MINTS one,
+	// which it does only with no link directory declared. Default KindUser: a
+	// human authenticates through an OIDC session (ADR 0021 decision 8). A
+	// linked principal's kind is the one the directory's reference carries.
 	PrincipalKind principal.Kind
+	// Links is the trust directory this provider resolves a token's subject
+	// through (ADR 0068 decision 9, option (b)): the principal is the
+	// `user:<name>` whose links include `oidc:<issuer>` and the token's
+	// subject, so a verified token never mints a principal reference of its
+	// own. Nil declares no directory, and the source then behaves exactly as it
+	// did before links existed — the same opt-in shape as decision 4. Wire it
+	// to the DIRECTORY (the trust store), never to the set of trust sources
+	// this provider is itself part of: the set would ask the source, the source
+	// would forward, and the set would ask again.
+	Links LinkResolver
 	// ClockSkew absorbs clock difference on exp/nbf. Default
 	// DefaultOIDCClockSkew.
 	ClockSkew time.Duration
@@ -451,15 +490,20 @@ type OIDCConfig struct {
 }
 
 // OIDC is an OIDC identity-provider trust source: it verifies a bearer token
-// against the provider's published keys and derives a principal from the
-// token's claims (ADR 0021 decisions 7-8). Only identity and claims come from
-// the provider — never policy.
+// against the provider's published keys and resolves the principal the token
+// authenticates (ADR 0021 decisions 7-8). With a link directory wired
+// (ADR 0068 decision 9) that principal is the one the directory links the
+// token's issuer-and-subject to, and the token's claims ride along; with none,
+// the principal is minted from the token's subject claim, as it was before
+// links existed. Only identity and claims come from the provider — never
+// policy.
 type OIDC struct {
 	issuer       string
 	audience     string
 	jwksURL      string
 	subjectClaim string
 	kind         principal.Kind
+	links        LinkResolver
 	skew         time.Duration
 	cacheTTL     time.Duration
 	client       *http.Client
@@ -487,6 +531,7 @@ func NewOIDC(cfg OIDCConfig) (*OIDC, error) {
 		jwksURL:      strings.TrimSpace(cfg.JWKSURL),
 		subjectClaim: strings.TrimSpace(cfg.SubjectClaim),
 		kind:         cfg.PrincipalKind,
+		links:        cfg.Links,
 		skew:         cfg.ClockSkew,
 		cacheTTL:     cfg.JWKSCacheTTL,
 		client:       cfg.HTTPClient,
@@ -518,6 +563,32 @@ func NewOIDC(cfg OIDCConfig) (*OIDC, error) {
 // credential, and VerifyToken is the entry point.
 func (o *OIDC) Resolve(principal.Ref) (*Principal, error) {
 	return nil, fmt.Errorf("%w: an OIDC principal is resolved from a token, not a reference", ErrUnknownPrincipal)
+}
+
+// OIDCProviderPrefix names the provider namespace an OIDC account's link lives
+// in: it is followed by the issuer, so a link is spelled `oidc:<issuer>` and
+// the token's subject (ADR 0068 decisions 1 and 9). The issuer is the
+// namespace because it is what identifies the instance — a self-hosted
+// identity provider and a hosted one do not share links (decision 1; open
+// question 2's "by issuer" naming for a self-hosted or federated instance).
+const OIDCProviderPrefix = "oidc:"
+
+// linkProvider is this source's link namespace: the prefix and its own issuer.
+func (o *OIDC) linkProvider() string { return OIDCProviderPrefix + o.issuer }
+
+// ResolveExternal implements LinkResolver (ADR 0068 decision 9): the source
+// answers a link for the ONE provider namespace it is the identity provider
+// for — `oidc:<issuer>` — and answers it from the directory it was wired with,
+// never by minting a reference from a claim. A query naming another provider,
+// or one asked of a source declared with no directory, is ErrUnknownPrincipal:
+// this source knows no links of its own and says so rather than guessing.
+func (o *OIDC) ResolveExternal(ctx context.Context, provider, subject string, now time.Time) (*Principal, error) {
+	provider = strings.TrimSpace(provider)
+	subject = strings.TrimSpace(subject)
+	if o.links == nil || provider != o.linkProvider() {
+		return nil, fmt.Errorf("%w: %s", ErrUnknownPrincipal, trustIdentityKey{provider: provider, subject: subject})
+	}
+	return o.links.ResolveExternal(ctx, provider, subject, now)
 }
 
 // VerifyToken verifies a bearer token and returns the principal it
@@ -554,11 +625,28 @@ func (o *OIDC) VerifyToken(ctx context.Context, token string, now time.Time) (*P
 	if err := o.checkClaims(claims, now); err != nil {
 		return nil, err
 	}
-	name := strings.TrimSpace(stringClaim(claims, o.subjectClaim))
-	if name == "" {
+	subject := strings.TrimSpace(stringClaim(claims, o.subjectClaim))
+	if subject == "" {
 		return nil, fmt.Errorf("%w: OIDC token has no %q claim", ErrUnauthenticated, o.subjectClaim)
 	}
-	ref, err := principal.New(o.kind, name)
+	// OIDC unification (ADR 0068 decision 9, option (b)): with a directory
+	// declared, the token names an ACCOUNT — this issuer and this subject — and
+	// the principal is the one the directory links it to, so the reference does
+	// not move when the IdP or its subject claim changes. The reference and the
+	// groups come from the directory (a link names a principal and its
+	// membership), the claims from the token (ADR 0021 decision 7: the identity
+	// provider supplies identity and claims), and no key: the token is this
+	// session's credential. A subject with no link resolves to NOTHING — fail
+	// closed, never a minted reference — so a token whose account nobody has
+	// linked is useless rather than mysterious.
+	if o.links != nil {
+		linked, err := o.links.ResolveExternal(ctx, o.linkProvider(), subject, now)
+		if err != nil {
+			return nil, fmt.Errorf("%w: OIDC subject %s is not a linked principal: %w", ErrUnauthenticated, o.linkProvider(), err)
+		}
+		return NewResolvedPrincipal(linked.Ref(), stringClaims(claims), linked.Groups())
+	}
+	ref, err := principal.New(o.kind, subject)
 	if err != nil {
 		return nil, fmt.Errorf("%w: OIDC subject: %w", ErrUnauthenticated, err)
 	}
@@ -1347,6 +1435,8 @@ var (
 	_ TrustSource          = (*FileTrustStore)(nil)
 	_ TrustSource          = (*OIDC)(nil)
 	_ BearerSource         = (*OIDC)(nil)
+	_ LinkResolver         = (*OIDC)(nil)
+	_ LinkSource           = (*OIDC)(nil)
 	_ LinkSource           = (*FileTrustStore)(nil)
 	_ portal.Authenticator = PortalAuthenticator{}
 )

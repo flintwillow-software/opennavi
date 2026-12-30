@@ -450,6 +450,53 @@ func TestFileTrustStoreLinkIndexFollowsTheDocument(t *testing.T) {
 	}
 }
 
+// TestFileTrustStoreLinkRemovalFollowsTheReloadTTL: a link removed from the
+// document stops resolving once the store re-reads it — the removal lands on
+// the store's ReloadTTL, exactly as a key revocation does — and the store's own
+// Now/ReloadTTL seam makes the window exact rather than slept through
+// (ADR 0068 decisions 1 and 7; ADR 0060 decision 8).
+func TestFileTrustStoreLinkRemovalFollowsTheReloadTTL(t *testing.T) {
+	now := time.Now().UTC()
+	path := filepath.Join(t.TempDir(), "trust.yaml")
+	write := func(withLink bool) {
+		t.Helper()
+		link := ""
+		if withLink {
+			link = "    identities:\n      - provider: discord\n        subject: \"123456789012345678\"\n"
+		}
+		if err := os.WriteFile(path, []byte("principals:\n  - ref: user:alice\n"+link), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(true)
+	store, err := NewFileTrustStore(FileTrustStoreConfig{
+		Path: path, ReloadTTL: time.Minute, Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewFileTrustStore: %v", err)
+	}
+	ctx := context.Background()
+	p, err := store.ResolveExternal(ctx, "discord", "123456789012345678", now)
+	if err != nil || p.Ref() != principal.MustParse("user:alice") {
+		t.Fatalf("declared link = %v, %v, want user:alice", p, err)
+	}
+
+	// The operator removes the link. Inside the reload window the loaded index
+	// still answers: the removal is bounded by the TTL, not immediate.
+	write(false)
+	if _, err := store.ResolveExternal(ctx, "discord", "123456789012345678", now.Add(30*time.Second)); err != nil {
+		t.Errorf("inside the reload window a removal was visible too soon: %v", err)
+	}
+	// Past the TTL the store re-reads and the link is gone.
+	if _, err := store.ResolveExternal(ctx, "discord", "123456789012345678", now.Add(time.Minute+time.Second)); !errors.Is(err, ErrUnknownPrincipal) {
+		t.Errorf("a removed link = %v, want ErrUnknownPrincipal after the reload TTL", err)
+	}
+	// The principal itself survives the link's removal.
+	if _, err := store.Resolve(principal.MustParse("user:alice")); err != nil {
+		t.Errorf("Resolve after the link was removed: %v", err)
+	}
+}
+
 // ── external identity links: the resolver seam (ADR 0068 decisions 3, 5, 6) ─
 
 // linkSource is a trust source that also resolves external links, recording
@@ -974,6 +1021,171 @@ func TestOIDCRequiresIssuerAndAudience(t *testing.T) {
 	}
 	if _, err := NewOIDC(OIDCConfig{Issuer: "https://idp.example.com"}); !errors.Is(err, ErrTrustSource) {
 		t.Errorf("missing audience = %v, want ErrTrustSource", err)
+	}
+}
+
+// oidcLinked builds an OIDC source whose verified tokens resolve through a
+// declared link directory (ADR 0068 decision 9).
+func oidcLinked(t *testing.T, p *idp, now time.Time, links LinkResolver) *OIDC {
+	t.Helper()
+	o, err := NewOIDC(OIDCConfig{
+		Issuer: p.srv.URL, Audience: "navi-client", Links: links,
+		Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewOIDC: %v", err)
+	}
+	return o
+}
+
+// oidcLinkStore writes a document whose principal `ref` links the OIDC account
+// this provider names with `subject`, and returns the store.
+func oidcLinkStore(t *testing.T, p *idp, ref, subject string) *FileTrustStore {
+	t.Helper()
+	return writeTrustStore(t, fmt.Sprintf(`
+principals:
+  - ref: %s
+    claims:
+      team: platform
+    groups:
+      - group:readers
+    identities:
+      - provider: "oidc:%s"
+        subject: %q
+`, ref, p.srv.URL, subject))
+}
+
+// TestOIDCLinkedTokenResolvesToTheLinkedPrincipal: with a link directory wired,
+// a verified token resolves to the principal the directory links its
+// issuer-and-subject to — NOT to a reference minted from the token's claims
+// (ADR 0068 decision 9, option (b)). The subject is deliberately opaque, so a
+// minted reference would be visibly a different principal.
+func TestOIDCLinkedTokenResolvesToTheLinkedPrincipal(t *testing.T) {
+	now := time.Now().UTC()
+	p := newIDP(t)
+	const subject = "auth0|abc123"
+	store := oidcLinkStore(t, p, "user:alice@example.com", subject)
+	o := oidcLinked(t, p, now, store)
+
+	claims := p.claims(t, now)
+	claims["sub"] = subject
+	got, err := o.VerifyToken(context.Background(), p.signRS256(t, claims), now)
+	if err != nil {
+		t.Fatalf("VerifyToken: %v", err)
+	}
+	if want := principal.MustParse("user:alice@example.com"); got.Ref() != want {
+		t.Errorf("Ref = %s, want the LINKED principal %s (a minted reference would be user:%s)", got.Ref(), want, subject)
+	}
+	// The token supplies the claims; the directory supplies the membership.
+	if got.Claims()["email"] != "alice@example.com" {
+		t.Errorf("claims = %v, want the token's claims", got.Claims())
+	}
+	if !got.InGroup(principal.MustParse("group:readers")) {
+		t.Errorf("groups = %v, want the directory's membership", got.Groups())
+	}
+	if len(got.Keys()) != 0 {
+		t.Errorf("Keys = %d, want none (a token is the credential)", len(got.Keys()))
+	}
+
+	// The link namespace is this source's own issuer, so the source answers it
+	// and refuses a link that is not its own.
+	if got, err := o.ResolveExternal(context.Background(), "oidc:"+p.srv.URL, subject, now); err != nil || got.Ref() != principal.MustParse("user:alice@example.com") {
+		t.Errorf("ResolveExternal through the source = %v, %v", got, err)
+	}
+	if _, err := o.ResolveExternal(context.Background(), "github", subject, now); !errors.Is(err, ErrUnknownPrincipal) {
+		t.Errorf("a foreign provider = %v, want ErrUnknownPrincipal", err)
+	}
+}
+
+// TestOIDCLinkedTokenWithoutALinkResolvesNothing: a verified token whose
+// account no link declares resolves to NOTHING — fail closed, never a minted
+// reference (ADR 0068 decisions 6 and 9) — and a subject linked on ANOTHER
+// provider is still unlinked, because the provider half is part of the key.
+func TestOIDCLinkedTokenWithoutALinkResolvesNothing(t *testing.T) {
+	now := time.Now().UTC()
+	p := newIDP(t)
+	ctx := context.Background()
+
+	// A directory that carries the principal but links no OIDC account.
+	noLink := writeTrustStore(t, `
+principals:
+  - ref: user:alice@example.com
+`)
+	o := oidcLinked(t, p, now, noLink)
+	if _, err := o.VerifyToken(ctx, p.signRS256(t, p.claims(t, now)), now); !errors.Is(err, ErrUnauthenticated) {
+		t.Errorf("an unlinked OIDC account = %v, want ErrUnauthenticated", err)
+	}
+
+	// A directory that links the subject on ANOTHER provider.
+	otherProvider := writeTrustStore(t, `
+principals:
+  - ref: user:alice@example.com
+    identities:
+      - provider: github
+        subject: alice
+`)
+	o = oidcLinked(t, p, now, otherProvider)
+	if _, err := o.VerifyToken(ctx, p.signRS256(t, p.claims(t, now)), now); !errors.Is(err, ErrUnauthenticated) {
+		t.Errorf("a subject linked on another provider = %v, want ErrUnauthenticated", err)
+	}
+
+	// A source declared with NO directory knows no links of its own and says
+	// so, rather than minting one from the claim...
+	unlinked := newOIDC(t, p, now)
+	if _, err := unlinked.ResolveExternal(ctx, "oidc:"+p.srv.URL, "alice", now); !errors.Is(err, ErrUnknownPrincipal) {
+		t.Errorf("a source with no directory = %v, want ErrUnknownPrincipal", err)
+	}
+	// ...and still mints a principal from the token's claim, exactly as it did
+	// before links existed (the opt-in shape of ADR 0068 decision 4).
+	if got, err := unlinked.VerifyToken(ctx, p.signRS256(t, p.claims(t, now)), now); err != nil || got.Ref() != principal.MustParse("user:alice") {
+		t.Errorf("an unlinked source = %v, %v, want the minted user:alice", got, err)
+	}
+}
+
+// TestTrustSourcesLinkCacheCannotMaskARemoval: the stage-2 link cache answers
+// inside ResolvedCacheTTL and no longer, so a link removed from the document
+// takes effect within the store's reload window plus at most that cache window
+// — the cache bounds the staleness, it never extends it indefinitely
+// (ADR 0068 decisions 1 and 6).
+func TestTrustSourcesLinkCacheCannotMaskARemoval(t *testing.T) {
+	now := time.Now().UTC()
+	path := filepath.Join(t.TempDir(), "trust.yaml")
+	write := func(withLink bool) {
+		t.Helper()
+		link := ""
+		if withLink {
+			link = "    identities:\n      - provider: discord\n        subject: \"123456789012345678\"\n"
+		}
+		if err := os.WriteFile(path, []byte("principals:\n  - ref: user:alice\n"+link), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(true)
+	store, err := NewFileTrustStore(FileTrustStoreConfig{
+		Path: path, ReloadTTL: 10 * time.Second, Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewFileTrustStore: %v", err)
+	}
+	ts, err := NewTrustSources(store)
+	if err != nil {
+		t.Fatalf("NewTrustSources: %v", err)
+	}
+	ctx := context.Background()
+	if _, err := ts.ResolveExternal(ctx, "discord", "123456789012345678", now); err != nil {
+		t.Fatalf("ResolveExternal: %v", err)
+	}
+
+	write(false)
+	// Inside the cache window the remembered principal still answers: the
+	// removal is masked, and only for this long.
+	if _, err := ts.ResolveExternal(ctx, "discord", "123456789012345678", now.Add(ResolvedCacheTTL-time.Second)); err != nil {
+		t.Errorf("inside the cache window = %v, want the remembered principal", err)
+	}
+	// Past the cache window the store is consulted afresh and re-reads, so the
+	// removal is visible: the cache cannot mask it beyond its TTL.
+	if _, err := ts.ResolveExternal(ctx, "discord", "123456789012345678", now.Add(ResolvedCacheTTL+time.Second)); !errors.Is(err, ErrUnknownPrincipal) {
+		t.Errorf("past the cache window a removed link = %v, want ErrUnknownPrincipal", err)
 	}
 }
 
