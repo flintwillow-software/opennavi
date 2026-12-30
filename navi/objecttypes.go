@@ -1,6 +1,7 @@
 package navi
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"sort"
@@ -12,6 +13,8 @@ import (
 	"github.com/flintwillow-software/opennavi/object"
 	"github.com/flintwillow-software/opennavi/principal"
 	"github.com/flintwillow-software/opennavi/thought"
+	"github.com/libp2p/go-libp2p/core/network"
+	"github.com/libp2p/go-libp2p/core/peer"
 )
 
 // Names of the navi's built-in object types (ADR 0017).
@@ -30,6 +33,13 @@ const (
 	// ADR 0042 decisions 2-3). It is read-only, and it exists only when the
 	// navi declares peers — a peerless navi has no roster to show.
 	TypePeer = "peer"
+	// TypePeerState is the LIVE peer transport state (NAVI-594, ADR 0031
+	// decisions 2, 5, 8, 9; ADR 0042 decision 5). It is a different aggregate
+	// from TypePeer: `peer` is the declared roster (a build-time fact), while
+	// peer_state projects what the P2P transport actually maintains at run
+	// time — who this navi has heard from, over which link, and when. It is
+	// read-only, and it exists only when the navi declares a peer transport.
+	TypePeerState = "peer_state"
 	// TypeNaviConfig is the navi's effective configuration as a read-only
 	// object (NAVI-705): the values this running navi actually serves with,
 	// so a portal (the TUI's settings page) can show them through the same
@@ -65,6 +75,14 @@ func (n *Navi) builtinTypes() []TypeRegistration {
 	// fail-closed).
 	if n.peerList.Len() > 0 {
 		regs = append(regs, TypeRegistration{Type: peerType(), Provider: peerProvider{n: n}})
+	}
+	// The live peer state is exposed only when the navi declares a peer
+	// TRANSPORT — a roster, relays, or a host. Declaring any of them is
+	// opting into a peer network (ADR 0031 decision 3), so the type's presence
+	// follows the same opt-in as the roster: a navi with no peer transport
+	// gets no peer_state type (fail closed), exactly like the roster.
+	if n.peerList.Len() > 0 || len(n.peerRelays) > 0 || strings.TrimSpace(n.peerHostAddr) != "" {
+		regs = append(regs, TypeRegistration{Type: peerStateType(), Provider: peerStateProvider{n: n}})
 	}
 	return regs
 }
@@ -669,6 +687,191 @@ func peerObject(peer *Peer) object.Object {
 			"scopes": peer.Scopes(),
 		},
 	}
+}
+
+// ── peer_state ──────────────────────────────────────────────────────────
+
+// peerStateType is the LIVE peer transport state as a read-only type
+// (NAVI-594). Where `peer` is the declared roster — a build-time fact that
+// carries no key and grants nothing (ADR 0042 decisions 2-3) — this type
+// projects what the P2P transport has actually learned: the peer's libp2p
+// PeerID (the identity binding of ADR 0031 decision 2), its Ed25519 principal
+// key when the trust store pins one, its declared tier (decision 5), when it
+// was last heard from (decision 9) and when a message last passed in either
+// direction (decision 8, the store-and-forward mailbox).
+//
+// Every field is ReadOnly: presence is something the transport maintains, not
+// working state a portal may edit, so the type declares no actions. Showing a
+// learned peer grants nothing (ADR 0042 decision 5 — being listed is not
+// permission and permission is not reachability); it only makes NAVI-595's
+// "no peers reachable" state expressible.
+func peerStateType() object.Type {
+	return object.Type{
+		Name:  TypePeerState,
+		Label: "Peer state",
+		ID:    "ref",
+		Fields: []object.Field{
+			{Name: "ref", Label: "Reference", Kind: object.KindString, Section: "identity", ReadOnly: true},
+			{Name: "name", Label: "Name", Kind: object.KindString, Section: "identity", ReadOnly: true},
+			// The PeerID and the principal key are the identity binding of
+			// ADR 0031 decision 2: the PeerID derives from the Ed25519 key, so
+			// both are facts about the SAME identity, one in derived form.
+			{Name: "peer_id", Label: "Peer ID", Kind: object.KindString, Section: "identity", ReadOnly: true},
+			{Name: "principal", Label: "Principal key", Kind: object.KindString, Section: "identity", ReadOnly: true},
+			{Name: "tier", Label: "Tier", Kind: object.KindInt, Section: "reachability", ReadOnly: true},
+			{Name: "link", Label: "Link", Kind: object.KindEnum, Section: "reachability",
+				Enum: []string{peerLinkConnected, peerLinkRelayed, peerLinkOffline}, ReadOnly: true},
+			{Name: "addrs", Label: "Addresses", Kind: object.KindList, ItemKind: object.KindString,
+				Section: "reachability", ReadOnly: true},
+			// A TIME kind, so a portal can tick the age rather than render a
+			// frozen string (NAVI-594; ADR 0031 decision 9).
+			{Name: "last_seen", Label: "Last seen", Kind: object.KindTime, Section: "presence", ReadOnly: true},
+			{Name: "last_message_at", Label: "Last message", Kind: object.KindTime, Section: "mailbox", ReadOnly: true},
+		},
+		Views: []object.View{
+			{Kind: object.ViewList, Name: "peer-state", Label: "Peer state",
+				Columns: []string{"name", "link", "tier", "last_seen"}},
+			{Kind: object.ViewDetail, Label: "Peer state"},
+		},
+	}
+}
+
+// The declared link states (NAVI-594). They are DERIVED live from the
+// transport, never stored: a peer with a known PeerID that the host is
+// connected to is "connected", or "relayed" when the connection rides a
+// circuit relay; otherwise it is "known-but-offline".
+const (
+	peerLinkConnected = "connected"
+	peerLinkRelayed   = "relayed"
+	peerLinkOffline   = "known-but-offline"
+)
+
+// peerStateProvider serves the live peer state from the running transport —
+// the peer link's learned facts and the host's connection state. RAM is the
+// source of truth, so a navi with no datastore still serves it, and a navi
+// that is assembled but not served reports every declared peer as
+// known-but-offline with zero times (the transport has learned nothing yet).
+// It is read-only.
+type peerStateProvider struct{ n *Navi }
+
+func (p peerStateProvider) List(q object.Query) ([]object.Object, string, error) {
+	objs := p.rows()
+	objs = filterObjects(objs, q.Filter)
+	start, end := pageWindow(len(objs), q)
+	return objs[start:end], nextCursor(end, len(objs)), nil
+}
+
+func (p peerStateProvider) Get(id string) (object.Object, error) {
+	for _, o := range p.rows() {
+		if o.ID == id {
+			return o, nil
+		}
+	}
+	return object.Object{}, object.ErrNotFound
+}
+
+func (p peerStateProvider) Detail(string, string, object.Query) ([]object.Object, string, error) {
+	return nil, "", object.ErrUnknownDetail
+}
+
+// rows projects every peer this navi knows about: the union of the declared
+// roster and the peers the transport has learned. A learned-but-undeclared
+// peer appears because discovery can teach a pinned navi's facts without a
+// declaration — and showing it grants nothing (ADR 0042 decision 5). The rows
+// are sorted by reference so the page is deterministic.
+func (p peerStateProvider) rows() []object.Object {
+	if p.n == nil {
+		return nil
+	}
+	states := map[string]peerState{}
+	if l := p.n.runningPeerLink(); l != nil {
+		states = l.PeerStates()
+	}
+	host := p.n.runningPeerHost()
+
+	// The union: declared roster first (it supplies name and tier), then any
+	// learned peer the roster does not name.
+	refs := make([]string, 0, len(states)+p.n.peerList.Len())
+	names := map[string]string{}
+	tiers := map[string]int{}
+	for _, peer := range p.n.Peers() {
+		ref := peer.Ref().String()
+		if _, dup := names[ref]; dup {
+			continue
+		}
+		names[ref] = peer.Name()
+		tiers[ref] = peer.Tier()
+		refs = append(refs, ref)
+	}
+	for ref := range states {
+		if _, known := names[ref]; known {
+			continue
+		}
+		names[ref] = refName(ref)
+		refs = append(refs, ref)
+	}
+	sort.Strings(refs)
+
+	objs := make([]object.Object, 0, len(refs))
+	for _, ref := range refs {
+		st := states[ref]
+		objs = append(objs, p.peerStateObject(ref, names[ref], tiers[ref], st, host))
+	}
+	return objs
+}
+
+// peerStateObject projects one peer row. The link state is derived from the
+// running host, and the principal key is read from the trust store (a public
+// key, not a secret) — empty when nothing pins the reference.
+func (p peerStateProvider) peerStateObject(ref, name string, tier int, st peerState, host *peerHost) object.Object {
+	link := peerLinkOffline
+	if st.PeerID != "" && host != nil && host.Host() != nil {
+		if id, err := peer.Decode(st.PeerID); err == nil {
+			if host.Host().Network().Connectedness(id) == network.Connected {
+				link = peerLinkConnected
+				for _, c := range host.Host().Network().ConnsToPeer(id) {
+					if strings.Contains(c.RemoteMultiaddr().String(), "/p2p-circuit") {
+						link = peerLinkRelayed
+						break
+					}
+				}
+			}
+		}
+	}
+	principalKey := ""
+	if p.n.trust != nil {
+		if r, err := principal.Parse(ref); err == nil {
+			if pr, err := p.n.trust.Resolve(r); err == nil {
+				if key := keyOf(pr); key != nil {
+					principalKey = hex.EncodeToString(key)
+				}
+			}
+		}
+	}
+	return object.Object{
+		Type: TypePeerState,
+		ID:   ref,
+		Fields: map[string]any{
+			"ref":             ref,
+			"name":            name,
+			"peer_id":         st.PeerID,
+			"principal":       principalKey,
+			"tier":            tier,
+			"link":            link,
+			"addrs":           st.Addrs,
+			"last_seen":       st.Seen,
+			"last_message_at": st.LastMsg,
+		},
+	}
+}
+
+// refName is a reference's name part (`navi:bastilli` -> `bastilli`), for a
+// learned peer the roster does not declare.
+func refName(ref string) string {
+	if r, err := principal.Parse(ref); err == nil {
+		return r.Name()
+	}
+	return ref
 }
 
 // ── navi_config ──────────────────────────────────────────────────────────

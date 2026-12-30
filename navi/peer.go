@@ -41,6 +41,7 @@ type Peer struct {
 	ref    principal.Ref
 	addrs  []string
 	scopes []string
+	tier   int
 }
 
 // NewPeer builds a peer declaration from its reference and optional address
@@ -106,6 +107,18 @@ func WithScopes(scopes ...string) PeerOption {
 	return func(p *Peer) { p.scopes = cleanList(scopes) }
 }
 
+// WithPeerTier declares the peer's federation tier (ADR 0031 decision 5): 0
+// for a leaf, 1 for a relay. A tier is a DECLARATION, not a learned fact —
+// which is why it lives on the peer record beside the addresses rather than
+// being inferred from whether a declared address happens to name a relay's
+// PeerID. Only the two declared values exist: ADR 0031 decision 5 names no
+// federation tier, so anything else is a mistake worth refusing rather than a
+// shape to tolerate. The zero value is 0 (leaf), which is the fail-closed
+// direction — a peer is not made a relay by omission.
+func WithPeerTier(tier int) PeerOption {
+	return func(p *Peer) { p.tier = tier }
+}
+
 // Ref is the peer's principal reference (`navi:<name>`).
 func (p *Peer) Ref() principal.Ref { return p.ref }
 
@@ -117,6 +130,10 @@ func (p *Peer) Addrs() []string { return append([]string(nil), p.addrs...) }
 
 // Scopes returns a copy of the declared scopes.
 func (p *Peer) Scopes() []string { return append([]string(nil), p.scopes...) }
+
+// Tier returns the peer's declared federation tier (ADR 0031 decision 5): 0
+// leaf, 1 relay. The zero value is the leaf tier.
+func (p *Peer) Tier() int { return p.tier }
 
 // Validate checks the declaration's shape: a navi reference, and scopes and
 // addresses that are well formed. It does NOT check reachability or trust —
@@ -135,6 +152,10 @@ func (p *Peer) Validate() error {
 		if err := ValidateScope(s); err != nil {
 			return fmt.Errorf("%w: peer %s: %w", ErrInvalid, p.ref, err)
 		}
+	}
+	if p.tier != 0 && p.tier != 1 {
+		return fmt.Errorf("%w: peer %s has tier %d (ADR 0031 decision 5 declares only 0 leaf and 1 relay)",
+			ErrInvalid, p.ref, p.tier)
 	}
 	for _, a := range p.addrs {
 		if strings.TrimSpace(a) == "" {
