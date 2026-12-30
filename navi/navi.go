@@ -161,7 +161,13 @@ type Navi struct {
 	// and the scopes THIS navi publishes to. Empty = no peer protocol runs.
 	peerRelays    []string
 	peerScopeList []string
-	peerLink      *peerLink
+	// peerTopics / peerKeys are the group-addressing declarations (NAVI-761,
+	// ADR 0070): the pubsub topics THIS navi joins and the group keys it holds,
+	// each a reference to an environment variable. Empty = no topic channel,
+	// exactly as before this existed.
+	peerTopics []string
+	peerKeys   []topicKeyRef
+	peerLink   *peerLink
 	// peerSendLive is the egress gate navi_send was built through
 	// (PeerSendTool); the peer link flips it at Start/Stop.
 	peerSendLive *connector.Live[*peerLink]
@@ -768,6 +774,13 @@ func (n *Navi) validate() error {
 	// must name a relay, have a service to register, and declare a scope. A
 	// no-op when nothing is declared, so a direct-only navi is unchanged.
 	if err := n.validateServiceRegistration(); err != nil {
+		return err
+	}
+	// The group-addressing declarations (NAVI-761, ADR 0070): a declared topic
+	// must fall under a declared scope and carry a group key, and a declared key
+	// must name a declared topic. Fail-closed in both directions, so a topic
+	// never becomes a plaintext channel by omission.
+	if err := n.validateTopics(); err != nil {
 		return err
 	}
 	// Compile the policy last, after every declaration has been checked

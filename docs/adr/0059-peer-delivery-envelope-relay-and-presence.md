@@ -125,6 +125,13 @@ two no longer both claim NAVI-412.
    the group's confidentiality equals pairwise confidentiality. Floodsub
    with group keys is the named follow-up.
 
+   **Delivered by [ADR 0070](./0070-group-addressing-at-the-pubsub-layer.md):**
+   the fan-out loop this decision described is now code (`peerLink.SendToScope`,
+   the guaranteed path), and the floodsub-with-group-keys follow-up it named is
+   built — declared topics under declared scopes, a group-key keyring with a
+   rotation overlap window, and E2E secretbox sealing under the group key with
+   the pairwise signature reused.
+
 7. **The navi side is one link, one tool, one thought shape.** The **peer
    link** is a navi-built connector (the `peerHost` precedent — the author
    never adds it to `n.Connectors`): it runs presence, the mailbox poll, the
@@ -213,3 +220,4 @@ two no longer both claim NAVI-412.
 - [ADR 0014](./0014-connectors-are-bidirectional-service-integrations.md) — a peer link is a connector
 - [ADR 0020](./0020-egress-tools-lifecycle-gated-connector-seam.md) — the egress tool seam `navi_send` uses
 - NAVI-412 — this increment; NAVI-411 — the relay's webhook half; NAVI-396 — the principal model
+- [ADR 0070](./0070-group-addressing-at-the-pubsub-layer.md) — group addressing at the pubsub layer (decision 6 delivered)

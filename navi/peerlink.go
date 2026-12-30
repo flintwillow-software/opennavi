@@ -110,10 +110,19 @@ type peerLink struct {
 	seen    map[string]time.Time
 	lastMsg map[string]time.Time
 
-	live  *connector.Live[*peerLink]
-	deps  connector.Deps
-	ds    *datastore.Datastore // the durable outbox's handle; unbound = memory-only
-	close context.CancelFunc
+	live *connector.Live[*peerLink]
+	deps connector.Deps
+	ds   *datastore.Datastore // the durable outbox's handle; unbound = memory-only
+
+	// Group addressing at the pubsub layer (NAVI-761, ADR 0070): the topics
+	// THIS navi joins, the declared group keys, the running channel, and the
+	// ACL seam (the navi's compiled policy). A link with no topics runs the
+	// pairwise path exactly as before.
+	topics     []string
+	keyRefs    []topicKeyRef
+	topic      *peerTopic
+	policyGate topicPolicyGate
+	close      context.CancelFunc
 }
 
 // peerLinkFor builds the link from the navi's declarations, or nil when the
@@ -122,7 +131,7 @@ type peerLink struct {
 // to speak it on — the identity (the key IS the PeerID), and a trust source
 // (a sender's key must be pinned before its message verifies).
 func (n *Navi) peerLinkFor() (*peerLink, error) {
-	if len(n.peerRelays) == 0 && n.peerList.Len() == 0 {
+	if len(n.peerRelays) == 0 && n.peerList.Len() == 0 && len(n.peerTopics) == 0 {
 		return nil, nil
 	}
 	if n.peerHost == nil || n.peerHost.Host() == nil {
@@ -160,6 +169,9 @@ func (n *Navi) peerLinkFor() (*peerLink, error) {
 		buffer:      map[string][]*Envelope{},
 		seen:        map[string]time.Time{},
 		lastMsg:     map[string]time.Time{},
+		topics:      append([]string(nil), n.peerTopics...),
+		keyRefs:     append([]topicKeyRef(nil), n.peerKeys...),
+		policyGate:  n,
 		live:        n.peerSendLive,
 		// The handle is NOT claimed here: a peer link may run without a
 		// datastore (ADR 0011), and claiming would make assembly refuse a
@@ -185,6 +197,15 @@ func (l *peerLink) Start(ctx context.Context, deps connector.Deps) error {
 	// Direct delivery: a peer dials US and pushes a sealed envelope; the ack
 	// rides the same stream back.
 	l.h.SetStreamHandler(ProtocolDeliver, func(s network.Stream) { l.serveDeliver(s) })
+
+	// The topic channel (NAVI-761, ADR 0070): build the floodsub bus, resolve
+	// the declared group keys, and join the declared topics. A key that cannot
+	// be resolved is a Start failure 2014 a topic that cannot be sealed must not
+	// become a plaintext channel. A link with no topics runs pairwise only.
+	if err := l.startTopicChannel(run); err != nil {
+		cancel()
+		return err
+	}
 
 	// Register presence with each relay, then keep it warm. A failed first
 	// registration is not a Start failure: the refresh loop retries, and a
@@ -218,6 +239,9 @@ func (l *peerLink) Start(ctx context.Context, deps connector.Deps) error {
 // discarded with it; the OUTBOX is not — its pending messages are durable
 // (ADR 0059 decision 3), and the next process reloads and resends them.
 func (l *peerLink) Stop() error {
+	if l.topic != nil {
+		l.topic.stop()
+	}
 	if l.close != nil {
 		l.close()
 	}

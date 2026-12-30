@@ -356,6 +356,24 @@ func declareIdentity() (*navi.Navi, error) {
 	}
 	opts = append(opts, navi.WithPeers(roster...))
 
+	// ── group addressing (NAVI-761, ADR 0070) ────────────────────────────
+	// The group TOPICS this navi joins (floodsub) and the group KEY each is
+	// sealed with. A topic is a NAME UNDER A DECLARED SCOPE, so it needs no
+	// new capability vocabulary: `pub:`/`sub:` already cover it, and declaring
+	// the topic is what puts those verbs in the compiled ceiling. The KEY is
+	// declared by REFERENCE — the NAME of an environment variable holding 32
+	// bytes of base64 — never a value (ADR 0008). An unset key is a START
+	// failure for the peer link, not a silent plaintext channel: an unencrypted
+	// group channel is not a thing (ADR 0042 decision 4). The navi still runs;
+	// the peer link reports the reason and continues.
+	//
+	// WithPeerScopes declares the scopes THIS navi publishes to — the same
+	// namespace the roster below names — which is what a declared topic must
+	// fall under (a topic outside every declared scope is outside the ceiling).
+	opts = append(opts, navi.WithPeerScopes("team/alpha"))
+	opts = append(opts, navi.WithTopics("team/alpha/notices"))
+	opts = append(opts, navi.WithGroupKey("team/alpha/notices", "NAVI_GROUP_KEY_ALPHA_NOTICES"))
+
 	// The served portal (ADR 0058 decision 3): declared with the one-line helper
 	// rather than mounting portal.NewControl plus gateway.New by hand. An empty
 	// address declares no portal — a navi that serves none links no gateway.

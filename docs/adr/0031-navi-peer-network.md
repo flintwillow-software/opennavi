@@ -100,6 +100,12 @@ The constraints that shaped this record:
    the receiver checks a `send:<peer>` grant before accepting or mailboxing it.
    One engine, one vocabulary, for topics and messages alike.
 
+   **Realized by [ADR 0070](./0070-group-addressing-at-the-pubsub-layer.md):**
+   the floodsub transport of decision 6 and the `pub:`/`sub:` topic
+   authorization of this decision are now code — declared topics under declared
+   scopes, a group-key keyring, and the `StrictSign` binding, enforced at both
+   ends against the navi's own compiled policy. gossipsub remains deferred.
+
 8. **Delivery is durable: store-and-forward.** libp2p provides none — circuit relay v2
    relays a live stream and does not buffer, and pubsub is best-effort. The navi's
    datastore (ADR 0011) is its **outbox**; the relay's **mailbox** holds messages for an
@@ -206,3 +212,4 @@ The constraints that shaped this record:
 - [ADR 0024](./0024-navi-relay.md) — the relay, now a role (amended)
 - [ADR 0027](./0027-attribution-records.md) — attribution, improved by navi-as-a-user
 - [ADR 0030](./0030-navi-ingress-two-listeners.md) — the ingress this amends (the peer transport is libp2p)
+- [ADR 0070](./0070-group-addressing-at-the-pubsub-layer.md) — group addressing: the floodsub transport (decision 6) and topic authorization (decision 7), realized
