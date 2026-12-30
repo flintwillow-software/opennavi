@@ -654,3 +654,26 @@ func TestRepoMatchesCaseInsensitive(t *testing.T) {
 		t.Error("an unscoped subscription should match any repository")
 	}
 }
+
+// issueOpenedBodyWithID is issueOpenedBody carrying the sender's NUMERIC id
+// alongside the login, the way a real GitHub delivery does. The id is the link
+// subject (ADR 0068 decision 1); the login-only builder above predates the seam
+// and stays as the no-id case.
+func issueOpenedBodyWithID(t *testing.T, number int, login string, id int64, repo string) []byte {
+	t.Helper()
+	b, err := json.Marshal(map[string]any{
+		"action": "opened",
+		"issue": map[string]any{
+			"number":   number,
+			"title":    fmt.Sprintf("issue %d", number),
+			"body":     "please look",
+			"html_url": fmt.Sprintf("https://github.com/%s/issues/%d", repo, number),
+			"user":     map[string]any{"login": login, "id": id},
+		},
+		"repository": map[string]any{"full_name": repo},
+	})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	return b
+}

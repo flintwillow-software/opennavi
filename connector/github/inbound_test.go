@@ -766,3 +766,167 @@ func TestGithubEnqueueOriginAndFallback(t *testing.T) {
 		t.Errorf("miss author_principal = %q, want absent", got.Metadata[connector.MetadataAuthorPrincipal])
 	}
 }
+
+// ── NAVI-944: the sender's NUMERIC id is the link subject on both transports ─
+//
+// The seam (ADR 0068) keys a link on `(provider, subject)`, and the subject is
+// the STABLE account id — for GitHub the numeric user id — never the login,
+// which its owner can rename and which GitHub will hand to a different account
+// once freed. The enqueue-level cases above prove the seam is wired; these
+// prove the TRANSPORT paths feed it that numeric id out of the payload, which
+// is what the seam cannot check for itself.
+
+// TestGithubPollCarriesTheSenderID is the poll half: the numeric id in the
+// issue-comment API payload is what the subscription hands up as the subject,
+// and the login rides along as display only (ADR 0068 decision 1).
+func TestGithubPollCarriesTheSenderID(t *testing.T) {
+	tok := testToken(t)
+	ref := "GITHUB_TOKEN"
+	// The payload names BOTH a login and the stable numeric id.
+	srv := commentServer(t, `[{"id":42,"body":"hey @navi take a look","html_url":"https://github.com/acme/widgets/issues/7#issuecomment-42","user":{"login":"alice","id":4242}}]`)
+
+	human := principal.MustParse("user:alice@example.com")
+	var asked []connector.ExternalIdentity
+	q := &fakeTS{}
+	c := New(Config{
+		BaseURL:      srv.URL,
+		Credential:   ref,
+		Env:          envWith(ref, tok),
+		HTTPClient:   srv.Client(),
+		PollInterval: 20 * time.Millisecond,
+		Subscriptions: []Subscription{{
+			Name: "issues", Repository: "acme/widgets",
+			Events: []EventKind{EventIssueMention}, Mention: "navi",
+			Principal: principal.MustParse("connector:github"), ResolveAuthor: true,
+		}},
+	})
+	deps := connector.Deps{
+		ThoughtSystem: q,
+		Identity: connector.IdentityResolverFunc(func(_ context.Context, id connector.ExternalIdentity) (principal.Ref, bool, error) {
+			asked = append(asked, id)
+			return human, true, nil
+		}),
+	}
+	if err := c.Start(context.Background(), deps); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = c.Stop() }()
+
+	// waitForThought synchronizes through the fake's mutex, and the resolver
+	// runs BEFORE the enqueue, so `asked` is visible here without its own lock.
+	th := waitForThought(t, q)
+	if len(asked) != 1 {
+		t.Fatalf("resolver consulted %d times, want once", len(asked))
+	}
+	if asked[0].Provider != "github" || asked[0].Subject != "4242" {
+		t.Errorf("evidence = %+v, want provider github and the numeric id 4242 as the subject", asked[0])
+	}
+	if asked[0].Display != "alice" {
+		t.Errorf("display = %q, want the login alice (display only)", asked[0].Display)
+	}
+	if th.Origin != human {
+		t.Errorf("origin = %q, want the resolved human", th.Origin)
+	}
+	if th.Metadata[connector.MetadataAuthorPrincipal] != human.String() {
+		t.Errorf("author_principal = %q, want %q", th.Metadata[connector.MetadataAuthorPrincipal], human)
+	}
+}
+
+// TestGithubWebhookCarriesTheSenderID is the webhook half: the numeric id in
+// the delivery payload is the subject exactly as on the poll transport, so a
+// rename cannot re-attribute an account and the two transports agree on the
+// link key (ADR 0068 decision 1).
+func TestGithubWebhookCarriesTheSenderID(t *testing.T) {
+	human := principal.MustParse("user:alice@example.com")
+	var asked []connector.ExternalIdentity
+	ts := &fakeTS{}
+	router := connector.NewRouter()
+	c := New(Config{
+		Subscriptions: []Subscription{{
+			Name: "sub", Repository: "acme/widgets", Events: []EventKind{EventIssueOpened},
+			Principal: principal.MustParse("connector:github"), ResolveAuthor: true,
+		}},
+		Webhooks: []WebhookBinding{{Name: "sub", SecretRefs: []string{"GH_SECRET"}, Env: func(k string) string {
+			if k == "GH_SECRET" {
+				return "s3cret"
+			}
+			return ""
+		}}},
+	}, WithStateStore(nil))
+	deps := connector.Deps{
+		ThoughtSystem: ts,
+		Log:           discardLogger(),
+		Webhooks:      router,
+		Identity: connector.IdentityResolverFunc(func(_ context.Context, id connector.ExternalIdentity) (principal.Ref, bool, error) {
+			asked = append(asked, id)
+			return human, true, nil
+		}),
+	}
+	if err := c.Start(context.Background(), deps); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = c.Stop() }()
+
+	body := issueOpenedBodyWithID(t, 1, "alice", 4242, "acme/widgets")
+	// A webhook delivery is served synchronously, so `asked` needs no lock.
+	if rec := post(t, router, "/github", "issues", body, "s3cret", "d1"); rec.Code != http.StatusAccepted {
+		t.Fatalf("delivery status = %d, want 202", rec.Code)
+	}
+	if ts.count() != 1 {
+		t.Fatalf("got %d thoughts, want 1", ts.count())
+	}
+	if len(asked) != 1 || asked[0].Provider != "github" || asked[0].Subject != "4242" {
+		t.Fatalf("evidence = %+v, want provider github and subject 4242", asked)
+	}
+	if asked[0].Display != "alice" {
+		t.Errorf("display = %q, want the login alice (display only)", asked[0].Display)
+	}
+	got := ts.get(0)
+	if got.Origin != human {
+		t.Errorf("origin = %q, want the resolved human", got.Origin)
+	}
+	if got.OriginInfo.Transport != "github" || got.OriginInfo.Channel != connector.ChannelConnector {
+		t.Errorf("origin info = %+v, want transport github and channel connector", got.OriginInfo)
+	}
+	if got.Metadata[connector.MetadataAuthorPrincipal] != human.String() {
+		t.Errorf("author_principal = %q, want %q", got.Metadata[connector.MetadataAuthorPrincipal], human)
+	}
+}
+
+// TestGithubResolveAuthorOffDoesNotConsultTheResolver pins the opt-in boundary
+// (ADR 0068 decision 4): a subscription that does NOT declare ResolveAuthor
+// behaves exactly as it did before the seam existed — a composed resolver is
+// never asked, and the thought keeps the declared service principal.
+func TestGithubResolveAuthorOffDoesNotConsultTheResolver(t *testing.T) {
+	service := principal.MustParse("connector:github")
+	called := false
+	deps := connector.Deps{
+		ThoughtSystem: &fakeTS{},
+		Identity: connector.IdentityResolverFunc(func(context.Context, connector.ExternalIdentity) (principal.Ref, bool, error) {
+			called = true
+			return principal.MustParse("user:alice@example.com"), true, nil
+		}),
+	}
+	ts := deps.ThoughtSystem.(*fakeTS)
+	sub := Subscription{
+		Name: "issues", Repository: "acme/widgets", Events: []EventKind{EventIssueMention},
+		Principal: service, // ResolveAuthor deliberately unset.
+	}
+	ev := inboundEvent{ID: "comment-9", Repo: "acme/widgets", Body: "hey", Author: "alice", AuthorID: 4242}
+	if err := New(Config{}).enqueueEvent(context.Background(), deps, sub, EventIssueMention, ev, time.Now()); err != nil {
+		t.Fatalf("enqueueEvent: %v", err)
+	}
+	if called {
+		t.Error("the resolver was consulted although ResolveAuthor is off")
+	}
+	got := ts.get(0)
+	if got.Origin != service {
+		t.Errorf("origin = %q, want the declared service principal", got.Origin)
+	}
+	if got.Metadata[connector.MetadataAuthorPrincipal] != "" {
+		t.Errorf("author_principal = %q, want absent when ResolveAuthor is off", got.Metadata[connector.MetadataAuthorPrincipal])
+	}
+	if got.OriginInfo.Transport != "github" || got.OriginInfo.Channel != connector.ChannelConnector {
+		t.Errorf("origin info = %+v, want transport github and channel connector", got.OriginInfo)
+	}
+}
