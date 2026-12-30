@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -111,6 +112,17 @@ type Subscription struct {
 	// Mention is the login (without "@") an issue_mention comment must name.
 	// Required when Events includes EventIssueMention.
 	Mention string
+	// ResolveAuthor declares that this subscription RESOLVES the author of
+	// each inbound event to a principal through the navi's trust directory
+	// (ADR 0068 decisions 3-4). It is a build-time declaration, off by default:
+	// absent it, the thought acts as the declared service principal exactly as
+	// it did before the seam existed. A runtime setting may narrow this and may
+	// never add one (ADR 0023 decision 1).
+	ResolveAuthor bool
+	// RequireKnownAuthor makes a resolution MISS drop the event instead of
+	// falling back to the declared service principal (ADR 0068 decision 6). It
+	// is ignored unless ResolveAuthor is set.
+	RequireKnownAuthor bool
 }
 
 // declares reports whether the subscription names an event kind. The webhook
@@ -132,6 +144,10 @@ type inboundEvent struct {
 	Body   string
 	URL    string
 	Author string
+	// AuthorID is the author's numeric account id, which is the EVIDENCE a
+	// subscription that resolves authors hands up (ADR 0068 decision 1). A
+	// login is display; this is the subject.
+	AuthorID int64
 }
 
 func (e inboundEvent) contextText() string {
@@ -156,9 +172,15 @@ func (e inboundEvent) contextText() string {
 
 // validateSubscription rejects a declaration this binding cannot serve, at
 // composition time rather than by silently dropping events at runtime.
-func validateSubscription(s Subscription) error {
+func validateSubscription(s Subscription, hasResolver bool) error {
 	if strings.TrimSpace(s.Name) == "" {
 		return fmt.Errorf("subscription requires a name")
+	}
+	// A subscription that requires a known author but has no resolver to answer
+	// with would drop every event: refused at composition (ADR 0068 decisions 4
+	// and 6).
+	if err := connector.CheckRequireKnownAuthor(s.Name, s.ResolveAuthor, s.RequireKnownAuthor, hasResolver); err != nil {
+		return err
 	}
 	if s.Priority != nil && !connector.ValidPriority(*s.Priority) {
 		return fmt.Errorf("subscription %q: priority %d is outside the 0..10 scale", s.Name, *s.Priority)
@@ -262,7 +284,7 @@ func (c *Connector) pollOnce(ctx context.Context, deps connector.Deps, seen *see
 				if seen.has(sub.Name, ev.ID) {
 					continue
 				}
-				if eerr := c.enqueueEvent(deps, sub, kind, ev, now); eerr != nil {
+				if eerr := c.enqueueEvent(ctx, deps, sub, kind, ev, now); eerr != nil {
 					if errors.Is(eerr, thought.ErrDuplicateID) {
 						// The deterministic thought id already exists: the seen-set
 						// was lost but the queue survived, so the event has been
@@ -337,11 +359,12 @@ func (c *Connector) pollSubscription(ctx context.Context, cl *client, sub Subscr
 				continue
 			}
 			out = append(out, inboundEvent{
-				ID:     fmt.Sprintf("comment-%d", cm.ID),
-				Repo:   sub.Repository,
-				Body:   cm.Body,
-				URL:    cm.HTMLURL,
-				Author: cm.User.Login,
+				ID:       fmt.Sprintf("comment-%d", cm.ID),
+				Repo:     sub.Repository,
+				Body:     cm.Body,
+				URL:      cm.HTMLURL,
+				Author:   cm.User.Login,
+				AuthorID: cm.User.ID,
 			})
 		}
 		return out, nil
@@ -356,12 +379,13 @@ func (c *Connector) pollSubscription(ctx context.Context, cl *client, sub Subscr
 				continue // only newly opened, not merely updated
 			}
 			out = append(out, inboundEvent{
-				ID:     fmt.Sprintf("issue-%d", is.Number),
-				Repo:   sub.Repository,
-				Title:  is.Title,
-				Body:   is.Body,
-				URL:    is.HTMLURL,
-				Author: is.User.Login,
+				ID:       fmt.Sprintf("issue-%d", is.Number),
+				Repo:     sub.Repository,
+				Title:    is.Title,
+				Body:     is.Body,
+				URL:      is.HTMLURL,
+				Author:   is.User.Login,
+				AuthorID: is.User.ID,
 			})
 		}
 		return out, nil
@@ -482,7 +506,7 @@ func stripInlineCode(line string) string {
 // enqueues it. The thought id is deterministic from the subscription and the
 // event id, so a redelivery that slips past the seen-set still collides on the
 // queue rather than spawning a second thought.
-func (c *Connector) enqueueEvent(deps connector.Deps, sub Subscription, kind EventKind, ev inboundEvent, now time.Time) error {
+func (c *Connector) enqueueEvent(ctx context.Context, deps connector.Deps, sub Subscription, kind EventKind, ev inboundEvent, now time.Time) error {
 	prompt := strings.TrimSpace(sub.Prompt)
 	if prompt == "" {
 		if ev.Title != "" {
@@ -499,30 +523,80 @@ func (c *Connector) enqueueEvent(deps connector.Deps, sub Subscription, kind Eve
 		}
 		actor = ref
 	}
+	// Who caused this event (ADR 0068): the author's NUMERIC id is the EVIDENCE
+	// the navi resolves against its trust directory — a login can be renamed,
+	// so it is the display name and never the subject.
+	att := connector.AttributeAuthor(ctx, deps, connector.AuthorRequest{
+		Resolve:      sub.ResolveAuthor,
+		RequireKnown: sub.RequireKnownAuthor,
+		Service:      actor,
+		Identity: connector.ExternalIdentity{
+			Provider: "github",
+			Subject:  githubSubject(ev.AuthorID),
+			Display:  ev.Author,
+		},
+		Transport: "github",
+		Channel:   connector.ChannelConnector,
+		At:        now,
+	})
+	if att.Drop {
+		// A subscription that requires a known author drops an unlinked one
+		// rather than attributing it to the connector. Returning nil marks the
+		// event HANDLED: a missing link is an operator's omission, not a
+		// transient failure, so retrying it every poll would only spam.
+		return nil
+	}
 	t := &thought.Thought{
 		ID:     fmt.Sprintf("github-%s-%s", sub.Name, ev.ID),
 		Prompt: prompt,
 		// GitHub states no per-issue priority, so the subscription's hint is
 		// the signal (ADR 0035 decision 5). Advisory: the triaging thought
 		// may revise it once it has seen the queue.
-		Priority:  connector.ResolvePriority(sub.Priority),
-		Context:   ev.contextText(),
-		Status:    thought.ThoughtPending,
-		CreatedAt: now.UTC(),
-		UpdatedAt: now.UTC(),
+		Priority: connector.ResolvePriority(sub.Priority),
+		Context:  ev.contextText(),
+		Status:   thought.ThoughtPending,
+		// Origin is the verified principal that CAUSED this thought (ADR 0022
+		// decision 2, ADR 0068 decision 5): the resolved human on a link hit,
+		// else the subscription's declared service principal. Leaving it zero
+		// made the navi credit ITSELF with what a person did (ADR 0068
+		// decision 10).
+		Origin:     att.Origin,
+		OriginInfo: att.Info,
+		CreatedAt:  now.UTC(),
+		UpdatedAt:  now.UTC(),
 		Metadata: map[string]string{
 			"connector":    "github",
 			"subscription": sub.Name,
 			"event":        string(kind),
 			"repo":         ev.Repo,
 			"event_id":     ev.ID,
-			"principal":    actor.String(),
+			"principal":    att.Origin.String(),
 		},
 	}
 	if ev.URL != "" {
 		t.Metadata["url"] = ev.URL
 	}
+	if ev.Author != "" {
+		t.Metadata["author"] = ev.Author
+	}
+	if !att.Author.IsZero() {
+		// The resolved author, present ONLY on a link hit: its absence is what
+		// tells a reader the thought fell back to the service principal (ADR
+		// 0068 decision 5).
+		t.Metadata[connector.MetadataAuthorPrincipal] = att.Author.String()
+	}
 	return deps.ThoughtSystem.Enqueue(t)
+}
+
+// githubSubject spells a numeric GitHub user id as the subject half of a link
+// key (ADR 0068 decision 1). A zero id — an event whose payload named no user
+// id — yields "" and resolves to nothing, which keeps the declared service
+// principal rather than guessing an account from a login.
+func githubSubject(id int64) string {
+	if id == 0 {
+		return ""
+	}
+	return strconv.FormatInt(id, 10)
 }
 
 // ── the persisted seen-set (ADR 0023 decision 5) ────────────────────────
@@ -635,6 +709,10 @@ func (s *seenStore) setWatermark(sub string, at time.Time) {
 
 type githubUser struct {
 	Login string `json:"login"`
+	// ID is the numeric user id: the STABLE account identifier a trust-store
+	// link keys on (ADR 0068 decision 1). A login can be renamed and reused, so
+	// it is the display name and never the subject.
+	ID int64 `json:"id"`
 }
 
 type githubComment struct {

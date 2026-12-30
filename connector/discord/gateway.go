@@ -310,7 +310,7 @@ func (c *Connector) startGateway(ctx context.Context, deps connector.Deps, seen 
 	if len(c.cfg.Subscriptions) == 0 {
 		return nil
 	}
-	if err := validateSubscriptions(c.cfg.Subscriptions); err != nil {
+	if err := validateSubscriptions(c.cfg.Subscriptions, deps.Identity != nil); err != nil {
 		return err
 	}
 	if deps.ThoughtSystem == nil {
@@ -656,7 +656,7 @@ func (c *Connector) dispatch(ctx context.Context, deps connector.Deps, seen *see
 			}
 			continue
 		}
-		err := c.enqueueEvent(deps, sub, EventMessageCreate, ev, now)
+		err := c.enqueueEvent(ctx, deps, sub, EventMessageCreate, ev, now)
 		switch {
 		case err == nil:
 			if seen != nil {

@@ -108,6 +108,24 @@ type Subscription struct {
 	// hint is a starting position, not a verdict: only the running thought
 	// can see the queue and revise it.
 	Priority connector.PriorityHint
+	// ResolveAuthor declares that this subscription RESOLVES the author of
+	// each inbound event to a principal through the navi's trust directory
+	// (ADR 0068 decisions 3-4). It is a build-time declaration, off by default:
+	// absent it, the thought acts as the declared service principal exactly as
+	// it did before the seam existed. A runtime setting may narrow this and may
+	// never add one (ADR 0023 decision 1).
+	//
+	// NOTE: only a COMMENT-derived event carries an author at all. An
+	// issue-derived event (`issue_assigned`, `issue_status_changed`) has no
+	// author on the wire, so it resolves to nothing and keeps the declared
+	// service principal (ADR 0068 decision 6).
+	ResolveAuthor bool
+	// RequireKnownAuthor makes a resolution MISS drop the event instead of
+	// falling back to the declared service principal (ADR 0068 decision 6). It
+	// is ignored unless ResolveAuthor is set. On an issue-derived event — which
+	// carries no author — it would drop every event, so declare it only on a
+	// comment-only subscription.
+	RequireKnownAuthor bool
 }
 
 // declares reports whether the subscription names an event kind.
@@ -176,9 +194,16 @@ func (e inboundEvent) contextText() string {
 
 // validateSubscription rejects a declaration this binding cannot serve, at
 // composition time rather than by silently dropping events at runtime.
-func validateSubscription(s Subscription) error {
+func validateSubscription(s Subscription, hasResolver bool) error {
 	if strings.TrimSpace(s.Name) == "" {
 		return fmt.Errorf("subscription requires a name")
+	}
+	// A subscription that requires a known author but has no resolver to answer
+	// with would drop every event: refused at composition (ADR 0068 decisions 4
+	// and 6). It is doubly wrong for Huly, where an issue-derived event carries
+	// no author at all and would be dropped even WITH a resolver.
+	if err := connector.CheckRequireKnownAuthor(s.Name, s.ResolveAuthor, s.RequireKnownAuthor, hasResolver); err != nil {
+		return err
 	}
 	if s.Priority != nil && !connector.ValidPriority(*s.Priority) {
 		return fmt.Errorf("subscription %q: priority %d is outside the 0..10 scale", s.Name, *s.Priority)
@@ -217,7 +242,7 @@ func (c *Connector) startInbound(ctx context.Context, deps connector.Deps, seen 
 			return fmt.Errorf("huly: duplicate subscription %q", s.Name)
 		}
 		names[s.Name] = true
-		if err := validateSubscription(s); err != nil {
+		if err := validateSubscription(s, deps.Identity != nil); err != nil {
 			return fmt.Errorf("huly: %w", err)
 		}
 	}
@@ -327,7 +352,7 @@ func (c *Connector) pollOnce(ctx context.Context, deps connector.Deps, seen *see
 			if seen.has(sub.Name, key) {
 				continue
 			}
-			if eerr := c.enqueueEvent(deps, sub, ev, now); eerr != nil {
+			if eerr := c.enqueueEvent(ctx, deps, sub, ev, now); eerr != nil {
 				if errors.Is(eerr, thought.ErrDuplicateID) {
 					// The deterministic thought id already exists: the seen-set was
 					// lost but the queue survived, so the event has been handled.
@@ -700,7 +725,7 @@ func hasCodeMark(node map[string]any) bool {
 // enqueues it. The thought id is deterministic from the subscription, the kind,
 // and the event id, so a redelivery that slips past the seen-set still collides
 // on the queue rather than spawning a second thought.
-func (c *Connector) enqueueEvent(deps connector.Deps, sub Subscription, ev inboundEvent, now time.Time) error {
+func (c *Connector) enqueueEvent(ctx context.Context, deps connector.Deps, sub Subscription, ev inboundEvent, now time.Time) error {
 	prompt := strings.TrimSpace(sub.Prompt)
 	if prompt == "" {
 		prompt = defaultPrompt(ev)
@@ -713,6 +738,35 @@ func (c *Connector) enqueueEvent(deps connector.Deps, sub Subscription, ev inbou
 		}
 		actor = ref
 	}
+	// Who caused this event (ADR 0068): a comment's `createdBy` is the
+	// account's primary social id — the only author an inbound event carries.
+	// An issue-derived event has none, so its evidence is zero and it keeps the
+	// declared service principal.
+	//
+	// The subject spelled here is the SOCIAL ID the connector observes, while
+	// ADR 0068 decision 1 spells the Huly link as `huly:<Person id>`. The two
+	// are reconciled where the link is declared and resolved (NAVI-939 stage 2);
+	// the connector hands up the fact it has rather than guessing a Person id.
+	att := connector.AttributeAuthor(ctx, deps, connector.AuthorRequest{
+		Resolve:      sub.ResolveAuthor,
+		RequireKnown: sub.RequireKnownAuthor,
+		Service:      actor,
+		Identity: connector.ExternalIdentity{
+			Provider: "huly",
+			Subject:  ev.Author,
+			Display:  ev.Author,
+		},
+		Transport: "huly",
+		Channel:   connector.ChannelConnector,
+		At:        now,
+	})
+	if att.Drop {
+		// A subscription that requires a known author drops an unlinked one
+		// rather than attributing it to the connector. Returning nil marks the
+		// event HANDLED: a missing link is an operator's omission, not a
+		// transient failure, so retrying it every poll would only spam.
+		return nil
+	}
 	t := &thought.Thought{
 		ID:     thoughtID(sub.Name, ev),
 		Prompt: prompt,
@@ -720,17 +774,33 @@ func (c *Connector) enqueueEvent(deps connector.Deps, sub Subscription, ev inbou
 		// fallback for events with no priority of their own (ADR 0035
 		// decision 5, ADR 0036 decision 2). Advisory: the triaging thought
 		// may revise it once it has seen the queue.
-		Priority:  connector.HintForEventPriority(ev.Priority, sub.Priority),
-		Context:   ev.contextText(),
-		Status:    thought.ThoughtPending,
-		CreatedAt: now.UTC(),
-		UpdatedAt: now.UTC(),
+		Priority: connector.HintForEventPriority(ev.Priority, sub.Priority),
+		Context:  ev.contextText(),
+		Status:   thought.ThoughtPending,
+		// Origin is the verified principal that CAUSED this thought (ADR 0022
+		// decision 2, ADR 0068 decision 5): the resolved human on a link hit,
+		// else the subscription's declared service principal. Leaving it zero
+		// made the navi credit ITSELF with what a person did (ADR 0068
+		// decision 10).
+		Origin:     att.Origin,
+		OriginInfo: att.Info,
+		CreatedAt:  now.UTC(),
+		UpdatedAt:  now.UTC(),
 		Metadata: map[string]string{
 			"connector":    "huly",
 			"subscription": sub.Name,
 			"event":        string(ev.Kind),
-			"principal":    actor.String(),
+			"principal":    att.Origin.String(),
 		},
+	}
+	if ev.Author != "" {
+		t.Metadata["author"] = ev.Author
+	}
+	if !att.Author.IsZero() {
+		// The resolved author, present ONLY on a link hit: its absence is what
+		// tells a reader the thought fell back to the service principal (ADR
+		// 0068 decision 5).
+		t.Metadata[connector.MetadataAuthorPrincipal] = att.Author.String()
 	}
 	if ev.IssueID != "" {
 		t.Metadata["issue_id"] = ev.IssueID

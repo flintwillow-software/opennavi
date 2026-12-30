@@ -17,6 +17,7 @@ import (
 	_ "modernc.org/sqlite" // the repo's pure-Go SQLite driver, for the persisted seen-set test
 
 	"github.com/flintwillow-software/opennavi/connector"
+	"github.com/flintwillow-software/opennavi/principal"
 	"github.com/flintwillow-software/opennavi/thought"
 )
 
@@ -681,14 +682,14 @@ func TestDiscordValidateSubscriptionAcceptsADeclaration(t *testing.T) {
 		{Name: "loud", Channels: []string{"c1"}, Events: []EventKind{EventMessageCreate}, MentionOnly: true},
 	}
 	for _, s := range valid {
-		if err := validateSubscription(s); err != nil {
+		if err := validateSubscription(s, true); err != nil {
 			t.Errorf("validateSubscription(%q) = %v, want nil", s.Name, err)
 		}
 	}
 	// A declared priority inside the scale is served verbatim.
 	hint := 0
 	s := Subscription{Name: "urgent", Guilds: []string{"g1"}, Events: []EventKind{EventMessageCreate}, Priority: &hint}
-	if err := validateSubscription(s); err != nil {
+	if err := validateSubscription(s, true); err != nil {
 		t.Errorf("validateSubscription with priority 0 = %v, want nil", err)
 	}
 }
@@ -706,7 +707,7 @@ func TestDiscordValidateSubscriptionRejectsBadDeclarations(t *testing.T) {
 		{"unknown event kind", Subscription{Name: "room", Guilds: []string{"g1"}, Events: []EventKind{"message_delete"}}},
 	}
 	for _, tc := range cases {
-		if err := validateSubscription(tc.sub); err == nil {
+		if err := validateSubscription(tc.sub, true); err == nil {
 			t.Errorf("%s: validateSubscription = nil, want an error", tc.name)
 		}
 	}
@@ -737,7 +738,7 @@ func TestDiscordValidateSubscriptionRejectsBlankScope(t *testing.T) {
 		{"a real guild id", Subscription{Name: "room", Guilds: []string{"g1"}, Events: []EventKind{EventMessageCreate}}, ""},
 	}
 	for _, tc := range cases {
-		err := validateSubscription(tc.sub)
+		err := validateSubscription(tc.sub, true)
 		if tc.want == "" {
 			if err != nil {
 				t.Errorf("%s: validateSubscription = %v, want nil", tc.name, err)
@@ -775,12 +776,12 @@ func TestDiscordValidateSubscriptionsRejectsADuplicateName(t *testing.T) {
 		{Name: "room", Guilds: []string{"g1"}, Events: []EventKind{EventMessageCreate}},
 		{Name: "dm", Channels: []string{"c1"}, Events: []EventKind{EventMessageCreate}},
 	}
-	if err := validateSubscriptions(ok); err != nil {
+	if err := validateSubscriptions(ok, true); err != nil {
 		t.Fatalf("validateSubscriptions(distinct names) = %v, want nil", err)
 	}
 	dupe := append(append([]Subscription{}, ok...),
 		Subscription{Name: " room ", Guilds: []string{"g1"}, Events: []EventKind{EventMessageCreate}})
-	err := validateSubscriptions(dupe)
+	err := validateSubscriptions(dupe, true)
 	if err == nil || !strings.Contains(err.Error(), "names must be unique") {
 		t.Fatalf("validateSubscriptions(duplicate name) = %v, want the uniqueness error", err)
 	}
@@ -800,6 +801,44 @@ func TestDiscordValidateSubscriptionIsEnforcedAtStart(t *testing.T) {
 	}
 }
 
+// TestDiscordRequireKnownAuthorNeedsAResolver pins the composition-time refusal
+// (ADR 0068 decisions 4 and 6): a subscription that requires a known author but
+// is composed without an identity resolver would drop every event, so Start
+// refuses it rather than serving a silently-empty inbound path.
+func TestDiscordRequireKnownAuthorNeedsAResolver(t *testing.T) {
+	cfg := discordCredConfig()
+	cfg.Subscriptions = []Subscription{{
+		Name: "room", Guilds: []string{"g1"}, Events: []EventKind{EventMessageCreate},
+		ResolveAuthor: true, RequireKnownAuthor: true,
+	}}
+	c := New(cfg)
+	// No resolver in Deps: the declaration cannot be served.
+	err := c.Start(context.Background(), connector.Deps{Log: discardLogger(), ThoughtSystem: &fakeTS{}})
+	if err == nil {
+		t.Fatal("Start accepted RequireKnownAuthor with no resolver composed")
+	}
+	if !strings.Contains(err.Error(), "RequireKnownAuthor") {
+		t.Fatalf("Start error = %v, want the RequireKnownAuthor refusal", err)
+	}
+
+	// With a resolver composed the same declaration is served: the refusal is
+	// about the missing resolver, not the flag. A fake gateway keeps the loop
+	// off the network.
+	cfg.Gateway = GatewayConfig{Dial: newFakeGateway(frameHello, frameReady).dialer()}
+	c2 := New(cfg)
+	deps := connector.Deps{
+		Log:           discardLogger(),
+		ThoughtSystem: &fakeTS{},
+		Identity: connector.IdentityResolverFunc(func(context.Context, connector.ExternalIdentity) (principal.Ref, bool, error) {
+			return principal.Ref{}, false, nil
+		}),
+	}
+	if err := c2.Start(context.Background(), deps); err != nil {
+		t.Fatalf("Start with a resolver composed: %v", err)
+	}
+	defer func() { _ = c2.Stop() }()
+}
+
 // ── the enqueue path itself ─────────────────────────────────────────────
 
 func TestDiscordEnqueueEventUsesTheDeclaredPromptAndPrincipal(t *testing.T) {
@@ -808,7 +847,7 @@ func TestDiscordEnqueueEventUsesTheDeclaredPromptAndPrincipal(t *testing.T) {
 	deps := connector.Deps{Log: discardLogger(), ThoughtSystem: ts}
 	sub := Subscription{Name: "room", Guilds: []string{"g1"}, Events: []EventKind{EventMessageCreate}, Prompt: "handle it"}
 	ev := inboundEvent{ID: "msg-7", Guild: "g1", Channel: "c1", ThreadID: "c1", Author: "alice", Content: "hi"}
-	if err := c.enqueueEvent(deps, sub, EventMessageCreate, ev, time.Now()); err != nil {
+	if err := c.enqueueEvent(context.Background(), deps, sub, EventMessageCreate, ev, time.Now()); err != nil {
 		t.Fatalf("enqueueEvent: %v", err)
 	}
 	got := ts.first()
@@ -1501,5 +1540,101 @@ func TestDiscordEndOnAConversationThatLeftAwaitingClosesTheRow(t *testing.T) {
 	})
 	if n := strings.Count(buf.String(), "could not close the conversation"); n != 0 {
 		t.Errorf("/end logged a close failure %d times, want 0: an already-left conversation must close the row, not fail", n)
+	}
+}
+
+// TestDiscordEnqueueSetsOriginFromTheSubscriptionPrincipal is the NAVI-939
+// Origin fix (ADR 0068 decisions 5 and 10): an inbound thought records the
+// verified principal that caused it instead of leaving Origin zero, which made
+// the navi credit itself with what a person did.
+func TestDiscordEnqueueSetsOriginFromTheSubscriptionPrincipal(t *testing.T) {
+	c := New(discordCredConfig())
+	ts := &fakeTS{}
+	deps := connector.Deps{Log: discardLogger(), ThoughtSystem: ts}
+	sub := Subscription{
+		Name: "room", Guilds: []string{"g1"}, Events: []EventKind{EventMessageCreate},
+		Principal: principal.MustParse("connector:discord"),
+	}
+	ev := inboundEvent{ID: "msg-9", Guild: "g1", Channel: "c1", ThreadID: "c1", Author: "alice", AuthorID: "42", Content: "hi"}
+	if err := c.enqueueEvent(context.Background(), deps, sub, EventMessageCreate, ev, time.Now()); err != nil {
+		t.Fatalf("enqueueEvent: %v", err)
+	}
+	got := ts.first()
+	if got.Origin.String() != "connector:discord" {
+		t.Errorf("origin = %q, want the declared service principal", got.Origin)
+	}
+	if got.OriginInfo.Transport != "discord" || got.OriginInfo.Channel != connector.ChannelConnector {
+		t.Errorf("origin info = %+v, want transport discord and channel connector", got.OriginInfo)
+	}
+	if got.Metadata[connector.MetadataAuthorPrincipal] != "" {
+		t.Errorf("author_principal = %q, want absent without a resolver", got.Metadata[connector.MetadataAuthorPrincipal])
+	}
+}
+
+// TestDiscordEnqueueResolvesALinkedAuthor pins ADR 0068 decision 5 end to end
+// for the Discord connector: a linked author makes the thought act as the human
+// and is recorded as author_principal, while the declared prompt still names the
+// display author.
+func TestDiscordEnqueueResolvesALinkedAuthor(t *testing.T) {
+	c := New(discordCredConfig())
+	ts := &fakeTS{}
+	human := principal.MustParse("user:alice@example.com")
+	deps := connector.Deps{
+		Log:           discardLogger(),
+		ThoughtSystem: ts,
+		Identity: connector.IdentityResolverFunc(func(_ context.Context, id connector.ExternalIdentity) (principal.Ref, bool, error) {
+			if id.Provider != "discord" || id.Subject != "42" {
+				t.Errorf("evidence = %+v, want the author's snowflake", id)
+			}
+			return human, true, nil
+		}),
+	}
+	sub := Subscription{
+		Name: "room", Guilds: []string{"g1"}, Events: []EventKind{EventMessageCreate},
+		Principal: principal.MustParse("connector:discord"), ResolveAuthor: true,
+	}
+	ev := inboundEvent{ID: "msg-10", Guild: "g1", Channel: "c1", ThreadID: "c1", Author: "alice", AuthorID: "42", Content: "hi"}
+	if err := c.enqueueEvent(context.Background(), deps, sub, EventMessageCreate, ev, time.Now()); err != nil {
+		t.Fatalf("enqueueEvent: %v", err)
+	}
+	got := ts.first()
+	if got.Origin != human {
+		t.Errorf("origin = %q, want the resolved human", got.Origin)
+	}
+	if got.Metadata[connector.MetadataAuthorPrincipal] != human.String() {
+		t.Errorf("author_principal = %q, want %q", got.Metadata[connector.MetadataAuthorPrincipal], human)
+	}
+	if got.Metadata["principal"] != human.String() {
+		t.Errorf("principal = %q, want the acting principal", got.Metadata["principal"])
+	}
+	if got.Metadata["author"] != "alice" {
+		t.Errorf("author = %q, want the display name kept for the prompt", got.Metadata["author"])
+	}
+}
+
+// TestDiscordEnqueueRequireKnownAuthorDropsAnUnlinkedEvent pins ADR 0068
+// decision 6: a subscription that requires a known author drops an unlinked
+// event rather than attributing it to the connector, and the drop is HANDLED,
+// not an error (so the event is not retried forever).
+func TestDiscordEnqueueRequireKnownAuthorDropsAnUnlinkedEvent(t *testing.T) {
+	c := New(discordCredConfig())
+	ts := &fakeTS{}
+	deps := connector.Deps{
+		Log:           discardLogger(),
+		ThoughtSystem: ts,
+		Identity: connector.IdentityResolverFunc(func(context.Context, connector.ExternalIdentity) (principal.Ref, bool, error) {
+			return principal.Ref{}, false, nil
+		}),
+	}
+	sub := Subscription{
+		Name: "room", Guilds: []string{"g1"}, Events: []EventKind{EventMessageCreate},
+		ResolveAuthor: true, RequireKnownAuthor: true,
+	}
+	ev := inboundEvent{ID: "msg-11", Guild: "g1", Channel: "c1", ThreadID: "c1", Author: "stranger", AuthorID: "99", Content: "hi"}
+	if err := c.enqueueEvent(context.Background(), deps, sub, EventMessageCreate, ev, time.Now()); err != nil {
+		t.Fatalf("enqueueEvent returned %v, want a handled drop", err)
+	}
+	if ts.count() != 0 {
+		t.Errorf("enqueued %d thoughts, want 0 (dropped)", ts.count())
 	}
 }

@@ -1,6 +1,7 @@
 package discord
 
 import (
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"errors"
@@ -100,6 +101,19 @@ type Subscription struct {
 	// deliberate 0 for the urgent band. A hint is a starting position, not a
 	// verdict — only the running thought can see the queue and revise it.
 	Priority connector.PriorityHint
+	// ResolveAuthor declares that this subscription RESOLVES the author of
+	// each inbound event to a principal through the navi's trust directory
+	// (ADR 0068 decisions 3-4). It is a build-time declaration, off by default:
+	// absent it, the thought acts as the declared service principal exactly as
+	// it did before the seam existed. A runtime setting may narrow this and may
+	// never add one (ADR 0023 decision 1).
+	ResolveAuthor bool
+	// RequireKnownAuthor makes a resolution MISS drop the event instead of
+	// falling back to the declared service principal (ADR 0068 decision 6). It
+	// is ignored unless ResolveAuthor is set. Use it where work attributed to
+	// the connector would be wrong — a shared channel where every speaker is
+	// expected to be linked.
+	RequireKnownAuthor bool
 }
 
 // declares reports whether the subscription names an event kind.
@@ -207,10 +221,10 @@ func (e inboundEvent) contextText() string {
 // thought id is derived from it — so two declarations sharing one name collide,
 // and the duplicate is refused at composition time rather than dropped at
 // runtime.
-func validateSubscriptions(subs []Subscription) error {
+func validateSubscriptions(subs []Subscription, hasResolver bool) error {
 	seen := make(map[string]bool, len(subs))
 	for _, s := range subs {
-		if err := validateSubscription(s); err != nil {
+		if err := validateSubscription(s, hasResolver); err != nil {
 			return err
 		}
 		name := strings.TrimSpace(s.Name)
@@ -224,9 +238,15 @@ func validateSubscriptions(subs []Subscription) error {
 
 // validateSubscription rejects a declaration this binding cannot serve, at
 // composition time rather than by silently dropping events at runtime.
-func validateSubscription(s Subscription) error {
+func validateSubscription(s Subscription, hasResolver bool) error {
 	if strings.TrimSpace(s.Name) == "" {
 		return fmt.Errorf("subscription requires a name")
+	}
+	// A subscription that requires a known author but has no resolver to answer
+	// with would drop every event: refused at composition (ADR 0068 decisions 4
+	// and 6).
+	if err := connector.CheckRequireKnownAuthor(s.Name, s.ResolveAuthor, s.RequireKnownAuthor, hasResolver); err != nil {
+		return err
 	}
 	if s.Priority != nil && !connector.ValidPriority(*s.Priority) {
 		return fmt.Errorf("subscription %q: priority %d is outside the 0..10 scale", s.Name, *s.Priority)
@@ -306,7 +326,7 @@ type awaitingCloser interface {
 //
 // ErrDuplicateID is reported to the caller so a redelivery that slipped past
 // the seen-set can be treated as handled.
-func (c *Connector) enqueueEvent(deps connector.Deps, sub Subscription, kind EventKind, ev inboundEvent, now time.Time) error {
+func (c *Connector) enqueueEvent(ctx context.Context, deps connector.Deps, sub Subscription, kind EventKind, ev inboundEvent, now time.Time) error {
 	prompt := strings.TrimSpace(sub.Prompt)
 	if prompt == "" {
 		if ev.Content != "" {
@@ -322,6 +342,30 @@ func (c *Connector) enqueueEvent(deps connector.Deps, sub Subscription, kind Eve
 			return fmt.Errorf("discord: default service principal: %w", err)
 		}
 		actor = ref
+	}
+	// Who caused this event (ADR 0068): the author's snowflake is the EVIDENCE
+	// the navi resolves against its trust directory. A subscription that does
+	// not resolve authors keeps the declared service principal, and a message
+	// whose author the gateway did not name resolves to nothing.
+	att := connector.AttributeAuthor(ctx, deps, connector.AuthorRequest{
+		Resolve:      sub.ResolveAuthor,
+		RequireKnown: sub.RequireKnownAuthor,
+		Service:      actor,
+		Identity: connector.ExternalIdentity{
+			Provider: "discord",
+			Subject:  ev.AuthorID,
+			Display:  ev.Author,
+		},
+		Transport: "discord",
+		Channel:   connector.ChannelConnector,
+		At:        now,
+	})
+	if att.Drop {
+		// A subscription that requires a known author drops an unlinked one
+		// rather than attributing it to the connector. Returning nil marks the
+		// event HANDLED: a missing link is an operator's omission, not a
+		// transient failure, so retrying it every redelivery would only spam.
+		return nil
 	}
 	base := threadThoughtID(sub.Name, ev.Guild, ev.ParentChannel, ev.ThreadID)
 	row, known := c.threads.threadThought(sub.Name, ev.Guild, ev.ParentChannel, ev.ThreadID)
@@ -357,11 +401,18 @@ func (c *Connector) enqueueEvent(deps connector.Deps, sub Subscription, kind Eve
 		// Discord states no per-message priority, so the subscription's hint is
 		// the whole signal (ADR 0035 decision 5). Advisory: the triaging
 		// thought may revise it once it has seen the queue.
-		Priority:  connector.ResolvePriority(sub.Priority),
-		Context:   ev.contextText(),
-		Status:    thought.ThoughtPending,
-		CreatedAt: now.UTC(),
-		UpdatedAt: now.UTC(),
+		Priority: connector.ResolvePriority(sub.Priority),
+		Context:  ev.contextText(),
+		Status:   thought.ThoughtPending,
+		// Origin is the verified principal that CAUSED this thought (ADR 0022
+		// decision 2, ADR 0068 decision 5): the resolved human on a link hit,
+		// else the subscription's declared service principal. Leaving it zero
+		// made the navi credit ITSELF with what a person did (ADR 0068
+		// decision 10).
+		Origin:     att.Origin,
+		OriginInfo: att.Info,
+		CreatedAt:  now.UTC(),
+		UpdatedAt:  now.UTC(),
 		Metadata: map[string]string{
 			"connector":    "discord",
 			"subscription": sub.Name,
@@ -370,13 +421,19 @@ func (c *Connector) enqueueEvent(deps connector.Deps, sub Subscription, kind Eve
 			"channel":      ev.Channel,
 			"event_id":     ev.ID,
 			"author":       ev.Author,
-			"principal":    actor.String(),
+			"principal":    att.Origin.String(),
 			// The role is what makes the queue treat this as a foreground
 			// conversation (ADR 0050 decisions 1 and 9) — normalized to
 			// Foreground at the creation door — and what lets a later message
 			// be delivered as an answer rather than a second spawn.
 			thought.MetadataRole: thought.RoleConversation,
 		},
+	}
+	if !att.Author.IsZero() {
+		// The resolved author, present ONLY on a link hit: its absence is what
+		// tells a reader the thought fell back to the service principal (ADR
+		// 0068 decision 5).
+		t.Metadata[connector.MetadataAuthorPrincipal] = att.Author.String()
 	}
 	if err := deps.ThoughtSystem.Enqueue(t); err != nil {
 		return err

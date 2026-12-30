@@ -14,6 +14,7 @@ import (
 	_ "modernc.org/sqlite" // the repo's pure-Go SQLite driver, for the persisted seen-set test
 
 	"github.com/flintwillow-software/opennavi/connector"
+	"github.com/flintwillow-software/opennavi/principal"
 	"github.com/flintwillow-software/opennavi/thought"
 )
 
@@ -864,7 +865,7 @@ func TestSubscriptionPriorityOutOfRangeIsRejected(t *testing.T) {
 		err := validateSubscription(Subscription{
 			Name: "x", Events: []EventKind{EventIssueAssigned},
 			Priority: connector.PriorityValue(p),
-		})
+		}, true)
 		if err == nil || !strings.Contains(err.Error(), "0..10") {
 			t.Errorf("priority %d: error = %v, want an out-of-range rejection", p, err)
 		}
@@ -873,7 +874,7 @@ func TestSubscriptionPriorityOutOfRangeIsRejected(t *testing.T) {
 	if err := validateSubscription(Subscription{
 		Name: "x", Events: []EventKind{EventIssueAssigned},
 		Priority: connector.PriorityValue(0),
-	}); err != nil {
+	}, true); err != nil {
 		t.Fatalf("a deliberate urgent hint must validate: %v", err)
 	}
 }
@@ -1046,11 +1047,11 @@ func TestInboundDuplicateCommentIDIsCollapsedByTheQueueBackstop(t *testing.T) {
 	comment := commentEvent(EventCommentOnMyIssue, cm, "m", "social-9")
 	deps := connector.Deps{ThoughtSystem: q}
 
-	if err := c.enqueueEvent(deps, c.cfg.Subscriptions[0], mention, c.clock()); err != nil {
+	if err := c.enqueueEvent(context.Background(), deps, c.cfg.Subscriptions[0], mention, c.clock()); err != nil {
 		t.Fatal(err)
 	}
 	// The same comment described by the other kind: the id must collide.
-	err = c.enqueueEvent(deps, c.cfg.Subscriptions[0], comment, c.clock())
+	err = c.enqueueEvent(context.Background(), deps, c.cfg.Subscriptions[0], comment, c.clock())
 	if !errors.Is(err, thought.ErrDuplicateID) {
 		t.Fatalf("second event for the same comment returned %v, want ErrDuplicateID", err)
 	}
@@ -2386,4 +2387,130 @@ func TestInboundColdStartIsPerSubscription(t *testing.T) {
 	if got := ts.count(); got != 0 {
 		t.Fatalf("warm poll replayed %d thoughts, want 0", got)
 	}
+}
+
+// TestHulyEnqueueSetsOriginFromTheSubscriptionPrincipal is the NAVI-939 Origin
+// fix for the Huly connector (ADR 0068 decisions 5 and 10): an inbound thought
+// records the verified principal that caused it, and the binding facts ride
+// OriginInfo.
+func TestHulyEnqueueSetsOriginFromTheSubscriptionPrincipal(t *testing.T) {
+	c := New(Config{Subscriptions: []Subscription{{
+		Name: "assigned", Project: "NAVI", Events: []EventKind{EventIssueAssigned},
+		Principal: principal.MustParse("connector:huly"),
+	}}})
+	ts := &fakeTS{}
+	deps := connector.Deps{ThoughtSystem: ts}
+	ev := inboundEvent{
+		Kind: EventIssueAssigned, ID: "issue-1", IssueID: "issue-1",
+		Identifier: "NAVI-408", Title: "Huly connector",
+	}
+	if err := c.enqueueEvent(context.Background(), deps, c.cfg.Subscriptions[0], ev, time.Now()); err != nil {
+		t.Fatalf("enqueueEvent: %v", err)
+	}
+	got := ts.GetThoughts()[0]
+	if got.Origin.String() != "connector:huly" {
+		t.Errorf("origin = %q, want the declared service principal", got.Origin)
+	}
+	if got.OriginInfo.Transport != "huly" || got.OriginInfo.Channel != connector.ChannelConnector {
+		t.Errorf("origin info = %+v, want transport huly and channel connector", got.OriginInfo)
+	}
+}
+
+// TestHulyEnqueueResolvesALinkedCommentAuthor pins ADR 0068 decision 5 for the
+// Huly connector: a linked comment author makes the thought act as the human.
+// It also pins the deliberate limit — an ISSUE-derived event carries no author,
+// so it resolves to nothing and keeps the service principal.
+func TestHulyEnqueueResolvesALinkedCommentAuthor(t *testing.T) {
+	human := principal.MustParse("user:alice@example.com")
+	var asked []connector.ExternalIdentity
+	deps := connector.Deps{
+		ThoughtSystem: &fakeTS{},
+		Identity: connector.IdentityResolverFunc(func(_ context.Context, id connector.ExternalIdentity) (principal.Ref, bool, error) {
+			asked = append(asked, id)
+			return human, true, nil
+		}),
+	}
+	sub := Subscription{
+		Name: "mentions", Events: []EventKind{EventIssueMentioned},
+		Principal: principal.MustParse("connector:huly"), ResolveAuthor: true,
+	}
+	c := New(Config{Subscriptions: []Subscription{sub}})
+	ts := deps.ThoughtSystem.(*fakeTS)
+
+	comment := inboundEvent{
+		Kind: EventIssueMentioned, ID: "cm-1", IssueID: "issue-1",
+		Identifier: "NAVI-408", Author: "social-9", Body: "hey",
+	}
+	if err := c.enqueueEvent(context.Background(), deps, sub, comment, time.Now()); err != nil {
+		t.Fatalf("enqueueEvent: %v", err)
+	}
+	got := ts.GetThoughts()[0]
+	if got.Origin != human {
+		t.Errorf("comment origin = %q, want the resolved human", got.Origin)
+	}
+	if got.Metadata[connector.MetadataAuthorPrincipal] != human.String() {
+		t.Errorf("author_principal = %q, want %q", got.Metadata[connector.MetadataAuthorPrincipal], human)
+	}
+	if len(asked) != 1 || asked[0].Provider != "huly" || asked[0].Subject != "social-9" {
+		t.Fatalf("resolver evidence = %+v, want one huly question about the comment's author", asked)
+	}
+
+	// An issue-derived event carries no author: the resolver must not be asked
+	// about a zero identity, and the thought keeps the service principal.
+	issue := inboundEvent{Kind: EventIssueAssigned, ID: "issue-1", IssueID: "issue-1", Identifier: "NAVI-408"}
+	if err := c.enqueueEvent(context.Background(), deps, sub, issue, time.Now()); err != nil {
+		t.Fatalf("enqueueEvent: %v", err)
+	}
+	if len(asked) != 1 {
+		t.Errorf("resolver was asked %d times, want 1 (an issue event has no author)", len(asked))
+	}
+	got = ts.GetThoughts()[1]
+	if got.Origin.String() != "connector:huly" {
+		t.Errorf("issue origin = %q, want the declared service principal", got.Origin)
+	}
+	if got.Metadata[connector.MetadataAuthorPrincipal] != "" {
+		t.Errorf("issue author_principal = %q, want absent", got.Metadata[connector.MetadataAuthorPrincipal])
+	}
+}
+
+// TestHulyRequireKnownAuthorNeedsAResolver pins the composition-time refusal
+// (ADR 0068 decisions 4 and 6): a subscription that requires a known author but
+// is composed without an identity resolver would drop every event, so Start
+// refuses it rather than serving a silently-empty inbound path.
+func TestHulyRequireKnownAuthorNeedsAResolver(t *testing.T) {
+	f := newFakeHuly(t)
+	base := func() Config {
+		return Config{
+			URL: f.srv.URL, Workspace: "flintwillowsoftware", Credential: "HULY_TOKEN",
+			Env: func(string) string { return "account-token" },
+		}
+	}
+	sub := Subscription{
+		Name: "mentions", Events: []EventKind{EventIssueMentioned},
+		ResolveAuthor: true, RequireKnownAuthor: true,
+	}
+	cfg := base()
+	cfg.Subscriptions = []Subscription{sub}
+	err := New(cfg).Start(context.Background(), connector.Deps{ThoughtSystem: &fakeTS{}})
+	if err == nil {
+		t.Fatal("Start accepted RequireKnownAuthor with no resolver composed")
+	}
+	if !strings.Contains(err.Error(), "RequireKnownAuthor") {
+		t.Fatalf("Start error = %v, want the RequireKnownAuthor refusal", err)
+	}
+
+	// With a resolver composed the same declaration is served.
+	cfg2 := base()
+	cfg2.Subscriptions = []Subscription{sub}
+	c2 := New(cfg2)
+	deps := connector.Deps{
+		ThoughtSystem: &fakeTS{},
+		Identity: connector.IdentityResolverFunc(func(context.Context, connector.ExternalIdentity) (principal.Ref, bool, error) {
+			return principal.Ref{}, false, nil
+		}),
+	}
+	if err := c2.Start(context.Background(), deps); err != nil {
+		t.Fatalf("Start with a resolver composed: %v", err)
+	}
+	defer func() { _ = c2.Stop() }()
 }
