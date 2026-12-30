@@ -256,9 +256,11 @@ func TestSortOrdersThePage(t *testing.T) {
 
 	m.sortBy = sortDefault
 	m.refreshList()
-	// Default preserves the surface's order (the slice as served).
-	if got := rowIDs(m); got[0] != "lo" {
-		t.Fatalf("default sort changed the surface order: %v", got)
+	// The cross-navi queue table (NAVI-750) defaults to a CLIENT-SIDE global
+	// key — status group, then priority — rather than each navi's own derived
+	// rank, which cannot compare across navis: the running thought leads.
+	if got := rowIDs(m); got[0] != "mid" {
+		t.Fatalf("default sort = %v, want the running row first [mid hi lo]", got)
 	}
 }
 

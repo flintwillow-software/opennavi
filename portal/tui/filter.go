@@ -40,6 +40,10 @@ type queueFilter struct {
 	// applied client-side because the surface's Filter is a declared
 	// per-field equality/$in, not a substring operator (see below).
 	text string
+	// navi is the navi a row must come from (NAVI-750; UX doc §4): matched as a
+	// case-insensitive substring of the row's navi name, client-side because
+	// the navi is the transport's answer, not a thought field.
+	navi string
 }
 
 // allStatuses is the lifecycle vocabulary the status filter cycles over. It
@@ -64,7 +68,8 @@ func statusCellLabel(status string) string {
 // bug this exists to prevent.
 func (f queueFilter) active() bool {
 	return len(f.statuses) > 0 || f.priorityMin > 0 || f.priorityMax > 0 ||
-		strings.TrimSpace(f.model) != "" || strings.TrimSpace(f.text) != ""
+		strings.TrimSpace(f.model) != "" || strings.TrimSpace(f.text) != "" ||
+		strings.TrimSpace(f.navi) != ""
 }
 
 // clear resets every axis.
@@ -182,6 +187,9 @@ func (f queueFilter) describe() string {
 	if t := strings.TrimSpace(f.text); t != "" {
 		parts = append(parts, "text="+t)
 	}
+	if n := strings.TrimSpace(f.navi); n != "" {
+		parts = append(parts, "navi="+n)
+	}
 	return strings.Join(parts, " · ")
 }
 
@@ -212,8 +220,17 @@ func (f queueFilter) priorityRange() string {
 // defect as one that is invisible.
 func parseFilter(s string) (queueFilter, string) {
 	var f queueFilter
-	for _, term := range strings.Fields(s) {
+	terms := strings.Fields(s)
+	for i := 0; i < len(terms); i++ {
+		term := terms[i]
 		key, val, ok := strings.Cut(term, ":")
+		if ok && strings.TrimSpace(val) == "" && i+1 < len(terms) {
+			// `status: pending` / `navi: bastilli` — the spaced form the UX doc
+			// writes — takes the next term as the value, so both the compact
+			// `status:pending` and the spaced form parse.
+			i++
+			val = terms[i]
+		}
 		if !ok {
 			// A bare word is prompt text (the common case).
 			if f.text != "" {
@@ -244,6 +261,8 @@ func parseFilter(s string) (queueFilter, string) {
 			f.model = val
 		case "text", "prompt":
 			f.text = val
+		case "navi":
+			f.navi = val
 		default:
 			return f, "unknown filter key " + key
 		}

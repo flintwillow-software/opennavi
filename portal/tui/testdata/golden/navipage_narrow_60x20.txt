@@ -12,7 +12,7 @@
   running                                                   
 ▌ summarise the release notes                               
   queue                                                     
-  Id         │ Prompt       │ Output                        
+  navi   │ Id         │ Prompt       │ Output               
   config                                                    
  no configuration reported                                  
                                                             

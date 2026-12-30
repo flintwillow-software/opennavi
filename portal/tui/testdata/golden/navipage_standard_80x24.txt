@@ -15,8 +15,8 @@
 ▌ summarise the release notes                                                   
                                                                                 
   queue                                                                         
-  Id         │ Prompt       │   Status   │   Priority │ Output                  
-─────────────┼──────────────┼────────────┼────────────┼──────────────────       
+  navi   │ Id         │ Prompt       │   Status   │ Output                      
+─────────┼────────────┼──────────────┼────────────┼───────────────────          
   config                                                                        
  no configuration reported                                                      
                                                                                 

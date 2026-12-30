@@ -26,11 +26,11 @@
                                                                                                                         
                                                                                                                         
   queue                                                                                                                 
-  Id         │ Prompt                    │   Status   │   Priority │ Updated at │ Output                                
-─────────────┼───────────────────────────┼────────────┼────────────┼────────────┼───────────────────────────────────    
-▸ t-run      │ summarise the release no… │  running   │          2 │ YYYY-MM-DD… │ ⚙ note_write                          
-·············┼···························┼············┼············┼············┼···································    
-  t-pending  │ draft the migration guide │  blocked   │          4 │ YYYY-MM-DD… │                                       
+  navi   │ Id         │ Prompt           │   Status   │   Priority │ Updated at │ Output                                
+─────────┼────────────┼──────────────────┼────────────┼────────────┼────────────┼───────────────────────────────────    
+▸ local  │ t-run      │ summarise the r… │  running   │          2 │ YYYY-MM-DD… │ ⚙ note_write                          
+·········┼············┼··················┼············┼············┼············┼···································    
+  local  │ t-pending  │ draft the migra… │  blocked   │          4 │ YYYY-MM-DD… │                                       
   config                                                                                                                
  no configuration reported                                                                                              
                                                                                                                         
