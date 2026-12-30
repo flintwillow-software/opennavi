@@ -217,16 +217,19 @@ func (c chainKeys) FullHelp() [][]key.Binding {
 	}
 }
 
-// settingsKeys is the keymap on the settings tab, which has no surface of its
-// own yet: the tabs are the only thing to advertise.
+// settingsKeys is the keymap on the settings tab (NAVI-751): the hub's own
+// settings, edited in place — walk the rows, edit/toggle, open peers.yaml.
 type settingsKeys struct{ km keyMap }
 
 func (s settingsKeys) ShortHelp() []key.Binding {
-	return []key.Binding{s.km.Tabs, s.km.Help}
+	return []key.Binding{s.km.Up, s.km.Open, s.km.Tabs, s.km.Help}
 }
 
 func (s settingsKeys) FullHelp() [][]key.Binding {
-	return [][]key.Binding{{s.km.Tabs, s.km.Help, s.km.Quit}}
+	return [][]key.Binding{
+		{s.km.Up, s.km.Down, s.km.Open},
+		{s.km.Tabs, s.km.Help, s.km.Quit},
+	}
 }
 
 // listKeys is the keymap on the queue list.

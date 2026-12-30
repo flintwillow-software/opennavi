@@ -1,0 +1,10 @@
+ settings [5]  +2                       
+ ────────────────────────────────────── 
+                                        
+                                        
+                                        
+                                        
+ terminal too narrow — need at least 60…
+                                        
+ ────────────────────────────────────── 
+                     ? to view keybinds 

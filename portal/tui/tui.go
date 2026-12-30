@@ -369,6 +369,18 @@ type tuiModel struct {
 	// enqueueFromTab is the tab the staged enqueue flow was started from, so
 	// finishing (or cancelling) returns there rather than always to the queue.
 	enqueueFromTab int
+	// The settings tab (NAVI-751): the hub's own settings snapshot, the row
+	// selected, the in-place edit field, and the caller-supplied seam
+	// (SetHubSettings).
+	hubSettings        *HubSettings
+	settingsErr        error
+	settingsLoaded     bool
+	settingsSel        int
+	settingsEditing    bool
+	settingsInput      string
+	settingsLoad       func() (HubSettings, error)
+	settingsSave       func(HubSettings) error
+	settingsOpenEditor func(path string) error
 	// nowFn is the clock the age renders read (a stale box's "last seen 4m").
 	// Nil until installed; a nil clock falls back to time.Now.
 	nowFn func() time.Time
@@ -1526,6 +1538,14 @@ func (m *tuiModel) key(k tea.KeyMsg) bool {
 		return m.navisKey(k)
 	}
 
+	// The settings tab is the hub's own settings, edited in place (NAVI-751):
+	// arrows/jk walk rows, enter edits or toggles, e opens peers.yaml. No
+	// surface text field except the in-place edit, which owns the keyboard
+	// while it is open.
+	if m.mode == ModeSettings {
+		return m.settingsKey(k)
+	}
+
 	// The chats tab is a table of foreground conversations (NAVI-749): its
 	// keys walk the rows, open a conversation, pin, or start a new chat — no
 	// text field of its own, so it is dispatched before the conversation path.
@@ -1824,6 +1844,10 @@ func (m *tuiModel) inputOwnsKeyboard() bool {
 		return true
 	}
 	if m.mode == ModeInput {
+		return true
+	}
+	// The settings tab's in-place edit field is a text field too (NAVI-751).
+	if m.mode == ModeSettings && m.settingsEditing {
 		return true
 	}
 	// The steer box lives on the pushed conversation (ModeLive) and on the
