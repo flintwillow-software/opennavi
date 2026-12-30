@@ -508,3 +508,68 @@ func TestObjectSurfaceMemoryScopeMatchesToolReach(t *testing.T) {
 		t.Fatalf("tool path sees %d rows, object path sees %d", env.Total, len(objs))
 	}
 }
+
+// TestConnectorResolvedThoughtPartitionsToTheResolvedHuman is NAVI-942's
+// memory half, and it is the point of the whole identity-linking slice stated
+// as a memory fact: a thought a connector attributed to a RESOLVED human acts
+// as that human for principal-scoped memory (ADR 0053 decision 2 — "a thought's
+// acting subject is t.Origin when non-zero"; ADR 0068 decision 5 — the resolved
+// principal rides Origin). The connector principal that carried the event is
+// NOT the partition: a resolved person's notes are the person's, not
+// connector:discord's, and a second connector-resolved thought for a DIFFERENT
+// person does not see them.
+func TestConnectorResolvedThoughtPartitionsToTheResolvedHuman(t *testing.T) {
+	backend := inmem.New()
+	n := partitionNavi(t, backend)
+
+	alice := principal.MustParse("user:alice@example.com")
+	bob := principal.MustParse("user:bob@example.com")
+	// The shape connector.AttributeAuthor produces on a link hit: Origin is the
+	// resolved human, OriginInfo carries the binding facts.
+	aliceTh := &thought.Thought{
+		ID: "t-discord-alice", Prompt: "p", Origin: alice,
+		OriginInfo: thought.OriginInfo{Transport: "discord", Channel: "connector"},
+		Metadata:   map[string]string{"connector": "discord", "author_principal": alice.String()},
+	}
+	bobTh := &thought.Thought{
+		ID: "t-discord-bob", Prompt: "p", Origin: bob,
+		OriginInfo: thought.OriginInfo{Transport: "discord", Channel: "connector"},
+		Metadata:   map[string]string{"connector": "discord", "author_principal": bob.String()},
+	}
+
+	if _, err := dispatchAs(t, n, aliceTh, "stm_write", `{"content":"alice private","scope":"session"}`); err != nil {
+		t.Fatalf("alice stm_write: %v", err)
+	}
+	if _, err := dispatchAs(t, n, aliceTh, "ltm_write", `{"content":"alice archive","scope":"memories"}`); err != nil {
+		t.Fatalf("alice ltm_write: %v", err)
+	}
+	flushTranscripts(t, n)
+
+	// Alice's records land in her partition, never in connector:discord's.
+	recs, err := backend.Memory().Recall(datastore.RecallQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range recs {
+		if r.Subject != alice {
+			t.Fatalf("record %q landed in %s, want the resolved human %s", r.Content, r.Subject, alice)
+		}
+	}
+
+	// Bob, resolved through the SAME connector, reaches none of Alice's notes.
+	out, err := dispatchAs(t, n, bobTh, "ltm_search", `{"query":"alice archive"}`)
+	if err != nil {
+		t.Fatalf("bob ltm_search: %v", err)
+	}
+	if env := decodeSearch(t, out); env.Total != 0 || strings.Contains(out, "alice archive") {
+		t.Fatalf("bob reached alice's partition: %s", out)
+	}
+	// Alice still reaches her own.
+	out, err = dispatchAs(t, n, aliceTh, "ltm_search", `{"query":"alice archive"}`)
+	if err != nil {
+		t.Fatalf("alice ltm_search: %v", err)
+	}
+	if env := decodeSearch(t, out); env.Total != 1 {
+		t.Fatalf("alice search total = %d, want 1 (%s)", env.Total, out)
+	}
+}

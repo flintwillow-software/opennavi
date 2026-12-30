@@ -1638,3 +1638,189 @@ func TestDiscordEnqueueRequireKnownAuthorDropsAnUnlinkedEvent(t *testing.T) {
 		t.Errorf("enqueued %d thoughts, want 0 (dropped)", ts.count())
 	}
 }
+
+// TestDiscordEnqueueMissKeepsTheSubscriptionPrincipal pins the MISS half of
+// ADR 0068 decision 6 (NAVI-942): a resolver IS composed and the subscription
+// DOES resolve authors, but no link matches the speaker, so the thought falls
+// back to the declared service principal and records NO author_principal —
+// absence is what tells a reader the event fell back rather than resolved.
+func TestDiscordEnqueueMissKeepsTheSubscriptionPrincipal(t *testing.T) {
+	c := New(discordCredConfig())
+	ts := &fakeTS{}
+	deps := connector.Deps{
+		Log:           discardLogger(),
+		ThoughtSystem: ts,
+		Identity: connector.IdentityResolverFunc(func(context.Context, connector.ExternalIdentity) (principal.Ref, bool, error) {
+			return principal.Ref{}, false, nil // a miss, not a failure
+		}),
+	}
+	sub := Subscription{
+		Name: "room", Guilds: []string{"g1"}, Events: []EventKind{EventMessageCreate},
+		Principal: principal.MustParse("connector:discord"), ResolveAuthor: true,
+	}
+	ev := inboundEvent{ID: "msg-miss", Guild: "g1", Channel: "c1", ThreadID: "c1", Author: "stranger", AuthorID: "77", Content: "hi"}
+	if err := c.enqueueEvent(context.Background(), deps, sub, EventMessageCreate, ev, time.Now()); err != nil {
+		t.Fatalf("enqueueEvent: %v", err)
+	}
+	got := ts.first()
+	if got == nil {
+		t.Fatal("no thought enqueued; a miss without RequireKnownAuthor must fall back, not drop")
+	}
+	if got.Origin.String() != "connector:discord" {
+		t.Errorf("origin = %q, want the declared service principal on a miss", got.Origin)
+	}
+	if got.Metadata[connector.MetadataAuthorPrincipal] != "" {
+		t.Errorf("author_principal = %q, want absent on a miss", got.Metadata[connector.MetadataAuthorPrincipal])
+	}
+	if got.OriginInfo.Transport != "discord" || got.OriginInfo.Channel != connector.ChannelConnector {
+		t.Errorf("origin info = %+v, want the binding facts even on a miss", got.OriginInfo)
+	}
+}
+
+// TestDiscordEnqueueResolveAuthorOffIgnoresTheResolver pins ADR 0068 decision
+// 4's off-by-default (NAVI-942): with ResolveAuthor unset the connector behaves
+// exactly as it did before the seam existed — the declared service principal
+// and no author_principal — and the composed resolver is never consulted.
+func TestDiscordEnqueueResolveAuthorOffIgnoresTheResolver(t *testing.T) {
+	c := New(discordCredConfig())
+	ts := &fakeTS{}
+	called := 0
+	deps := connector.Deps{
+		Log:           discardLogger(),
+		ThoughtSystem: ts,
+		Identity: connector.IdentityResolverFunc(func(context.Context, connector.ExternalIdentity) (principal.Ref, bool, error) {
+			called++
+			return principal.MustParse("user:alice@example.com"), true, nil
+		}),
+	}
+	sub := Subscription{
+		Name: "room", Guilds: []string{"g1"}, Events: []EventKind{EventMessageCreate},
+		Principal: principal.MustParse("connector:discord"), // ResolveAuthor NOT set
+	}
+	ev := inboundEvent{ID: "msg-off", Guild: "g1", Channel: "c1", ThreadID: "c1", Author: "alice", AuthorID: "42", Content: "hi"}
+	if err := c.enqueueEvent(context.Background(), deps, sub, EventMessageCreate, ev, time.Now()); err != nil {
+		t.Fatalf("enqueueEvent: %v", err)
+	}
+	if called != 0 {
+		t.Errorf("resolver consulted %d times with ResolveAuthor off, want 0", called)
+	}
+	got := ts.first()
+	if got.Origin.String() != "connector:discord" {
+		t.Errorf("origin = %q, want the declared service principal when resolution is off", got.Origin)
+	}
+	if got.Metadata[connector.MetadataAuthorPrincipal] != "" {
+		t.Errorf("author_principal = %q, want absent when resolution is off", got.Metadata[connector.MetadataAuthorPrincipal])
+	}
+}
+
+// TestDiscordEnqueueNilResolverIsUnchanged pins the no-resolver half of ADR
+// 0068 decision 4 (NAVI-942): a subscription declaring ResolveAuthor against a
+// navi that composed no resolver behaves exactly as it did before the seam —
+// the declared service principal, no author_principal — because
+// AttributeAuthor short-circuits on a nil resolver rather than failing.
+func TestDiscordEnqueueNilResolverIsUnchanged(t *testing.T) {
+	c := New(discordCredConfig())
+	ts := &fakeTS{}
+	deps := connector.Deps{Log: discardLogger(), ThoughtSystem: ts} // Identity nil
+	sub := Subscription{
+		Name: "room", Guilds: []string{"g1"}, Events: []EventKind{EventMessageCreate},
+		Principal: principal.MustParse("connector:discord"), ResolveAuthor: true,
+	}
+	ev := inboundEvent{ID: "msg-nil", Guild: "g1", Channel: "c1", ThreadID: "c1", Author: "alice", AuthorID: "42", Content: "hi"}
+	if err := c.enqueueEvent(context.Background(), deps, sub, EventMessageCreate, ev, time.Now()); err != nil {
+		t.Fatalf("enqueueEvent: %v", err)
+	}
+	got := ts.first()
+	if got.Origin.String() != "connector:discord" {
+		t.Errorf("origin = %q, want the declared service principal with no resolver", got.Origin)
+	}
+	if got.Metadata[connector.MetadataAuthorPrincipal] != "" {
+		t.Errorf("author_principal = %q, want absent with no resolver", got.Metadata[connector.MetadataAuthorPrincipal])
+	}
+}
+
+// openThreadConnector builds a connector over a recording thought system with
+// an OPEN thread row for t1 pointing at thoughtID, so the continuation path in
+// enqueueEvent is reachable. It returns the connector and the fake, and
+// installs thoughtID as a live awaiting_input thought unless live is false.
+func openThreadConnector(t *testing.T, ts *fakeTS, thoughtID string, live bool) *Connector {
+	t.Helper()
+	c := New(discordCredConfig())
+	store, err := newThreadStore(nil)
+	if err != nil {
+		t.Fatalf("newThreadStore: %v", err)
+	}
+	c.threads = store
+	c.threads.putThreadThought("room", "g1", "c1", "t1", thoughtID, time.Now())
+	if live {
+		ts.setThought(&thought.Thought{ID: thoughtID, Status: thought.ThoughtAwaitingInput})
+	}
+	return c
+}
+
+// TestDiscordRequireKnownAuthorDropsAnUnlinkedContinuation is the NAVI-942
+// decision that the RequireKnownAuthor drop is decided BEFORE the thread
+// lookup: a message from an UNLINKED speaker in a thread that already has an
+// open conversation is refused rather than delivered into it, so a shared
+// channel's declared control is not silently narrowed to first messages only.
+// The companion below shows the same continuation IS delivered when the
+// subscription does not require a known author, so this is the declaration's
+// effect and not a broken continuation path.
+func TestDiscordRequireKnownAuthorDropsAnUnlinkedContinuation(t *testing.T) {
+	ts := &fakeTS{}
+	threadID := threadThoughtID("room", "g1", "c1", "t1")
+	c := openThreadConnector(t, ts, threadID, true)
+	deps := connector.Deps{
+		Log:           discardLogger(),
+		ThoughtSystem: ts,
+		Identity: connector.IdentityResolverFunc(func(context.Context, connector.ExternalIdentity) (principal.Ref, bool, error) {
+			return principal.Ref{}, false, nil // the second speaker is not linked
+		}),
+	}
+	sub := Subscription{
+		Name: "room", Guilds: []string{"g1"}, Events: []EventKind{EventMessageCreate},
+		Principal: principal.MustParse("connector:discord"), ResolveAuthor: true, RequireKnownAuthor: true,
+	}
+	ev := inboundEvent{ID: "msg-cont", Guild: "g1", Channel: "c1", ParentChannel: "c1", ThreadID: "t1", Author: "stranger", AuthorID: "99", Content: "me too"}
+	if err := c.enqueueEvent(context.Background(), deps, sub, EventMessageCreate, ev, time.Now()); err != nil {
+		t.Fatalf("enqueueEvent returned %v, want a handled drop", err)
+	}
+	if got := ts.responds() + ts.routes(); got != 0 {
+		t.Errorf("delivered %d messages into the conversation, want 0 (the unlinked speaker is dropped)", got)
+	}
+	if got := ts.count(); got != 0 {
+		t.Errorf("enqueued %d thoughts, want 0 (dropped, not reopened)", got)
+	}
+}
+
+// TestDiscordUnlinkedContinuationIsDeliveredWithoutRequireKnown is the control
+// for the drop above: the SAME unlinked continuation, in a subscription that
+// does not require a known author, falls back to the declared service principal
+// and is delivered into the open conversation. It proves the drop is the
+// declaration's doing and not a continuation path that never worked.
+func TestDiscordUnlinkedContinuationIsDeliveredWithoutRequireKnown(t *testing.T) {
+	ts := &fakeTS{}
+	threadID := threadThoughtID("room", "g1", "c1", "t1")
+	c := openThreadConnector(t, ts, threadID, true)
+	deps := connector.Deps{
+		Log:           discardLogger(),
+		ThoughtSystem: ts,
+		Identity: connector.IdentityResolverFunc(func(context.Context, connector.ExternalIdentity) (principal.Ref, bool, error) {
+			return principal.Ref{}, false, nil
+		}),
+	}
+	sub := Subscription{
+		Name: "room", Guilds: []string{"g1"}, Events: []EventKind{EventMessageCreate},
+		Principal: principal.MustParse("connector:discord"), ResolveAuthor: true, // no RequireKnownAuthor
+	}
+	ev := inboundEvent{ID: "msg-cont-ok", Guild: "g1", Channel: "c1", ParentChannel: "c1", ThreadID: "t1", Author: "stranger", AuthorID: "99", Content: "me too"}
+	if err := c.enqueueEvent(context.Background(), deps, sub, EventMessageCreate, ev, time.Now()); err != nil {
+		t.Fatalf("enqueueEvent: %v", err)
+	}
+	if got := ts.responds(); got != 1 {
+		t.Errorf("responded %d times, want 1 (a miss falls back and the continuation is delivered)", got)
+	}
+	if got := ts.count(); got != 0 {
+		t.Errorf("enqueued %d thoughts, want 0 (a continuation never opens a second thought)", got)
+	}
+}
