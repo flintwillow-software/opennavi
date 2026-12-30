@@ -233,6 +233,13 @@ func (l *peerLink) Start(ctx context.Context, deps connector.Deps) error {
 	// not lost mail.
 	l.loadOutbox()
 
+	// Restore the durable INBOX before any envelope can be accepted: the
+	// per-sender ordering high-water and the seen-id set a previous process
+	// persisted, so a restart RESUMES ordering instead of resetting it — the
+	// next envelope from a peer is delivered, not buffered as a permanent gap
+	// (ADR 0071 decision 5).
+	l.loadInbox()
+
 	// Drain the outbox on the retry cadence.
 	go l.outboxLoop(run)
 
@@ -727,11 +734,23 @@ func (l *peerLink) accept(sealed []byte, via string) (*Envelope, error) {
 		l.order[env.From] = env.Seq
 		l.seenIDs[env.ID] = true
 		l.mu.Unlock()
+		// The mark and the seen id are persisted at DELIVERY and nowhere else
+		// (ADR 0071 decision 6): the mark is a FLOOR, never a claim, so a
+		// genuine gap stays un-marked and still buffers after a restart. An
+		// envelope that is only BUFFERED is deliberately NOT recorded as seen —
+		// the buffer itself is memory-resident (open question 1), so marking an
+		// undelivered id seen would make its post-restart redelivery collide on
+		// the id dedup and be silently dropped.
+		l.persistInboxOrder(from, env.Seq)
+		l.persistInboxSeen(from, env)
 		l.inbound(env, via)
 		l.drainBuffer(env.From)
 	case env.Seq > expected:
 		// A gap: hold until the missing sequences arrive (at-least-once
-		// retries and mailboxes reorder; the conversation must not).
+		// retries and mailboxes reorder; the conversation must not). Nothing is
+		// persisted here — the envelope has not been delivered, so it is not
+		// marked (decision 6) and it is not recorded seen, so a redelivery after
+		// a restart buffers exactly as it would have before the crash.
 		if len(l.buffer[env.From]) < inboxBuffer {
 			l.buffer[env.From] = append(l.buffer[env.From], env)
 		}
@@ -766,6 +785,13 @@ func (l *peerLink) drainBuffer(from string) {
 		l.seenIDs[e.ID] = true
 		l.buffer[from] = append(buf[:idx], buf[idx+1:]...)
 		l.mu.Unlock()
+		if ref, err := principal.Parse(from); err == nil {
+			// The drained envelope is now DELIVERED: advance the mark to its
+			// sequence and record the seen id, exactly as the in-order arm does
+			// (ADR 0071 decision 6 — the mark is written only at delivery).
+			l.persistInboxOrder(ref, e.Seq)
+			l.persistInboxSeen(ref, e)
+		}
 		l.inbound(e, "reordered")
 	}
 }
@@ -939,6 +965,103 @@ func (l *peerLink) loadOutbox() {
 	l.mu.Unlock()
 	if restored > 0 || dropped > 0 {
 		l.deps.Log.Info("peer-link: durable outbox restored", "restored", restored, "expired", dropped)
+	}
+}
+
+// ── durable inbox (ADR 0071) ─────────────────────────────────────────────
+//
+// The in-memory maps above are the hot path; these helpers are the restart
+// seam beneath them, mirroring the durable-outbox helpers. A navi with no
+// datastore bound (ADR 0011) runs memory-only — a restart then resets
+// ordering, which is the older behaviour (ADR 0071 decision 7).
+
+// persistInboxOrder writes the receiver's per-sender ordering high-water mark
+// durably. It is the SYNCHRONOUS path: the mark is what makes a restart resume
+// ordering rather than buffer the next envelope as a permanent gap, so the one
+// write the defect turns on is not left to the writer's unflushed tail. It is
+// called only at delivery (ADR 0071 decision 6), never when an envelope is
+// merely buffered.
+func (l *peerLink) persistInboxOrder(from principal.Ref, seq uint64) {
+	if !l.outboxAvailable() {
+		return
+	}
+	if err := l.ds.SaveInboxOrder(l.id.Ref(), from, seq); err != nil {
+		l.deps.Log.Error("peer-link: inbox ordering mark could not be persisted; a restart may re-buffer",
+			"peer", from, "seq", seq, "err", err)
+	}
+}
+
+// persistInboxSeen stages one DELIVERED envelope id on the ordered writer. It
+// is asynchronous: a lost write costs a redelivery, and the deterministic
+// inbound id (peer-<from>-<envelope id>) makes that redelivery collide on the
+// queue rather than duplicate a thought (ADR 0071 decision 3). Only a
+// delivered envelope is ever recorded seen — an undelivered (buffered) one is
+// not, so its redelivery after a restart is not swallowed by the id dedup.
+func (l *peerLink) persistInboxSeen(from principal.Ref, env *Envelope) {
+	if !l.outboxAvailable() {
+		return
+	}
+	l.ds.StageInboxSeen(l.id.Ref(), datastore.SeenID{ID: env.ID, From: from, Seq: env.Seq})
+}
+
+// removeInboxSeen drops one seen id durably (the load-time prune). It is
+// asynchronous: a lost removal costs at most a stale entry the next load
+// prunes again.
+func (l *peerLink) removeInboxSeen(id string) {
+	if !l.outboxAvailable() {
+		return
+	}
+	l.ds.DeleteInboxSeen(l.id.Ref(), id)
+}
+
+// loadInbox restores the receiver state a previous process persisted. It runs
+// at Start, before the receive path can see an envelope:
+//
+//   - order[from] is restored from the per-sender high-water, so a peer's next
+//     envelope resumes at mark+1 instead of buffering as a gap;
+//   - the seen set is restored, so a redelivery collides on the deterministic
+//     inbound id rather than duplicating a thought;
+//   - a seen entry at or below its sender's mark is PRUNED (and removed from
+//     the store): the monotone sequence means the mark alone catches a
+//     redelivery at or below it, so what the set adds is the belt-and-braces
+//     case where the mark write was lost in the writer's unflushed tail while
+//     the seen write landed (ADR 0071 decision 4).
+func (l *peerLink) loadInbox() {
+	if !l.outboxAvailable() {
+		return
+	}
+	marks, err := l.ds.LoadInboxOrder(l.id.Ref())
+	if err != nil {
+		l.deps.Log.Error("peer-link: inbox ordering marks could not be loaded", "err", err)
+	}
+	seen, err := l.ds.LoadInboxSeen(l.id.Ref())
+	if err != nil {
+		l.deps.Log.Error("peer-link: inbox seen ids could not be loaded", "err", err)
+	}
+	var restored, pruned int
+	l.mu.Lock()
+	for peer, seq := range marks {
+		if seq > l.order[peer] {
+			l.order[peer] = seq
+			restored++
+		}
+	}
+	for _, rec := range seen {
+		// Prune what the sender's mark already covers: a redelivery at or
+		// below the mark is caught by the mark, so the id is redundant.
+		if mark, ok := l.order[rec.From.String()]; ok && rec.Seq <= mark {
+			pruned++
+			l.mu.Unlock()
+			l.removeInboxSeen(rec.ID)
+			l.mu.Lock()
+			continue
+		}
+		l.seenIDs[rec.ID] = true
+	}
+	l.mu.Unlock()
+	if restored > 0 || pruned > 0 {
+		l.deps.Log.Info("peer-link: durable inbox restored",
+			"peers", restored, "seen", len(seen)-pruned, "pruned", pruned)
 	}
 }
 
