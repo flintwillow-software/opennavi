@@ -6,7 +6,8 @@
 // A navi declares its candidate backends at build time (navi.Datastores)
 // and selects the active one at runtime. Consumers never depend on "the
 // datastore": they take a per-aggregate view — thought/transcript, tool
-// state, memory, or the peer outbox — and cannot tell which backend serves it. Handles are
+// state, memory, the peer outbox, or the peer inbox — and cannot tell which
+// backend serves it. Handles are
 // views, not backends (ADR 0011 decision 4): the same *Datastore handle
 // resolves to whichever compiled candidate is activated, so retargeting
 // storage is config, not an ABI change.

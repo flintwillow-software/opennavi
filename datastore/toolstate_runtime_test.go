@@ -122,6 +122,7 @@ func (b fakeBackend) Thoughts() Thoughts   { return nil }
 func (b fakeBackend) ToolState() ToolState { return b.sink }
 func (b fakeBackend) Memory() Memory       { return nil }
 func (b fakeBackend) Outbox() PeerOutbox   { return nil }
+func (b fakeBackend) Inbox() PeerInbox     { return nil }
 
 func testHandle(sink *fakeSink, cfg WriterConfig) *Datastore {
 	h := NewDatastore()

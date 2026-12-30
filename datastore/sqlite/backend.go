@@ -62,6 +62,7 @@ func (s *Store) Thoughts() datastore.Thoughts   { return &ThoughtStore{store: s}
 func (s *Store) ToolState() datastore.ToolState { return &StatefulStore{db: s.db} }
 func (s *Store) Memory() datastore.Memory       { return &MemoryStore{store: s} }
 func (s *Store) Outbox() datastore.PeerOutbox   { return &OutboxStore{db: s.db} }
+func (s *Store) Inbox() datastore.PeerInbox     { return &InboxStore{db: s.db} }
 
 // VectorStore exposes the optional vector capability (ADR 0040 decision 7) as
 // its own accessor rather than as a method on the Memory view: it is a
