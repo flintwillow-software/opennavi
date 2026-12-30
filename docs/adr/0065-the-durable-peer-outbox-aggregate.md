@@ -173,14 +173,17 @@ aggregate a *queue* rather than a single slot.
 
 ## Open questions
 
-1. **The receiver's dedupe and order state is still in memory.** `seenIDs`,
-   `order`, and `buffer` live in the receiver's peer link, so a receiver restart
-   resets `order[from]` to zero and the next envelope (say seq 8) is buffered as
-   a gap and never delivered. The sender-side high-water of Decision 3 fixes the
-   *sender*-restart case only. A `peer_inbox` aggregate is the follow-up; it is
-   not this aggregate. (A receiver restart does **not** duplicate a thought: the
-   inbound id is deterministic — `peer-<from>-<envelope id>` — so a redelivery
-   collides on the queue.)
+1. **The receiver's dedupe and order state is still in memory — SETTLED by
+   [ADR 0071](./0071-receiver-peer-inbox-durability.md).** `seenIDs`, `order`,
+   and `buffer` lived in the receiver's peer link, so a receiver restart reset
+   `order[from]` to zero and the next envelope (say seq 8) was buffered as a gap
+   and never delivered. The sender-side high-water of Decision 3 fixes the
+   *sender*-restart case only; the receiver-side counterpart is the `peer_inbox`
+   aggregate ADR 0071 defines — a mark per sender (`peer_inbox/order/<peer>`) and
+   a seen-id set (`peer_inbox/seen/<id>`), scoped on the receiving navi. (A
+   receiver restart does **not** duplicate a thought: the inbound id is
+   deterministic — `peer-<from>-<envelope id>` — so a redelivery collides on the
+   queue, which is what lets the seen set be written asynchronously.)
 2. **Whether the outbox should be compacted or pruned beyond expiry** — a
    long-lived sender's store holds only unacked messages, which expiry already
    bounds, so whether an explicit compaction is ever wanted is not settled.
@@ -204,3 +207,5 @@ aggregate a *queue* rather than a single slot.
 - `datastore/peeroutbox.go`, `datastore/handle.go`, `navi/peerlink.go` — the
   contract, the handle, and the peer link this record governs
 - NAVI-760 — the increment; the durable outbox ADR 0059 decision 3 owed
+- [ADR 0071](./0071-receiver-peer-inbox-durability.md) — the receiver-side
+  counterpart; it settles this record's open question 1
