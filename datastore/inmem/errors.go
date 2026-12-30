@@ -29,6 +29,10 @@ func notFoundOutbox(from principal.Ref, id string) error {
 	return fmt.Errorf("inmem: peer outbox for %s: %w (id %s)", from, datastore.ErrOutboxNotFound, id)
 }
 
+func notFoundInbox(owner principal.Ref, id string) error {
+	return fmt.Errorf("inmem: peer inbox for %s: %w (id %s)", owner, datastore.ErrInboxNotFound, id)
+}
+
 func notFoundMemory(id string) error {
 	return fmt.Errorf("inmem: memory %s: %w", id, datastore.ErrMemoryNotFound)
 }

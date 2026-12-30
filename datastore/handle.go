@@ -25,6 +25,7 @@ type Datastore struct {
 	toolState ToolState
 	memory    Memory
 	outbox    PeerOutbox
+	inbox     PeerInbox
 	writer    *Writer
 	writerCfg WriterConfig
 	claimed   bool
@@ -50,6 +51,7 @@ func (d *Datastore) Bind(b Backend) {
 	d.memory = b.Memory()
 	d.toolState = newToolStateRAM(b.ToolState(), w.Submit)
 	d.outbox = b.Outbox()
+	d.inbox = b.Inbox()
 }
 
 // SetWriterConfig configures the ordered writer. It must be called before
@@ -173,6 +175,17 @@ func (d *Datastore) Outbox() PeerOutbox {
 	return peerOutboxHandle{d}
 }
 
+// Inbox returns the durable peer inbox view. Calling it claims the handle.
+//
+// Like the outbox it is NOT wrapped in a RAM-first layer: the peer link
+// already holds the receiver's dedup and ordering state in memory (it must, to
+// order on the hot path), so the view is the persistence mechanism beneath
+// that state rather than the read path (ADR 0071).
+func (d *Datastore) Inbox() PeerInbox {
+	d.claim()
+	return peerInboxHandle{d}
+}
+
 // VectorStore returns the active backend's optional vector index, or nil when
 // it has none (ADR 0040 decision 7).
 //
@@ -248,6 +261,15 @@ func (d *Datastore) outboxView() (PeerOutbox, error) {
 		return nil, ErrUnbound
 	}
 	return d.outbox, nil
+}
+
+func (d *Datastore) inboxView() (PeerInbox, error) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if d.inbox == nil {
+		return nil, ErrUnbound
+	}
+	return d.inbox, nil
 }
 
 func (d *Datastore) memoryView() (Memory, error) {
@@ -396,6 +418,97 @@ func (d *Datastore) LoadOutboxSeqs(from principal.Ref) (map[string]uint64, error
 		return nil, ErrUnbound
 	}
 	return backend.Outbox().LoadSeqHighWater(from)
+}
+
+// ── peer-inbox persistence (ADR 0071) ───────────────────────────────────
+//
+// These mirror the peer-outbox helpers: they feed the ordered writer and read
+// the bound backend, and they do NOT claim the handle, so a navi that runs
+// without a datastore keeps the memory-only receiver (ADR 0071 decision 7).
+//
+// The key spaces are the two the aggregate defines. A seen-id write is PER
+// MESSAGE — peer_inbox/seen/<id> — because the ordered writer coalesces by key
+// and REPLACES, so a single whole-set key would keep one id and lose the rest.
+// The high-water mark is PER PEER — peer_inbox/order/<peer> — where replace
+// semantics is correct (latest wins).
+
+// SaveInboxSeen persists one processed envelope id synchronously, ordered
+// after queued work. It is the synchronous path because the seen set is the
+// receiver's dedup record and losing it costs a redelivery — which the
+// deterministic inbound id absorbs, so the ASYNC StageInboxSeen is the
+// delivery-path default.
+func (d *Datastore) SaveInboxSeen(owner principal.Ref, rec SeenID) error {
+	return d.SubmitSync(Write{
+		Aggregate: AggregatePeerInbox,
+		Key:       "peer_inbox/seen/" + rec.ID,
+		Apply:     func(b Backend) error { return b.Inbox().SaveSeen(owner, rec) },
+	})
+}
+
+// StageInboxSeen stages a seen-id write on the ordered writer. It returns
+// immediately: a lost write costs a redelivery that collides on the
+// deterministic inbound id, so it does not need the synchronous path.
+func (d *Datastore) StageInboxSeen(owner principal.Ref, rec SeenID) {
+	d.Submit(Write{
+		Aggregate: AggregatePeerInbox,
+		Key:       "peer_inbox/seen/" + rec.ID,
+		Apply:     func(b Backend) error { return b.Inbox().SaveSeen(owner, rec) },
+	})
+}
+
+// DeleteInboxSeen removes one seen id (the prune path), staged on the ordered
+// writer under the same per-message key.
+func (d *Datastore) DeleteInboxSeen(owner principal.Ref, id string) {
+	d.Submit(Write{
+		Aggregate: AggregatePeerInbox,
+		Key:       "peer_inbox/seen/" + id,
+		Apply:     func(b Backend) error { return b.Inbox().RemoveSeen(owner, id) },
+	})
+}
+
+// SaveInboxOrder persists the receiver's per-sender ordering high-water mark
+// SYNCHRONOUSLY, ordered after queued work. The mark is the restart seam that
+// fixes the permanent-gap defect, so it takes the durability path: it is
+// written only at delivery (ADR 0071 decision 6), never speculatively.
+func (d *Datastore) SaveInboxOrder(owner, peer principal.Ref, seq uint64) error {
+	return d.SubmitSync(Write{
+		Aggregate: AggregatePeerInbox,
+		Key:       "peer_inbox/order/" + peer.String(),
+		Apply:     func(b Backend) error { return b.Inbox().SaveOrderHighWater(owner, peer, seq) },
+	})
+}
+
+// StageInboxOrder stages the per-sender high-water mark on the ordered writer.
+// The key is per peer, where replace semantics is correct.
+func (d *Datastore) StageInboxOrder(owner, peer principal.Ref, seq uint64) {
+	d.Submit(Write{
+		Aggregate: AggregatePeerInbox,
+		Key:       "peer_inbox/order/" + peer.String(),
+		Apply:     func(b Backend) error { return b.Inbox().SaveOrderHighWater(owner, peer, seq) },
+	})
+}
+
+// LoadInboxSeen returns the receiver's seen ids, or ErrUnbound before Bind.
+func (d *Datastore) LoadInboxSeen(owner principal.Ref) ([]SeenID, error) {
+	d.mu.RLock()
+	backend := d.backend
+	d.mu.RUnlock()
+	if backend == nil {
+		return nil, ErrUnbound
+	}
+	return backend.Inbox().LoadSeen(owner)
+}
+
+// LoadInboxOrder returns the receiver's per-sender high-water marks, keyed by
+// peer reference string, or ErrUnbound before Bind.
+func (d *Datastore) LoadInboxOrder(owner principal.Ref) (map[string]uint64, error) {
+	d.mu.RLock()
+	backend := d.backend
+	d.mu.RUnlock()
+	if backend == nil {
+		return nil, ErrUnbound
+	}
+	return backend.Inbox().LoadOrderHighWater(owner)
 }
 
 // cloneOutboxRecord copies a record so a backend never aliases caller memory:
@@ -578,6 +691,48 @@ func (h peerOutboxHandle) LoadSeqHighWater(from principal.Ref) (map[string]uint6
 		return nil, err
 	}
 	return v.LoadSeqHighWater(from)
+}
+
+type peerInboxHandle struct{ d *Datastore }
+
+func (h peerInboxHandle) SaveSeen(owner principal.Ref, rec SeenID) error {
+	v, err := h.d.inboxView()
+	if err != nil {
+		return err
+	}
+	return v.SaveSeen(owner, rec)
+}
+
+func (h peerInboxHandle) RemoveSeen(owner principal.Ref, id string) error {
+	v, err := h.d.inboxView()
+	if err != nil {
+		return err
+	}
+	return v.RemoveSeen(owner, id)
+}
+
+func (h peerInboxHandle) LoadSeen(owner principal.Ref) ([]SeenID, error) {
+	v, err := h.d.inboxView()
+	if err != nil {
+		return nil, err
+	}
+	return v.LoadSeen(owner)
+}
+
+func (h peerInboxHandle) SaveOrderHighWater(owner, peer principal.Ref, seq uint64) error {
+	v, err := h.d.inboxView()
+	if err != nil {
+		return err
+	}
+	return v.SaveOrderHighWater(owner, peer, seq)
+}
+
+func (h peerInboxHandle) LoadOrderHighWater(owner principal.Ref) (map[string]uint64, error) {
+	v, err := h.d.inboxView()
+	if err != nil {
+		return nil, err
+	}
+	return v.LoadOrderHighWater(owner)
 }
 
 type memoryHandle struct{ d *Datastore }

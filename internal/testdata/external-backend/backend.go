@@ -33,6 +33,8 @@ type Backend struct {
 	memories    map[string]datastore.MemoryRecord
 	outboxMsgs  map[principal.Ref]map[string]datastore.PeerOutboxRecord
 	outboxSeqs  map[principal.Ref]map[string]uint64
+	inboxSeen   map[principal.Ref]map[string]datastore.SeenID
+	inboxOrder  map[principal.Ref]map[string]uint64
 }
 
 // New returns an empty backend.
@@ -45,6 +47,8 @@ func New() *Backend {
 		memories:    map[string]datastore.MemoryRecord{},
 		outboxMsgs:  map[principal.Ref]map[string]datastore.PeerOutboxRecord{},
 		outboxSeqs:  map[principal.Ref]map[string]uint64{},
+		inboxSeen:   map[principal.Ref]map[string]datastore.SeenID{},
+		inboxOrder:  map[principal.Ref]map[string]uint64{},
 	}
 }
 
@@ -64,6 +68,7 @@ func (b *Backend) Thoughts() datastore.Thoughts   { return thoughts{b} }
 func (b *Backend) ToolState() datastore.ToolState { return toolState{b} }
 func (b *Backend) Memory() datastore.Memory       { return memory{b} }
 func (b *Backend) Outbox() datastore.PeerOutbox   { return outbox{b} }
+func (b *Backend) Inbox() datastore.PeerInbox     { return inbox{b} }
 
 // ── thought/transcript ──────────────────────────────────────────────────
 

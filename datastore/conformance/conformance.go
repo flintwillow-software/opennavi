@@ -61,6 +61,7 @@ func Run(t *testing.T, open OpenFunc) {
 	t.Run("ToolState", func(t *testing.T) { ToolState(t, open) })
 	t.Run("Memory", func(t *testing.T) { Memory(t, open) })
 	t.Run("PeerOutbox", func(t *testing.T) { PeerOutbox(t, open) })
+	t.Run("PeerInbox", func(t *testing.T) { PeerInbox(t, open) })
 	t.Run("ThroughTheHandle", func(t *testing.T) { ThroughTheHandle(t, open) })
 	t.Run("ConcurrentAccess", func(t *testing.T) { ConcurrentAccess(t, open) })
 }
@@ -1006,6 +1007,173 @@ func PeerOutbox(t *testing.T, open OpenFunc) {
 	})
 }
 
+// ── peer inbox aggregate ───────────────────────────────────────────────
+
+// PeerInbox asserts the durable peer inbox behaviour: a seen id round-trips,
+// per-id keys do NOT coalesce (the defect ADR 0071 decision 2 exists to
+// prevent), removal is its own write that reports an unknown id rather than
+// succeeding silently, receivers are scoped apart, the ordering high-water mark
+// is latest-wins, and an empty read is an empty slice and no error.
+func PeerInbox(t *testing.T, open OpenFunc) {
+	alice := principal.MustParse("navi:alice")
+	bob := principal.MustParse("navi:bob")
+	carol := principal.MustParse("navi:carol")
+
+	t.Run("SeenRoundTrip", func(t *testing.T) {
+		v := mustOpen(t, open).Inbox()
+
+		want := datastore.SeenID{ID: "env-1", From: bob, Seq: 3}
+		if err := v.SaveSeen(alice, want); err != nil {
+			t.Fatalf("SaveSeen: %v", err)
+		}
+		if err := v.SaveSeen(alice, datastore.SeenID{ID: "env-2", From: bob, Seq: 4}); err != nil {
+			t.Fatalf("SaveSeen: %v", err)
+		}
+
+		got, err := v.LoadSeen(alice)
+		if err != nil {
+			t.Fatalf("LoadSeen: %v", err)
+		}
+		if len(got) != 2 {
+			t.Fatalf("LoadSeen = %d records, want 2", len(got))
+		}
+		// Ordered by id, so the result is deterministic.
+		if got[0].ID != "env-1" || got[1].ID != "env-2" {
+			t.Fatalf("LoadSeen order = [%s %s], want id order", got[0].ID, got[1].ID)
+		}
+		if got[0].From != bob || got[0].Seq != 3 {
+			t.Errorf("record = %+v, want from %s seq 3", got[0], bob)
+		}
+
+		// An empty receiver has nothing seen and no error.
+		if got, err := v.LoadSeen(bob); err != nil || len(got) != 0 {
+			t.Errorf("LoadSeen(empty receiver) = %d records (%v), want 0 and no error", len(got), err)
+		}
+	})
+
+	t.Run("PerIDKeysDoNotCoalesce", func(t *testing.T) {
+		v := mustOpen(t, open).Inbox()
+
+		// Three DISTINCT ids from the same sender: the whole point of the
+		// per-id key is that none is lost.
+		for i, id := range []string{"s-a", "s-b", "s-c"} {
+			if err := v.SaveSeen(alice, datastore.SeenID{ID: id, From: bob, Seq: uint64(i + 1)}); err != nil {
+				t.Fatalf("SaveSeen(%s): %v", id, err)
+			}
+		}
+		got, err := v.LoadSeen(alice)
+		if err != nil {
+			t.Fatalf("LoadSeen: %v", err)
+		}
+		if len(got) != 3 {
+			t.Fatalf("LoadSeen = %d records, want 3: distinct ids must NOT coalesce (ADR 0071 decision 2)", len(got))
+		}
+
+		// The SAME id written twice is one record: a redelivery is idempotent.
+		if err := v.SaveSeen(alice, datastore.SeenID{ID: "s-a", From: bob, Seq: 9}); err != nil {
+			t.Fatalf("SaveSeen(same id): %v", err)
+		}
+		got, err = v.LoadSeen(alice)
+		if err != nil {
+			t.Fatalf("LoadSeen: %v", err)
+		}
+		if len(got) != 3 {
+			t.Fatalf("LoadSeen = %d records, want 3: rewriting one id must not add a record", len(got))
+		}
+		for _, rec := range got {
+			if rec.ID == "s-a" && rec.Seq != 9 {
+				t.Errorf("rewritten record = %+v, want the newer sequence", rec)
+			}
+		}
+	})
+
+	t.Run("RemoveIsItsOwnWrite", func(t *testing.T) {
+		v := mustOpen(t, open).Inbox()
+
+		for i, id := range []string{"keep", "drop"} {
+			if err := v.SaveSeen(alice, datastore.SeenID{ID: id, From: bob, Seq: uint64(i + 1)}); err != nil {
+				t.Fatalf("SaveSeen(%s): %v", id, err)
+			}
+		}
+		if err := v.RemoveSeen(alice, "drop"); err != nil {
+			t.Fatalf("RemoveSeen: %v", err)
+		}
+		got, err := v.LoadSeen(alice)
+		if err != nil {
+			t.Fatalf("LoadSeen: %v", err)
+		}
+		if len(got) != 1 || got[0].ID != "keep" {
+			t.Fatalf("after remove = %+v, want exactly the other id", got)
+		}
+
+		// Removing an unknown id is a sentinel, not a silent success.
+		if err := v.RemoveSeen(alice, "drop"); !errors.Is(err, datastore.ErrInboxNotFound) {
+			t.Errorf("RemoveSeen(unknown) = %v, want ErrInboxNotFound", err)
+		}
+	})
+
+	t.Run("PerReceiverScoping", func(t *testing.T) {
+		v := mustOpen(t, open).Inbox()
+
+		// The SAME id under two receivers: each sees only its own.
+		if err := v.SaveSeen(alice, datastore.SeenID{ID: "shared", From: carol, Seq: 1}); err != nil {
+			t.Fatalf("SaveSeen(alice): %v", err)
+		}
+		if err := v.SaveSeen(bob, datastore.SeenID{ID: "shared", From: carol, Seq: 2}); err != nil {
+			t.Fatalf("SaveSeen(bob): %v", err)
+		}
+		gotA, err := v.LoadSeen(alice)
+		if err != nil || len(gotA) != 1 || gotA[0].Seq != 1 {
+			t.Fatalf("alice sees %+v (%v), want only her own record", gotA, err)
+		}
+		gotB, err := v.LoadSeen(bob)
+		if err != nil || len(gotB) != 1 || gotB[0].Seq != 2 {
+			t.Fatalf("bob sees %+v (%v), want only his own record", gotB, err)
+		}
+
+		// Removing one receiver's copy leaves the other's.
+		if err := v.RemoveSeen(alice, "shared"); err != nil {
+			t.Fatalf("RemoveSeen(alice): %v", err)
+		}
+		if got, err := v.LoadSeen(bob); err != nil || len(got) != 1 {
+			t.Fatalf("bob's record disappeared with alice's: %+v (%v)", got, err)
+		}
+	})
+
+	t.Run("OrderHighWater", func(t *testing.T) {
+		v := mustOpen(t, open).Inbox()
+
+		if got, err := v.LoadOrderHighWater(alice); err != nil || len(got) != 0 {
+			t.Fatalf("LoadOrderHighWater(empty) = %v (%v), want empty", got, err)
+		}
+		if err := v.SaveOrderHighWater(alice, bob, 3); err != nil {
+			t.Fatalf("SaveOrderHighWater: %v", err)
+		}
+		if err := v.SaveOrderHighWater(alice, bob, 7); err != nil {
+			t.Fatalf("SaveOrderHighWater: %v", err)
+		}
+		if err := v.SaveOrderHighWater(alice, carol, 2); err != nil {
+			t.Fatalf("SaveOrderHighWater: %v", err)
+		}
+		got, err := v.LoadOrderHighWater(alice)
+		if err != nil {
+			t.Fatalf("LoadOrderHighWater: %v", err)
+		}
+		// Replace is the right semantics for a high-water mark: latest wins.
+		if got[bob.String()] != 7 {
+			t.Errorf("mark for %s = %d, want 7 (latest wins)", bob, got[bob.String()])
+		}
+		if got[carol.String()] != 2 {
+			t.Errorf("mark for %s = %d, want 2 (peers are independent)", carol, got[carol.String()])
+		}
+
+		// Per-receiver scoped: bob has no marks of his own.
+		if other, err := v.LoadOrderHighWater(bob); err != nil || len(other) != 0 {
+			t.Errorf("LoadOrderHighWater(bob) = %v (%v), want empty", other, err)
+		}
+	})
+}
+
 // ── the runtime's write path ────────────────────────────────────────────
 
 // ThroughTheHandle drives the backend the way the runtime does — staged on
@@ -1089,6 +1257,33 @@ func ThroughTheHandle(t *testing.T, open OpenFunc) {
 	seqs, err := d.LoadOutboxSeqs(sender)
 	if err != nil || seqs[recipient.String()] != 2 {
 		t.Fatalf("seq high-water through the handle = %v (%v), want 2 for %s", seqs, err, recipient)
+	}
+
+	// The peer inbox on the same path: a seen id staged on the ordered writer
+	// under its PER-ID key, and the per-sender mark, read back through the
+	// handle's views. This proves the aggregate is reachable through the handle
+	// and that the writer's key path carries distinct seen ids distinctly.
+	receiver := principal.MustParse("navi:handle-receiver")
+	sender2 := principal.MustParse("navi:handle-sender2")
+	for i, id := range []string{"inbox-1", "inbox-2"} {
+		d.StageInboxSeen(receiver, datastore.SeenID{ID: id, From: sender2, Seq: uint64(i + 1)})
+	}
+	if err := d.SaveInboxOrder(receiver, sender2, 2); err != nil {
+		t.Fatalf("SaveInboxOrder: %v", err)
+	}
+	if err := d.FlushWrites(); err != nil {
+		t.Fatalf("FlushWrites: %v", err)
+	}
+	seen, err := d.Inbox().LoadSeen(receiver)
+	if err != nil {
+		t.Fatalf("LoadSeen through the handle: %v", err)
+	}
+	if len(seen) != 2 {
+		t.Fatalf("inbox through the handle has %d seen ids, want 2 (distinct keys must not coalesce)", len(seen))
+	}
+	marks, err := d.LoadInboxOrder(receiver)
+	if err != nil || marks[sender2.String()] != 2 {
+		t.Fatalf("inbox order through the handle = %v (%v), want 2 for %s", marks, err, sender2)
 	}
 }
 
