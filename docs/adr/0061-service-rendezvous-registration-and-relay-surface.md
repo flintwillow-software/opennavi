@@ -297,6 +297,9 @@ Three pieces already exist and this record reuses rather than reinvents:
    settled here.
 4. **Whether a navi registers itself** — ADR 0032 open question 5, and the
    reason U3 wires no navi-as-provider registration.
+   Settled: a navi registers itself only when its operator declares it
+   ([ADR 0064](./0064-navi-as-a-service-provider.md) decision 4), and the
+   declaration spelling and cadence are [ADR 0067](./0067-navi-service-registration.md).
 5. **The onboarding flow's shape** (ADR 0032 open question 4): the discovery
    tool is decided (decision 8); whether the grant is a portal view or a
    composition/config change follows ADR 0042 decision 11's precedent (trust

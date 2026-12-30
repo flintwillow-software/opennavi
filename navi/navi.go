@@ -178,6 +178,20 @@ type Navi struct {
 	serviceDecl     *service.Declaration
 	serviceProvider *serviceProvider
 
+	// serviceRegistrationOn / serviceRegistrationRelays / serviceRegistration
+	// are the navi-as-publisher declaration (WithServiceRegistration, ADR 0064
+	// decision 4): the rendezvous relays this navi PUBLISHES its served service
+	// to. Absent the option nothing registers — the provider stays direct-only,
+	// byte-for-byte unchanged, the fail-closed default — and
+	// serviceRegistration is the running door, resolved at serve. The TTL and
+	// the pusher are seams a test shortens/replaces.
+	serviceRegistrationOn      bool
+	serviceRegistrationRelays  []string
+	serviceRegistration        *serviceRegistration
+	serviceRegistrationTTL     time.Duration
+	serviceRegistrationRefresh time.Duration
+	serviceRegistrationPusher  registrationPusher
+
 	// shortTermMemory records the WithShortTermMemory declaration.
 	shortTermMemory bool
 	// longMemory is the searched long-term memory tier (ADR 0037 decision 2),
@@ -750,6 +764,12 @@ func (n *Navi) validate() error {
 	if err := n.validateDefaultModel(); err != nil {
 		return err
 	}
+	// The declared registration, when there is one (ADR 0064 decision 4): it
+	// must name a relay, have a service to register, and declare a scope. A
+	// no-op when nothing is declared, so a direct-only navi is unchanged.
+	if err := n.validateServiceRegistration(); err != nil {
+		return err
+	}
 	// Compile the policy last, after every declaration has been checked
 	// (ADR 0033): a validated navi has a usable Policy, so an out-of-repo navi
 	// can evaluate a real decision without serving. Run compiles again at
@@ -978,6 +998,34 @@ func (n *Navi) serve(ctx context.Context) error {
 			started = append(started, func() {
 				if err := sp.Stop(); err != nil {
 					n.log.Error("service provider stop", "service", name, "err", err)
+				}
+			})
+		}
+	}
+
+	// The service registration (NAVI-945, ADR 0064 decision 4) starts AFTER
+	// the service provider: it publishes the composed declaration as a signed
+	// rendezvous record to each DECLARED relay, so a consumer that pins this
+	// navi's key can find it. It runs only when the navi declared a
+	// registration (WithServiceRegistration); a declaration without a service,
+	// a scope, a host, an identity, or a relay is a start-time failure recorded
+	// in the health view, because there is nothing to register, no one to list
+	// it to, or no key to sign with.
+	if reg, err := n.serviceRegistrationFor(); err != nil {
+		n.log.Error("service registration not started; continuing", "err", err)
+		health = append(health, ConnectorHealth{Name: "service-registration", State: ConnectorFailed,
+			Reason: err.Error()})
+	} else if reg != nil {
+		name, addr := describeHealth(reg)
+		if err := reg.Start(ctx, cdeps); err != nil {
+			n.log.Error("service registration start failed; continuing", "registration", name, "err", err)
+			health = append(health, ConnectorHealth{Name: name, State: ConnectorFailed, Addr: addr, Reason: err.Error()})
+		} else {
+			n.setServiceRegistration(reg)
+			health = append(health, ConnectorHealth{Name: name, State: ConnectorOK, Addr: addr})
+			started = append(started, func() {
+				if err := reg.Stop(); err != nil {
+					n.log.Error("service registration stop", "registration", name, "err", err)
 				}
 			})
 		}

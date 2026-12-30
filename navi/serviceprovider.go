@@ -69,7 +69,11 @@ import (
 // nothing.
 //
 // What this file deliberately does NOT do: it does not register a rendezvous
-// record (discovery is the operator's declaration, ADR 0064 decision 4).
+// record. Serving and publishing are different lifecycles with different
+// failure modes, so the REGISTER half lives in its own door,
+// navi/serviceregister.go (`WithServiceRegistration`, ADR 0064 decision 4): a
+// navi that declares no registration stays direct-only and this file is
+// unchanged (discovery is the operator's declaration, ADR 0064 decision 4).
 
 // ServiceOp is one operation a navi's served service declares: the name of an
 // ALREADY-DECLARED tool, and the KIND of operation it becomes (ADR 0064 open
