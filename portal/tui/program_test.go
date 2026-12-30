@@ -126,10 +126,11 @@ func TestProgramSwitchesTabs(t *testing.T) {
 		t.Errorf("`4` did not draw the queue table; got:\n%s", out)
 	}
 
-	// 5 selects settings, which shows the navi_config values when the surface
-	// exposes the type (NAVI-705) and says so plainly when it does not.
+	// 5 selects settings, which is the HUB's own settings (NAVI-751) — with
+	// no hub settings wired in this program it says so rather than a blank
+	// page or the navi's config.
 	key5 := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'5'}}
-	if out := drawUntil(t, tm, &key5); !strings.Contains(out, "settings") || !strings.Contains(out, "navi_config") {
+	if out := drawUntil(t, tm, &key5); !strings.Contains(out, "settings") || !strings.Contains(out, "no hub settings wired") {
 		t.Errorf("`5` did not draw the settings tab; got:\n%s", out)
 	}
 

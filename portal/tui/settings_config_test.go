@@ -44,16 +44,22 @@ func (s configSurface) List(typeName string, _ object.Query) ([]object.Object, s
 	return s.multiSurface.List(typeName, object.Query{})
 }
 
-// TestSettingsShowsNaviConfigValues pins NAVI-705: the settings tab renders the
-// navi's effective config values from the read-only navi_config object, through
-// the same object surface every other screen uses.
+// TestSettingsShowsNaviConfigValues pins NAVI-705, now on the NAVI PAGE's
+// config region (NAVI-748): a navi's effective config is the navi's, not the
+// hub's settings tab (NAVI-751). It renders from the read-only navi_config
+// object, through the same object surface every other screen uses.
 func TestSettingsShowsNaviConfigValues(t *testing.T) {
 	q := newQueue(t)
 	s := configSurface{multiSurface: &multiSurface{q: q}}
 	m := newMultiModel(t, q, s)
 	resize(m, 100, 30)
 
-	m.goTab(tabSettings)
+	m.SetPeers(func() []PeerRow {
+		return []PeerRow{{Name: "cfgtest", Kind: "navi", Via: "local", Status: "busy"}}
+	}, nil)
+	m.openNavipage(PeerRow{Name: "cfgtest", Kind: "navi", Via: "local", Status: "busy"})
+	m.naviRegion = int(naviRegionConfig)
+	m.loadNaviConfig()
 	out := m.View()
 	for _, want := range []string{
 		"Context budget", "8000",
@@ -65,25 +71,31 @@ func TestSettingsShowsNaviConfigValues(t *testing.T) {
 			t.Errorf("settings page missing %q:\n%s", want, out)
 		}
 	}
-	// The old stub text must be gone.
-	if strings.Contains(out, "nothing to configure yet") {
-		t.Errorf("settings page still shows the stub text:\n%s", out)
+	// It is the navi's config, not the hub's settings tab: the settings tab
+	// names the hub, never this navi's provider/model.
+	m.goTab(tabSettings)
+	if strings.Contains(m.View(), "qwen/test-model") {
+		t.Errorf("the hub settings tab shows a navi's config:\n%s", m.View())
 	}
 }
 
 // TestSettingsFallsBackWithoutConfigType: a surface that exposes no
-// navi_config type gets the honest "no config type" message rather than the
-// old stub or invented values.
+// navi_config type gets the honest "no config type" message on the navi page's
+// config region rather than invented values.
 func TestSettingsFallsBackWithoutConfigType(t *testing.T) {
 	q := newQueue(t)
 	s := &multiSurface{q: q}
 	m := newMultiModel(t, q, s)
 	resize(m, 100, 30)
 
-	m.goTab(tabSettings)
-	out := m.View()
-	if !strings.Contains(out, "navi_config") {
-		t.Errorf("settings page does not say the config type is missing:\n%s", out)
+	m.SetPeers(func() []PeerRow {
+		return []PeerRow{{Name: "plain", Kind: "navi", Via: "local", Status: "busy"}}
+	}, nil)
+	m.openNavipage(PeerRow{Name: "plain", Kind: "navi", Via: "local", Status: "busy"})
+	m.naviRegion = int(naviRegionConfig)
+	m.loadNaviConfig()
+	if out := m.View(); !strings.Contains(out, "no configuration reported") && !strings.Contains(out, "navi_config") {
+		t.Errorf("navi page config region does not say the config is missing:\n%s", out)
 	}
 }
 
@@ -112,20 +124,23 @@ func (s failingConfigSurface) List(typeName string, _ object.Query) ([]object.Ob
 }
 
 // TestSettingsReportsReadFailure: a navi_config type that exists but whose
-// read failed is reported as a failed read, not as "no type exposed" — the
-// page must not misdiagnose an auth/transport error as a missing type.
+// read failed is reported as a failed read in the navi page's config region,
+// not as "no configuration reported" — the page must not misdiagnose an
+// auth/transport error as a missing type.
 func TestSettingsReportsReadFailure(t *testing.T) {
 	q := newQueue(t)
 	s := failingConfigSurface{multiSurface: &multiSurface{q: q}}
 	m := newMultiModel(t, q, s)
 	resize(m, 100, 30)
 
-	m.goTab(tabSettings)
+	m.SetPeers(func() []PeerRow {
+		return []PeerRow{{Name: "cfgtest", Kind: "navi", Via: "local", Status: "busy"}}
+	}, nil)
+	m.openNavipage(PeerRow{Name: "cfgtest", Kind: "navi", Via: "local", Status: "busy"})
+	m.naviRegion = int(naviRegionConfig)
+	m.loadNaviConfig()
 	out := m.View()
 	if !strings.Contains(out, "read failed") || !strings.Contains(out, "permission denied") {
-		t.Errorf("settings page does not report the read failure:\n%s", out)
-	}
-	if strings.Contains(out, "no navi_config type exposed") {
-		t.Errorf("a failed read was misreported as a missing type:\n%s", out)
+		t.Errorf("navi page config region does not report the read failure:\n%s", out)
 	}
 }

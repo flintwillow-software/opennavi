@@ -133,10 +133,15 @@ func (m *tuiModel) goTab(i int) {
 		m.inputFocused = false
 		m.dagFocus = false
 	case tabSettings:
+		// The settings tab is the HUB's own settings (NAVI-751) — not the
+		// navi's config, which shows read-only on the navi page's config
+		// region (NAVI-748).
 		m.mode = ModeSettings
 		m.inputFocused = false
 		m.dagFocus = false
-		m.loadNaviConfig()
+		m.settingsEditing = false
+		m.settingsInput = ""
+		m.loadHubSettings()
 	}
 }
 
@@ -172,6 +177,12 @@ func (m *tuiModel) tabKey(k tea.KeyMsg) bool {
 	// the tab bar is unreachable from `current`, which is where a reader spends
 	// most of their time.
 	if m.mode == ModeInput {
+		return false
+	}
+	// The settings tab's in-place edit field is a text field too (NAVI-751): a
+	// digit is data there (a refresh duration, a pin list), so the digits
+	// yield while it is open.
+	if m.mode == ModeSettings && m.settingsEditing {
 		return false
 	}
 	// A confirmation is a modal decision: the digits are not tabs while it is
@@ -244,40 +255,11 @@ func (m *tuiModel) loadNaviConfig() {
 	m.naviConfig = &cfg
 }
 
-// bodySettings is the `settings` tab: the navi's effective configuration as
-// the read-only `navi_config` object (NAVI-705). When the surface exposes no
-// such type, or the read failed, the page says which rather than rendering a
-// blank panel or claiming values it does not have.
-func (m *tuiModel) bodySettings(f frame) []string {
-	out := []string{
-		"",
-		" " + m.theme.Title("settings"),
-		"",
-	}
-	if m.naviConfig == nil {
-		m.loadNaviConfig()
-	}
-	switch {
-	case m.naviConfig != nil:
-		out = append(out, m.settingsLines(f)...)
-	case m.configErr != nil:
-		out = append(out, " "+m.theme.Subtle("navi_config read failed: ")+
-			truncate(sanitizeLine(m.configErr.Error()), f.innerWidth()-26, "…"))
-	default:
-		out = append(out, " "+m.theme.Subtle("no navi_config type exposed."))
-		if name := m.naviName(); name != "" {
-			out = append(out, "", " "+m.theme.Subtle("attached to: ")+m.theme.Title(name))
-		}
-	}
-	for len(out) < f.bodyHeight() {
-		out = append(out, "")
-	}
-	return out
-}
-
 // settingsLines renders the navi_config object's fields as labelled sections,
 // using the object surface's own field labels (the detail view pattern) so a
-// field is named exactly as its descriptor names it.
+// field is named exactly as its descriptor names it. It is the NAVI PAGE's
+// config region (NAVI-748); the settings tab is the hub's own settings
+// (NAVI-751).
 func (m *tuiModel) settingsLines(f frame) []string {
 	cfg := m.naviConfig
 	t, err := m.typesOf(naviConfigTypeName)

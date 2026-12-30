@@ -293,6 +293,37 @@ func TestGoldenChatsEmptyAtFixedSizes(t *testing.T) {
 	}
 }
 
+// TestGoldenSettingsAtFixedSizes pins the settings tab (NAVI-751; UX doc §5):
+// the hub's own settings — peers, favourites, default peer, default
+// credential, theme, keymap, refresh, telemetry — with the selected row
+// marked.
+func TestGoldenSettingsAtFixedSizes(t *testing.T) {
+	for _, size := range fixedSizes {
+		t.Run(size.name, func(t *testing.T) {
+			m := newGoldenModel(t)
+			m.SetHubSettings(
+				func() (HubSettings, error) {
+					return HubSettings{
+						PeersPath:         "/home/op/.config/navi/peers.yaml",
+						Favourites:        []string{"bastilli", "tutore"},
+						DefaultPeer:       "bastilli",
+						DefaultCredential: "user:operator",
+						Theme:             "auto",
+						Keymap:            "default",
+						Refresh:           2 * time.Second,
+						Telemetry:         "off",
+					}, nil
+				},
+				func(HubSettings) error { return nil },
+				func(string) error { return nil },
+			)
+			m.goTab(tabSettings)
+			resize(m, size.w, size.h)
+			checkGolden(t, "settings_"+size.name, m.View())
+		})
+	}
+}
+
 // TestGoldenActionMenuAtFixedSizes pins the leader menu (`ctrl+a`): the
 // focused object's declared actions, which is how an action is reached while
 // the steer input owns the keyboard (NAVI-587's keymap resolution).

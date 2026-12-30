@@ -1,0 +1,24 @@
+ home [1] │ navis [2] │ chats [3] │ queue [4] │ settings [5]                    
+ ────────────────────────────────────────────────────────────────────────────── 
+                                                                                
+ settings                                                                       
+                                                                                
+ ▸peers                /home/op/.config/navi/peers.yaml            [open]       
+  favourites           bastilli, tutore                            [edit]       
+  default peer         bastilli                                    [change]     
+  default credential   user:operator                               [change]     
+  theme                auto                                        [toggle]     
+  keymap               default                                     [change]     
+  refresh              2s                                          [edit]       
+  telemetry            off                                         [toggle]     
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+ ────────────────────────────────────────────────────────────────────────────── 
+                                                             ? to view keybinds 
