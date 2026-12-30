@@ -264,6 +264,13 @@ func (l *peerLink) Send(ctx context.Context, to principal.Ref, text string, re s
 	if l.rosterPeer(to) == nil {
 		return "", fmt.Errorf("peer-link: %s is not in the declared peer roster (a peer is declared, not discovered)", to)
 	}
+	// The permission gate (U4, ADR 0060 decision 2): reachability is not
+	// permission. A navi that has not granted send:<peer> — in the compiled
+	// ceiling, or in its runtime document — does not send, and the refusal
+	// comes BEFORE the envelope is built or signed, so nothing leaves.
+	if err := l.peerSendGate(to); err != nil {
+		return "", err
+	}
 	env, err := NewPeerEnvelope(l.id.Ref(), to, re, l.nextSeq(to), []byte(text), l.now())
 	if err != nil {
 		return "", err

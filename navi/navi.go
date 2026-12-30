@@ -253,6 +253,21 @@ type Navi struct {
 	// 11), built at assembly from the declared roles and groups against the
 	// derived ceiling. Nil before assembly.
 	policy *Policy
+	// policyDocs is the runtime policy-document source declared with
+	// WithPolicyStore, and policyRuntime is the last-valid-document runtime
+	// built over it at assembly (ADR 0060 decisions 2 and 8). When a store is
+	// declared the document REPLACES the compiled roles and groups as the
+	// authority for "who may do what" — the compiled ceiling still bounds it —
+	// and every authorization path decides per request against the document.
+	// Nil means no store was declared, and the compiled roles and groups decide
+	// exactly as they always have.
+	policyDocs    PolicyStore
+	policyRuntime *policyRuntime
+	// policyClock overrides the runtime's clock (tests). Nil is
+	// time.Now. It is the SAME clock the store must be given, so a
+	// test can advance one instant and see both the store's TTL and
+	// the runtime's re-read agree.
+	policyClock func() time.Time
 	// trustSources are the declared trust sources (WithTrustSource) and trust
 	// is the compiled set built from them at New (ADR 0021 decision 6). An
 	// empty set means the navi cannot authenticate a network portal, which
@@ -447,6 +462,31 @@ func WithTrustSource(source TrustSource) Option {
 // ran. Portals never see it: the navi resolves trust for them (ADR 0022
 // decision 8).
 func (n *Navi) Trust() *TrustSources { return n.trust }
+
+// WithPolicyStore declares where the runtime policy DOCUMENT comes from
+// (ADR 0060 decisions 2 and 6): a policy store whose contents are read and
+// compiled at runtime, the same source shape as WithTrustSource. Declaring
+// one makes the document the AUTHORITY for "who may do what" — the compiled
+// roles and groups stop deciding and the document does — while the compiled
+// ceiling still bounds every decision (decision 5).
+//
+// A navi that declares NO policy store is unchanged: its compiled roles and
+// groups decide exactly as they always have. That is the reading of decision
+// 2's "a navi that declares no policy store has an empty policy" that does
+// not silently disable every running navi the moment the SDK lands: the
+// sentence describes the DOCUMENT's semantics (a document grants nothing
+// until it grants something), not a retrofit of the compiled path.
+//
+// A store that IS declared but has never loaded, an empty document, and a
+// reload that fails validation all mean ZERO TRUST: the principal holds
+// nothing until a statement grants it. Fail closed, never allow-all.
+//
+// Passing nil declares no store (indistinguishable from not calling this),
+// so it is the compiled path. Trust and policy mutation is never a tool
+// (ADR 0060 decision 6): this declares a READER.
+func WithPolicyStore(source PolicyStore) Option {
+	return func(n *Navi) { n.policyDocs = source }
+}
 
 // WithPortalAuthenticator overrides how the navi authenticates a portal
 // connection (ADR 0022 decision 8). The default resolves the credential a
