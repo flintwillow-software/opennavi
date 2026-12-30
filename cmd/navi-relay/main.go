@@ -55,11 +55,24 @@ func main() {
 	limit := flag.Int64("limit", defaultLimit, "bytes per circuit-relay reservation")
 	webhookRoutes := flag.String("webhooks-routes", "", "path to the webhook routing table (YAML, ADR 0024 decision 6); empty disables the webhook ingress")
 	webhookListen := flag.String("webhooks-listen", "", "override the webhook ingress bind address declared in the routing table (e.g. \":8080\")")
+	presenceTable := flag.String("presence-table", "", "path to the relay table (YAML) whose `presence:` section declares who may query and which publishers are withheld (NAVI-752, ADR 0042 decisions 5, 6, 9); empty lists to everyone")
 	flag.Parse()
 
+	// The declared table (ADR 0024 decision 6) carries the optional webhook half
+	// and the optional presence half (NAVI-752). Both are read before the peer host
+	// so a bad table fails fast.
+	var presence relay.PresenceConfig
+	if *presenceTable != "" {
+		_, cfg, err := relay.LoadRelayTable(*presenceTable)
+		if err != nil {
+			fatal("presence table", err)
+		}
+		presence = cfg
+		fmt.Printf("navi-relay: presence table %s (%d caller(s), %d withheld)\n", *presenceTable, len(cfg.Allow), len(cfg.Withhold))
+	}
+
 	// The webhook ingress (ADR 0024 decisions 3, 4, 6, 7) is optional: a relay
-	// may serve only the peer protocols. It is built from the declared routing
-	// table before the peer host so a bad table fails fast.
+	// may serve only the peer protocols.
 	var ingress *relay.WebhookIngress
 	if *webhookRoutes != "" {
 		cfg, err := relay.LoadWebhookConfig(*webhookRoutes)
@@ -102,7 +115,7 @@ func main() {
 		libp2p.ListenAddrStrings(addrs...),
 	)
 
-	r, err := relay.New(opts)
+	r, err := relay.New(opts, relay.WithPresence(presence))
 	if err != nil {
 		fatal("build relay", err)
 	}
