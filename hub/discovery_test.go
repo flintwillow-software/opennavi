@@ -16,6 +16,7 @@ import (
 	"github.com/flintwillow-software/opennavi/internal/relay"
 	"github.com/flintwillow-software/opennavi/model"
 	"github.com/flintwillow-software/opennavi/navi"
+	"github.com/flintwillow-software/opennavi/portal/gateway"
 	libp2p "github.com/libp2p/go-libp2p"
 )
 
@@ -407,4 +408,226 @@ func hubKeyFor(t *testing.T) ed25519.PrivateKey {
 	t.Helper()
 	_, priv := keypair(t)
 	return priv
+}
+
+// startTestRelayWithPresence starts a principal-less relay on loopback with a
+// declared presence table (NAVI-752; ADR 0042 decisions 5, 6, 9) and returns
+// its dialable multiaddress. It is the relay half of the end-to-end path: the
+// table decides who may query and which publishers are withheld.
+func startTestRelayWithPresence(t *testing.T, cfg relay.PresenceConfig) string {
+	t.Helper()
+	r, err := relay.New([]libp2p.Option{
+		libp2p.ListenAddrStrings("/ip4/127.0.0.1/udp/0/quic-v1", "/ip4/127.0.0.1/tcp/0"),
+	}, relay.WithPresence(cfg))
+	if err != nil {
+		t.Fatalf("relay: %v", err)
+	}
+	r.Start()
+	t.Cleanup(r.Stop)
+	addrs := r.Host().Addrs()
+	if len(addrs) == 0 {
+		t.Fatal("relay has no addresses")
+	}
+	return addrs[0].String() + "/p2p/" + r.Host().ID().String()
+}
+
+// naviPeerID is the libp2p PeerID a navi with this key connects under — the
+// pure derivation navi.Identity states (ADR 0031 decision 2), which is what a
+// relay's presence.allow/withhold table names.
+func naviPeerID(t *testing.T, name string, priv ed25519.PrivateKey) string {
+	t.Helper()
+	id, err := navi.NewIdentity(name, priv)
+	if err != nil {
+		t.Fatalf("identity %s: %v", name, err)
+	}
+	return id.PeerID()
+}
+
+// TestRelayDiscoveryEndToEnd drives the WHOLE NAVI-752 path over a real relay,
+// real navis and a real hub query (NAVI-752; ADR 0042 decisions 1-3, 5, 6, 9):
+//
+//	navi broadcast → relay scope query (with access validation and withholding)
+//	  → hub verify against its OWN pinned trust store → peer listed via: relay:<name>
+//
+// and the negative cases beside it: an unpinned navi and a wrong-key pin are
+// refused (the key comes from the hub's pins, never from the relay), a
+// WITHHELD publisher is absent even when the hub pins it (so the withholding
+// is the relay's doing, not verification's), an absent trust store lists
+// nothing while a hand-listed peer still works, and the relay's own row is set
+// from whether it answered.
+func TestRelayDiscoveryEndToEnd(t *testing.T) {
+	clearHubEnv(t)
+	dir := t.TempDir()
+
+	// The navis and the hub, each with its own key. The hub's PeerID must be
+	// known BEFORE the relay is built, because the relay's table names it.
+	alphaPub, alphaPriv := keypair(t)
+	betaPub, betaPriv := keypair(t)
+	_, gammaPriv := keypair(t)
+	alphaKey := writeKeyPEM(t, dir, "alpha", alphaPriv)
+	betaKey := writeKeyPEM(t, dir, "beta", betaPriv)
+	gammaKey := writeKeyPEM(t, dir, "gamma", gammaPriv)
+	hubKey := writeKeyPEM(t, dir, "hub", hubKeyFor(t))
+
+	hubID := naviPeerID(t, "hub", mustLoadKey(t, hubKey))
+
+	// The relay's declared presence table: the HUB may query team/alpha, and
+	// BETA's assertions are withheld from every answer.
+	relayAddr := startTestRelayWithPresence(t, relay.PresenceConfig{
+		Declared: true,
+		Allow:    []relay.PresenceAllow{{Peer: hubID, Scopes: []string{"team/alpha"}}},
+		Withhold: []string{naviPeerID(t, "beta", betaPriv)},
+	})
+
+	// Every navi broadcasts its signed presence to the relay (ADR 0042 d1).
+	startPublishingNavi(t, "alpha", alphaKey, relayAddr, "team/alpha")
+	startPublishingNavi(t, "beta", betaKey, relayAddr, "team/alpha")
+	startPublishingNavi(t, "gamma", gammaKey, relayAddr, "team/alpha")
+
+	relays := []Peer{{Name: "home-relay", URL: relayAddr, Kind: KindRelay, Scopes: []string{"team/alpha"}}}
+	settings := hubSettings(hubKey, "navi:hub")
+
+	// Control first: with ALL THREE pinned, the hub still sees only alpha and
+	// gamma — beta is withheld by the relay. This is what makes the run below
+	// meaningful: a refusal there is verification's, not the relay's silence.
+	control, err := LoadTrustSource(writeTrustDoc(t, dir, map[string]ed25519.PublicKey{
+		"navi:alpha": alphaPub,
+		"navi:beta":  betaPub,
+		"navi:gamma": gammaPriv.Public().(ed25519.PublicKey),
+	}))
+	if err != nil {
+		t.Fatalf("LoadTrustSource: %v", err)
+	}
+	dc, err := NewDiscovery(relays, control, settings, nil)
+	if err != nil {
+		t.Fatalf("NewDiscovery: %v", err)
+	}
+	defer dc.Close()
+	waitDiscovered(t, dc, "alpha")
+	waitDiscovered(t, dc, "gamma") // unpinned in the real run, so this proves the pin is what matters
+	if got := discoveredNames(dc); contains(got, "beta") {
+		t.Fatalf("a withheld publisher was listed (%v): withholding must filter every answer", got)
+	}
+
+	// The real run: alpha pinned to its signing key, beta pinned to a WRONG
+	// key, gamma pinned nowhere.
+	wrongPub, _ := keypair(t)
+	trust, err := LoadTrustSource(writeTrustDoc(t, dir, map[string]ed25519.PublicKey{
+		"navi:alpha": alphaPub,
+		"navi:beta":  wrongPub, // pinned, but not the key that signed
+	}))
+	if err != nil {
+		t.Fatalf("LoadTrustSource: %v", err)
+	}
+	d, err := NewDiscovery(relays, trust, settings, nil)
+	if err != nil {
+		t.Fatalf("NewDiscovery: %v", err)
+	}
+	defer d.Close()
+	if !d.Enabled() {
+		t.Fatal("discovery should be enabled with a relay, a trust store, and a credential")
+	}
+	if d.PeerID() != hubID {
+		t.Errorf("hub PeerID = %q, want %q (the key the relay's table names)", d.PeerID(), hubID)
+	}
+
+	f := waitDiscovered(t, d, "alpha")
+	if f.Relay != "home-relay" {
+		t.Errorf("Relay = %q, want the answering relay's name", f.Relay)
+	}
+	if f.Endpoint == "" {
+		t.Error("Endpoint missing: the assertion advertises the navi's addresses")
+	}
+	if len(f.Scopes) != 1 || f.Scopes[0] != "team/alpha" {
+		t.Errorf("Scopes = %v, want [team/alpha]", f.Scopes)
+	}
+	if f.PeerID != naviPeerID(t, "alpha", alphaPriv) {
+		t.Errorf("PeerID = %q, want alpha's key-derived PeerID (the assertion's peer_id is checked, not trusted)", f.PeerID)
+	}
+	if got := discoveredNames(d); contains(got, "beta") || contains(got, "gamma") {
+		t.Fatalf("listed %v, want only alpha: a wrong-key pin and an unpinned navi are never listed", got)
+	}
+
+	// A verified answer joins the fleet under `via: relay:<name>`, unreachable
+	// with a reason, and never overwrites a hand-listed peer.
+	keeperURL, stopKeeper := startTestNavi(t, "keeper")
+	defer stopKeeper()
+	m := NewPeerManager([]Peer{
+		{Name: "keeper", URL: keeperURL, Kind: KindNavi},
+		{Name: "home-relay", URL: relayAddr, Kind: KindRelay, Scopes: []string{"team/alpha"}},
+	}, settings, "")
+	m.SetDiscovery(d)
+	m.Refresh(context.Background())
+
+	alpha, ok := m.Get("alpha")
+	if !ok {
+		t.Fatal("a verified discovered navi did not join the fleet")
+	}
+	if alpha.Via != "relay:home-relay" || alpha.Kind != KindNavi {
+		t.Errorf("discovered alpha = %+v, want kind navi via relay:home-relay", alpha)
+	}
+	if alpha.Status != StatusUnreachable || alpha.Reason == "" || !alpha.Stale {
+		t.Errorf("discovered alpha = %+v, want unreachable with a reason and stale (no p2p portal binding yet)", alpha)
+	}
+	if _, listed := m.Get("beta"); listed {
+		t.Error("a withheld publisher joined the fleet")
+	}
+	keeper, _ := m.Get("keeper")
+	if keeper.Via != "local" || keeper.Endpoint != keeperURL {
+		t.Errorf("keeper = %+v, want the hand-listed peer untouched", keeper)
+	}
+	if relayRow, _ := m.Get("home-relay"); relayRow.Status != StatusIdle {
+		t.Errorf("relay status = %q, want idle after it answered", relayRow.Status)
+	}
+
+	// The fail-closed default: no trust store, no discovery — while the
+	// hand-listed keeper still refreshes (a direct peers: entry needs no
+	// assertion at all; the fuller test is TestDiscoveryWithoutTrustStoreListsNothing).
+	none, err := LoadTrustSource(filepath.Join(dir, "absent-trust.yaml"))
+	if err != nil {
+		t.Fatalf("a missing trust store must not be an error: %v", err)
+	}
+	d2, err := NewDiscovery(relays, none, settings, nil)
+	if err != nil {
+		t.Fatalf("NewDiscovery: %v", err)
+	}
+	defer d2.Close()
+	if d2.Enabled() {
+		t.Fatal("discovery must be disabled with no trust store")
+	}
+	if got := d2.Discover(context.Background()); len(got) != 0 {
+		t.Fatalf("Discover with no trust store = %+v, want nothing", got)
+	}
+}
+
+// discoveredNames is the set of navi names a discovery currently lists.
+func discoveredNames(d *Discovery) []string {
+	var out []string
+	for _, res := range d.Discover(context.Background()) {
+		for _, f := range res.Found {
+			out = append(out, f.Name)
+		}
+	}
+	return out
+}
+
+// contains reports whether a name is in a list.
+func contains(list []string, want string) bool {
+	for _, s := range list {
+		if s == want {
+			return true
+		}
+	}
+	return false
+}
+
+// mustLoadKey reads a PKCS#8 PEM Ed25519 private key, the same shape the hub's
+// credential loader and the navi's identity both accept.
+func mustLoadKey(t *testing.T, path string) ed25519.PrivateKey {
+	t.Helper()
+	k, err := gateway.LoadEd25519Key(path)
+	if err != nil {
+		t.Fatalf("load key %s: %v", path, err)
+	}
+	return k
 }

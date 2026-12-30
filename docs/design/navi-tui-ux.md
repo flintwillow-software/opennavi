@@ -101,7 +101,8 @@ learned them all. Columns:
   peer         kind    status   queue  memory  mem    via         endpoint
 ▸ bastilli     navi    busy     2/3    41%     1.2k   local       10.0.0.51:8090
   tutore       navi    down     —      —       —      local       10.0.0.52:8090
-  keeper       navi    idle     0/0    12%     380    relay:home  keeper.tail:8090
+  keeper       navi    idle     0/0    12%     380    local       keeper.tail:8090
+  alpha        navi    unreach  —      —       —      relay:home  alpha.tail:4001
   home-relay   relay   idle     —      —       —      local       relay.flintwillow.software
 ```
 
@@ -112,6 +113,8 @@ learned them all. Columns:
   navis a relay answered with. **via** — `local` for a configured peer,
   `relay:<name>` for a discovered navi (verified against the trust store).
   Both are on the `/` filter grammar: `kind: relay`, `via: relay:home`.
+  A discovered navi (`via: relay:<name>`) is drawn **unreachable** until the
+  navi p2p portal binding lands: being listed is not reachability.
 - **Favourite** is a local pin: a star in the flags gutter, toggled with `f`
   and stored in the hub's own settings (not on the peer entry), not a column of
   its own — home renders exactly the starred rows, in the same order. A pin
@@ -358,6 +361,23 @@ principal's access. (The navi-side `scopes` on a *peer declaration* stay
 declared namespaces — `ValidateScope` refuses wildcards there — the wildcard is
 a query, not a declaration.)
 
+**The relay's own table decides who may query, and what it withholds.** A
+deployed relay may be given a declared table (`navi-relay -presence-table`,
+the same YAML file as its `webhooks:` routing table, under a top-level
+`presence:` key) naming the callers that may query presence — each by its
+libp2p **PeerID**, with the scopes it may be listed — and the publishers whose
+assertions are **withheld** from every answer. The relay holds a *label*, not a
+rule (ADR 0042 decision 6): it never resolves a principal and never verifies an
+assertion, so the table is matched against the transport identity a connection
+arrived under and the scope labels the relay already holds. An **undeclared**
+table filters nothing (the pre-NAVI-752 behaviour, `*` means everything); a
+**declared** one is fail-closed — a caller it does not name is listed to
+nobody, and only the scopes it names are answerable to that caller. Withholding
+is deliberately not an authorization statement (ADR 0042 decision 9): a
+withheld navi is filtered out of every answer, but it is not thereby
+unauthorized — a peer that knows its address from its own configuration can
+still reach it directly.
+
 **The relay forwards; the navi authenticates.** The relay is a message
 forwarder between principals, never a trust authority: the navi validates the
 requester's identity on the p2p portal binding exactly as it does on the HTTP
@@ -377,10 +397,17 @@ one on its own.
   An assertion that does not verify is not listed, so a hostile relay cannot
   inject a navi; an absent trust store means no discovery results, while a
   hand-listed navi peer still works.
-- **Verified navis join the peers table** marked `via: relay:<name>`, and can be
-  pinned, opened, and driven like a hand-listed peer. The hub dials them over
-  the navi's p2p portal binding (the libp2p host of ADR 0042 decision 10),
-  since the assertion carries a multiaddress, not a gateway URL.
+- **Verified navis join the peers table** marked `via: relay:<name>` and can be
+  pinned like a hand-listed peer — but a discovered navi is **listed, not yet
+  drivable**. The assertion carries multiaddresses, not a gateway URL, and the
+  navi's p2p portal binding (ADR 0042 decision 10) is unbuilt, so a discovered
+  row is drawn **unreachable** with a reason that says so rather than pretending
+  the navi can be opened. Being listed is not reachability (ADR 0042 decision
+  5). A discovered navi never overwrites a hand-listed peer of the same name:
+  the operator's declaration wins, because a discovery answer is a hint and a
+  hand-listed peer is a decision. A relay entry's `url` is a libp2p
+  multiaddress (the hub dials it as a peer, not over HTTP), so it is not
+  normalised to `http://` the way a navi entry is.
 - **A discovered navi's credential** is the `peers:` entry's if one exists for
   that name, else the hub's `default_credential` (below) — the hub's own
   principal, which the fleet's navis trust (ADR 0021 decision 10). The navi
