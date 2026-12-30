@@ -926,7 +926,19 @@ func (n *Navi) serve(ctx context.Context) error {
 	// The webhook router is the navi's, not a connector's (ADR 0029 decision
 	// 2): every connector registering a route receives THIS router, so one
 	// listener serves them all and the routes cannot drift apart.
-	cdeps := connector.Deps{ThoughtSystem: n.Thoughts, Model: n, Log: n.log, Webhooks: n.webhooks}
+	cdeps := connector.Deps{
+		ThoughtSystem: n.Thoughts,
+		Model:         n,
+		Log:           n.log,
+		Webhooks:      n.webhooks,
+		// Identity is the navi's resolution seam (ADR 0068 decision 3): a
+		// connector hands up the EVIDENCE it observed and the navi answers from
+		// its own trust directory, so a connector never holds the link table and
+		// cannot become a second policy engine. It is nil when no declared
+		// source can answer a link, which is what keeps CheckRequireKnownAuthor's
+		// composition-time refusal honest (ADR 0068 decision 4).
+		Identity: n.connectorIdentityResolver(),
+	}
 	pdeps := portal.Deps{
 		ThoughtSystem: n.Thoughts,
 		Model:         n,
