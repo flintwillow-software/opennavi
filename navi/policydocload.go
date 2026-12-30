@@ -97,10 +97,15 @@ type policySurface struct {
 // typeSurface is one exposed type: its fields (with sensitivity), its details
 // (with the type each reads), and its declared actions.
 type typeSurface struct {
-	name    string
-	fields  []fieldSurface
-	details []detailSurface
-	actions []string
+	name string
+	// pathless marks a type that has NO `types/<name>` path of its own — the
+	// presence carve-out (ADR 0060 decision 7, isPathlessType): it is
+	// addressable only at its own path kind (`navi/<n>/presence`), so a grant
+	// on `types/*` cannot reach it and its grant cannot reach types.
+	pathless bool
+	fields   []fieldSurface
+	details  []detailSurface
+	actions  []string
 }
 
 // fieldSurface is one field, and whether it is sensitive — a sensitive field
@@ -146,6 +151,15 @@ func (s policySurface) resources() []compiledResource {
 		registered[ty.name] = true
 	}
 	for _, ty := range s.types {
+		// A PATHLESS type (the presence gate) offers NO `types/...` resource
+		// at all — not its type, not its fields, not its details. It is
+		// addressable only at its own path kind (`navi/<n>/presence`), so
+		// `types/*` cannot reach it and a presence grant cannot reach types
+		// (ADR 0060 decision 7). Every other type is addressable at
+		// `types/<name>`.
+		if ty.pathless {
+			continue
+		}
 		add(Path{Navi: navi, Kind: PathTypes, Type: ty.name}, Read(ty.name))
 		for _, f := range ty.fields {
 			add(Path{Navi: navi, Kind: PathTypes, Type: ty.name,
@@ -170,6 +184,14 @@ func (s policySurface) resources() []compiledResource {
 				Form: FormAction, Member: a},
 				Act(ty.name, a))
 		}
+	}
+
+	// The presence gate (ADR 0060 decision 7): the presence TYPE is addressable
+	// only here, at `navi/<n>/presence`, which grants `read:presence`. It is
+	// NOT offered under `types/*` (the pathless carve-out above), so
+	// visibility is its own grant and neither wildcard reaches the other.
+	if registered[TypePresence] {
+		add(Path{Navi: navi, Kind: PathPresence}, Read(TypePresence))
 	}
 
 	for _, name := range s.portals {
@@ -534,7 +556,9 @@ func (n *Navi) policySurface() policySurface {
 	}
 
 	for _, reg := range n.Types.All() {
-		ty := typeSurface{name: reg.Type.Name}
+		// A pathless type (the presence gate) is marked here so resources()
+		// offers no `types/<name>` for it (ADR 0060 decision 7).
+		ty := typeSurface{name: reg.Type.Name, pathless: isPathlessType(reg.Type.Name)}
 		for _, f := range reg.Type.Fields {
 			ty.fields = append(ty.fields, fieldSurface{name: f.Name, sensitive: f.Sensitive})
 		}

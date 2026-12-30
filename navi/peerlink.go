@@ -109,6 +109,11 @@ type peerLink struct {
 	// the declaration, because presence is runtime state, not a declaration.
 	seen    map[string]time.Time
 	lastMsg map[string]time.Time
+	// lastPublished is when THIS navi last pushed its own presence assertion to
+	// a relay (NAVI-954): the presence object type's last_seen, the one time
+	// fact about the navi's own presence the link owns. Guarded by mu; zero
+	// until the first successful push.
+	lastPublished time.Time
 
 	live *connector.Live[*peerLink]
 	deps connector.Deps
@@ -512,6 +517,11 @@ func (l *peerLink) pushAssertion(ctx context.Context, rp peer.ID) error {
 	if len(rep) != 1 || rep[0] != 0x01 {
 		return fmt.Errorf("peer-link: presence push refused")
 	}
+	// The relay stored it, so this navi's own presence was just asserted
+	// (NAVI-954): stamp the time the presence object type reports as last_seen.
+	l.mu.Lock()
+	l.lastPublished = l.now()
+	l.mu.Unlock()
 	return nil
 }
 
@@ -1293,6 +1303,16 @@ func (l *peerLink) PeerStates() map[string]peerState {
 		note(ref)
 	}
 	return out
+}
+
+// LastPublished reports when this navi last pushed its own presence assertion
+// to a relay, or the zero time when it never has (NAVI-954). It is the
+// presence object type's last_seen: the one time fact the link owns about the
+// navi's OWN presence.
+func (l *peerLink) LastPublished() time.Time {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.lastPublished
 }
 
 // targetPeerIDString returns the learned PeerID for a principal ref, or "".
