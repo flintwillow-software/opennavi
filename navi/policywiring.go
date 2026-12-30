@@ -75,6 +75,12 @@ func (n *Navi) capabilityCeiling() CapabilitySet {
 	// scopes (ADR 0031 decision 7, ADR 0042 decision 6). A navi with no peers
 	// derives no peer capabilities, so a peerless navi's ceiling is unchanged.
 	ceiling := CeilingFromDeclarations(types, toolNames, n.Peers())
+	// The navi's OWN declared topics contribute pub:/sub: over each topic
+	// (NAVI-761, ADR 0070; ADR 0031 decision 7). A topic the navi declares to
+	// join is one it may publish on and subscribe to; a topic it does not
+	// declare contributes nothing, so the referential rule holds by construction
+	// exactly as it does for a peer's scopes.
+	ceiling.Allow = append(ceiling.Allow, Allows(TopicCapabilities(n.peerTopics)...)...)
 	// The service this navi SERVES contributes `call:<service>.<op>` for each
 	// declared operation (ADR 0064 decision 3): a navi provider's exposure is
 	// authorized by the SAME referential rule every other capability obeys, so a
