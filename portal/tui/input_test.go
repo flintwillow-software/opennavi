@@ -72,7 +72,6 @@ func TestArrowKeysMoveTheCursorInTheSteerBox(t *testing.T) {
 	m, _, _ := runningModel(t)
 	m.theme = newThemeFor(false)
 	resize(m, 80, 24)
-	m.goTab(tabChats)
 
 	keyRunes(t, m, "hello world")
 	for i := 0; i < 2; i++ {

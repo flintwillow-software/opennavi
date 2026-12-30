@@ -263,6 +263,36 @@ func TestGoldenNaviPageAtFixedSizes(t *testing.T) {
 	}
 }
 
+// TestGoldenChatsAtFixedSizes pins the chats tab (NAVI-749; UX doc §3): the
+// foreground conversations table — navi, thought, status, last reply — and its
+// empty state when there is no chat.
+func TestGoldenChatsAtFixedSizes(t *testing.T) {
+	for _, size := range fixedSizes {
+		t.Run(size.name, func(t *testing.T) {
+			m := chatsModel(t)
+			m.theme = newThemeFor(false)
+			m.nowFn = func() time.Time { return time.Date(2026, 12, 23, 12, 10, 0, 0, time.UTC) }
+			m.setBadge("live", func(b *badge) { b.at = time.Date(2026, 12, 23, 12, 9, 0, 0, time.UTC) })
+			m.goTab(tabChats)
+			resize(m, size.w, size.h)
+			checkGolden(t, "chats_"+size.name, m.View())
+		})
+	}
+}
+
+// TestGoldenChatsEmptyAtFixedSizes pins the chats tab's empty state: no chats
+// → one line and the `n` hint.
+func TestGoldenChatsEmptyAtFixedSizes(t *testing.T) {
+	for _, size := range fixedSizes {
+		t.Run(size.name, func(t *testing.T) {
+			m := newGoldenModel(t)
+			m.goTab(tabChats)
+			resize(m, size.w, size.h)
+			checkGolden(t, "chats_empty_"+size.name, m.View())
+		})
+	}
+}
+
 // TestGoldenActionMenuAtFixedSizes pins the leader menu (`ctrl+a`): the
 // focused object's declared actions, which is how an action is reached while
 // the steer input owns the keyboard (NAVI-587's keymap resolution).

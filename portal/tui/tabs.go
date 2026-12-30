@@ -121,10 +121,13 @@ func (m *tuiModel) goTab(i int) {
 		m.dagFocus = false
 		m.loadPeers()
 	case tabChats:
+		// The chats tab is the foreground conversations TABLE (NAVI-749): its
+		// rows are the chats, and `enter` on a row opens the conversation as a
+		// pushed screen. No text field on arrival.
 		m.mode = ModeCurrent
-		m.inputFocused = true
+		m.inputFocused = false
 		m.dagFocus = false
-		m.selectCurrent(m.currentTarget())
+		m.chatsSel = 0
 	case tabQueue:
 		m.mode = ModeList
 		m.inputFocused = false
@@ -137,34 +140,10 @@ func (m *tuiModel) goTab(i int) {
 	}
 }
 
-// currentTarget decides what the `current` tab should show when it is entered
-// with nothing explicitly chosen: the thought it was last showing if that is
-// still known, else the running thought, else nothing.
-func (m *tuiModel) currentTarget() string {
-	// `current` means THE THOUGHT THAT IS RUNNING, so a running one always wins.
-	// Preferring the remembered id first pinned the tab to whatever it had shown
-	// before — a completed thought — while newer work ran unattended.
-	if running, ok := m.firstRunning(); ok {
-		return running
-	}
-	// Nothing is running: keep the last thought on screen so its result stays
-	// readable (the finished conversation is what the reader was waiting for).
-	if m.currentID != "" && m.isOnPage(m.currentID) {
-		return m.currentID
-	}
-	// A fresh screen with more than one dormant conversation: show the first
-	// awaiting one, which is the foreground thought waiting for the operator
-	// (ADR 0050 decision 12).
-	if id, ok := m.firstAwaiting(); ok {
-		return id
-	}
-	return ""
-}
-
 // firstAwaiting returns the first awaiting_input conversation on the page, in
-// page order. It is the fallback `current` target when nothing is running so a
-// waiting foreground thought is reachable rather than looking like an empty
-// screen.
+// page order: the fallback target for the navi page's running region when
+// nothing is running, so a waiting foreground thought is reachable rather than
+// looking like an empty screen.
 func (m *tuiModel) firstAwaiting() (string, bool) {
 	for _, row := range m.list.Rows {
 		if m.statusOf(row.ID) == "awaiting_input" {
@@ -172,35 +151,6 @@ func (m *tuiModel) firstAwaiting() (string, bool) {
 		}
 	}
 	return "", false
-}
-
-// selectCurrent points the `current` tab at a thought and loads its
-// conversation into the shared chat component — the same renderer a pushed
-// `live` screen uses (ADR 0038 decision 5: one chat, two contexts).
-func (m *tuiModel) selectCurrent(id string) {
-	if id == "" {
-		m.currentID = ""
-		m.chat.reset(nil)
-		return
-	}
-	m.currentID = id
-	m.loadTranscript(id)
-}
-
-// currentIsSteerable reports whether `current`'s thought takes an input box.
-// A finished thought is readable but not steerable: the box is present only for
-// a thought that is still pending, running, paused, or awaiting input — an
-// awaiting conversation's box is where its reply is typed (ADR 0050 decision
-// 12) — so there is never a steer field with no live target.
-func (m *tuiModel) currentIsSteerable() bool {
-	if m.currentID == "" {
-		return false
-	}
-	switch m.statusOf(m.currentID) {
-	case "pending", "running", "paused", "awaiting_input", "preempted", "blocked":
-		return true
-	}
-	return false
 }
 
 // tabKey handles the number keys that select a tab. It is checked before the
@@ -408,36 +358,4 @@ func settingsValue(v any) string {
 	default:
 		return fmt.Sprint(v)
 	}
-}
-
-// bodyCurrent is the `current` tab: one thought's conversation, plus the steer
-// box when the thought is not finished. The chat viewport and turn renderer are
-// the same component every conversation uses (ADR 0038 decision 5).
-func (m *tuiModel) bodyCurrent(f frame) []string {
-	if m.currentID == "" {
-		return []string{
-			"",
-			" " + m.theme.Title("no thought selected"),
-			"",
-			" " + m.theme.Subtle("pick a thought from home (1) or the queue (3)"),
-		}
-	}
-	// The transcript sits at the content margin like every other region: the
-	// frame is borderless now, so a screen with no left pad would start text at
-	// the terminal's first column while the tab bar and footer start at the
-	// second — the misalignment is what made the old layout read as stray text.
-	//
-	// `current` is a thought's conversation PLUS its declared detail fields
-	// (ADR 0038 decision 5, NAVI-591): the same chat component, one pane wider.
-	return m.conversationBody(f, m.currentID)
-}
-
-// currentStatusLine is the footer's status text for the `current` tab: the
-// thought's lifecycle, which is the fact a reader checks without reading the
-// transcript.
-func (m *tuiModel) currentStatusLine() string {
-	if m.currentID == "" {
-		return ""
-	}
-	return m.statusOf(m.currentID)
 }

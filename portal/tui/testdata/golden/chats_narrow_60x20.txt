@@ -1,0 +1,20 @@
+ home [1] │ navis [2] │ chats [3] │ queue [4] │ settings [5]
+ ────────────────────────────────────────────────────────── 
+                                                            
+ chats                                                      
+                                                            
+    navi         thought                      status       …
+ ────────────────────────────────────────────────────────   
+  ▸  bastilli     task conv                    awaiting_…   
+     bastilli     task live                    running  …   
+                                                            
+                                                            
+                                                            
+                                                            
+                                                            
+                                                            
+                                                            
+                                                            
+                                                            
+ ────────────────────────────────────────────────────────── 
+ bastilli                                ? to view keybinds 

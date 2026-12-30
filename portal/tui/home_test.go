@@ -39,9 +39,9 @@ var viewDetailStub = view.Detail{
 // queue, so the status overlay says running) and returns it with the broker
 // that can publish agent events for it.
 //
-// The model is left on the `current` tab with its steer box focused: since
-// NAVI-661 the conversation (and therefore the steer input) lives on `current`,
-// not on home, so this is the screen that "has a focused steer input".
+// The model is left on the PUSHED conversation (ModeLive, keeping the chats
+// tab marked) with its steer box focused: since NAVI-749 the chats tab is a
+// table of conversations and the conversation itself is the pushed screen.
 func runningModel(t *testing.T) (*tuiModel, *thought.Queue, *multiSurface) {
 	t.Helper()
 	q := newQueue(t)
@@ -55,9 +55,7 @@ func runningModel(t *testing.T) (*tuiModel, *thought.Queue, *multiSurface) {
 	}
 	m.refreshList()
 	m.trackRunning("r1")
-	m.currentID = "r1"
-	m.mode = ModeCurrent
-	m.inputFocused = true
+	m.openConversationForTest("r1")
 	return m, q, s
 }
 
@@ -94,22 +92,22 @@ func TestHomeIsTheDefaultScreen(t *testing.T) {
 		t.Errorf("home does not draw the tab bar:\n%s", view)
 	}
 
-	// The conversation and the steer box are the `current` tab's.
+	// The chats tab is the table of foreground conversations (NAVI-749) and
+	// the conversation itself is the pushed screen reached from a row.
 	m.goTab(tabChats)
-	if m.currentID != "h1" {
-		t.Fatalf("current shows %q, want the running thought h1", m.currentID)
+	if !strings.Contains(m.View(), "chats") {
+		t.Errorf("chats tab does not render its table:\n%s", m.View())
 	}
+	m.openConversationForTest("h1")
 	cur := m.View()
-	// Tab screens carry no title (the tab bar names them), so "is current
-	// showing h1" is asserted on the state and the transcript, not a header.
-	if m.currentID != "h1" {
-		t.Errorf("current is showing %q, want h1", m.currentID)
+	if m.liveID != "h1" {
+		t.Errorf("conversation is showing %q, want h1", m.liveID)
 	}
 	if !strings.Contains(cur, "task h1") {
-		t.Errorf("current does not show the thought's conversation:\n%s", cur)
+		t.Errorf("the conversation does not show the thought's conversation:\n%s", cur)
 	}
 	if !strings.Contains(cur, "steer ›") {
-		t.Errorf("current has no steer input for a running thought:\n%s", cur)
+		t.Errorf("the conversation has no steer input for a running thought:\n%s", cur)
 	}
 }
 
@@ -163,8 +161,8 @@ func TestHomeSteerAckLandsInTheTranscript(t *testing.T) {
 	if m.homeID != "a1" {
 		t.Fatalf("home tracks %q, want a1", m.homeID)
 	}
-	// The steer box and the transcript are `current`'s (NAVI-661).
-	m.goTab(tabChats)
+	// The steer box and the transcript live on the pushed conversation.
+	m.openConversationForTest("a1")
 
 	keyRunes(t, m, "please continue")
 	keyEnter(m)
@@ -194,10 +192,11 @@ func TestHomeEmptyStateEnqueues(t *testing.T) {
 	if !strings.Contains(m.View(), "no favourites") {
 		t.Fatalf("home does not show its empty state:\n%s", m.View())
 	}
-	// The enqueue input is `current`'s.
+	// The staged enqueue flow starts on the chats tab with `n` (UX doc §3).
 	m.goTab(tabChats)
-	if !m.inputFocused {
-		t.Fatal("current did not focus its input on arrival")
+	keyRunes(t, m, "n")
+	if m.mode != ModeInput {
+		t.Fatalf("n on the chats tab opened mode %q, want the enqueue input", m.mode)
 	}
 
 	// The staged flow, typed straight through the persistent input.
@@ -218,9 +217,9 @@ func TestHomeEmptyStateEnqueues(t *testing.T) {
 	keyEnter(m) // due now
 
 	if m.mode != ModeCurrent {
-		// The flow runs inline on `current` (the editor region), so finishing
-		// must leave the reader where they started rather than stranding them.
-		t.Errorf("enqueue ended in %q, want to stay on current", m.mode)
+		// The flow returns to the tab it was started from (chats), not
+		// stranding the reader on the queue.
+		t.Errorf("enqueue ended in %q, want to return to the chats tab", m.mode)
 	}
 	got := q.GetThoughts()
 	if len(got) != 1 || got[0].Prompt != "draft the migration guide" {
@@ -268,18 +267,10 @@ func TestHomeFollowsTheRunningThought(t *testing.T) {
 	if m.homeID != "second" {
 		t.Fatalf("home tracks %q, want second after the first completed", m.homeID)
 	}
-	// The header that names the followed thought is `current`'s (NAVI-661);
-	// home is a grid, so follow it there.
-	m.currentID = m.homeID
-	m.goTab(tabChats)
-	if m.currentID != "second" {
-		t.Errorf("current did not re-derive onto the next running thought: showing %q", m.currentID)
-	}
 
-	// Nothing running: the FINISHED CONVERSATION STAYS ON SCREEN. Watching a
-	// thought finish and then reading its result is the point of home; blanking
-	// the transcript at the moment it completes destroys what the reader was
-	// waiting for. The status suffix says so instead.
+	// The pushed conversation stays on the thought it was opened on while the
+	// queue moves: opening a thought is a deliberate choice, not a follow.
+	m.openConversationForTest("second")
 	if err := q.Complete("second", ""); err != nil {
 		t.Fatal(err)
 	}
@@ -287,15 +278,11 @@ func TestHomeFollowsTheRunningThought(t *testing.T) {
 	if m.homeID != "second" {
 		t.Fatalf("home tracks %q, want second kept on screen after it completed", m.homeID)
 	}
-	m.goTab(tabChats)
-	if m.currentID != "second" {
-		t.Errorf("current lost the finished thought: showing %q", m.currentID)
+	if m.liveID != "second" {
+		t.Errorf("the open conversation lost the finished thought: showing %q", m.liveID)
 	}
 	if !strings.Contains(m.View(), "complete") {
-		t.Errorf("current does not say the thought completed:\n%s", m.View())
-	}
-	if strings.Contains(m.View(), "nothing is running") {
-		t.Errorf("current blanked a finished conversation to its empty state:\n%s", m.View())
+		t.Errorf("the conversation does not say the thought completed:\n%s", m.View())
 	}
 
 	// A new thought starts running: home advances to it.
@@ -328,9 +315,7 @@ func TestHomeKeepsTheTranscriptWhenTheThoughtCompletes(t *testing.T) {
 	drain(m)
 
 	// A streamed assistant turn lands in the conversation.
-	// The conversation is `current`'s (NAVI-661).
-	m.currentID = "done1"
-	m.goTab(tabChats)
+	m.openConversationForTest("done1")
 	observe(broker, "done1", agent.AgentEvent{
 		Type:    agent.AgentEventContentDelta,
 		Message: &agent.AgentMessage{Role: agent.RoleAssistant, Content: "the answer is 42"},
@@ -349,19 +334,17 @@ func TestHomeKeepsTheTranscriptWhenTheThoughtCompletes(t *testing.T) {
 	if !strings.Contains(view, "the answer is 42") {
 		t.Errorf("the transcript was cleared when the thought completed:\n%s", view)
 	}
-	// The header that names the thought is `current`'s (NAVI-661).
-	m.currentID = "done1"
-	m.goTab(tabChats)
-	if m.currentID != "done1" {
-		t.Errorf("current stopped showing the thought: %q", m.currentID)
+	if m.liveID != "done1" {
+		t.Errorf("the conversation stopped showing the thought: %q", m.liveID)
 	}
 }
 
 // TestHomeKeepsTheSteerBufferAcrossATrackedThoughtChange: the buffer is the
-// reader's text. It is KEPT when the tracked thought changes and re-targets on
-// send — silently dropping it because the queue advanced is the same class of
-// defect as a key that does nothing. The panel title names the new target, so
-// the re-target is visible rather than silent.
+// reader's text. It is KEPT when the tracked thought changes — silently dropping
+// it because the queue advanced is the same class of defect as a key that does
+// nothing. The open conversation's target is stated (`chat · <id>`), and sending
+// goes to THAT thought: the reader chose which conversation they are typing in,
+// so a queue turnover never silently re-targets their message.
 func TestHomeKeepsTheSteerBufferAcrossATrackedThoughtChange(t *testing.T) {
 	steerLog() // clear injections recorded by earlier cases
 	q := newQueue(t)
@@ -379,11 +362,11 @@ func TestHomeKeepsTheSteerBufferAcrossATrackedThoughtChange(t *testing.T) {
 	if m.homeID != "old" {
 		t.Fatalf("home tracks %q, want old", m.homeID)
 	}
-	// The steer box is `current`'s (NAVI-661).
-	m.goTab(tabChats)
+	// The reader is typing in the conversation opened on the first thought.
+	m.openConversationForTest("old")
 
-	// The reader is part-way through a message when the thought completes and
-	// a new one takes its place.
+	// The reader is part-way through a message when the queue moves on (a
+	// second thought starts running alongside the first).
 	keyRunes(t, m, "half-written note")
 	if err := q.Enqueue(th("new", 4)); err != nil {
 		t.Fatal(err)
@@ -391,29 +374,22 @@ func TestHomeKeepsTheSteerBufferAcrossATrackedThoughtChange(t *testing.T) {
 	if _, ok := q.Dequeue(); !ok {
 		t.Fatal("no claim for new")
 	}
-	if err := q.Complete("old", ""); err != nil {
-		t.Fatal(err)
-	}
 	drain(m)
 
-	if m.homeID != "new" {
-		t.Fatalf("home tracks %q, want new", m.homeID)
-	}
 	if m.input.String() != "half-written note" {
-		t.Fatalf("steer buffer was dropped on the tracked-thought change: %q", m.input.String())
+		t.Fatalf("steer buffer was dropped on the queue moving on: %q", m.input.String())
 	}
-	// The target is visible, not silent — on `current`, which is where the
-	// steer box lives (NAVI-661).
-	m.currentID = m.homeID
-	m.goTab(tabChats)
-	if m.currentID != "new" {
-		t.Errorf("current did not re-target: showing %q", m.currentID)
+	// The target is visible, not silent: `chat · old`, the thought the reader
+	// opened.
+	if !strings.Contains(m.View(), "chat · old") {
+		t.Errorf("the open conversation does not name its thought:\n%s", m.View())
 	}
 
-	// Sending re-targets: it goes to the thought now on screen.
+	// Sending goes to the OPEN conversation's thought — not whichever thought
+	// the trackers moved to while the reader was typing.
 	keyEnter(m)
-	if got := steerLog(); len(got) != 1 || got[0] != "new|half-written note" {
-		t.Fatalf("re-targeted steer saw %v, want [new|half-written note]", got)
+	if got := steerLog(); len(got) != 1 || got[0] != "old|half-written note" {
+		t.Fatalf("steer saw %v, want [old|half-written note]", got)
 	}
 	_ = q
 }
@@ -436,10 +412,9 @@ func TestActionsWorkFromHome(t *testing.T) {
 	if m.homeID != "act" {
 		t.Fatalf("precondition: home should track act, got %q", m.homeID)
 	}
-	// The steer box is `current`'s (NAVI-661).
-	m.goTab(tabChats)
-	if m.mode != ModeCurrent || !m.inputFocused {
-		t.Fatalf("precondition: current should have the focused input, got %q", m.mode)
+	m.openConversationForTest("act")
+	if m.mode != ModeLive || !m.inputFocused {
+		t.Fatalf("precondition: the open conversation should have the focused input, got %q", m.mode)
 	}
 
 	// While the input is focused a plain letter is TEXT, never an action — the
@@ -654,8 +629,7 @@ func TestHomeDoesNotLoseTurnsFromAgentEvents(t *testing.T) {
 	}
 	drain(m)
 
-	m.currentID = "d1"
-	m.goTab(tabChats)
+	m.openConversationForTest("d1")
 	observe(broker, "d1", agent.AgentEvent{
 		Type:    agent.AgentEventContentDelta,
 		Message: &agent.AgentMessage{Role: agent.RoleAssistant, Content: "streamed into the conversation"},

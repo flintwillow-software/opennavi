@@ -127,9 +127,8 @@ func TestConcurrentHomeTracksOneThoughtCoherently(t *testing.T) {
 	if !strings.Contains(transcriptText(m.transcripts[tracked]), "TRACKED-TEXT") {
 		t.Fatalf("tracked thought's delta missing from its transcript")
 	}
-	// The chat renders `current`'s thought (NAVI-661); point it there.
-	m.currentID = tracked
-	m.goTab(tabChats)
+	// The chat renders the open conversation's thought; open the tracked one.
+	m.openConversationForTest(tracked)
 	drain(m)
 	if !strings.Contains(transcriptText(m.chat.turns), "TRACKED-TEXT") {
 		t.Fatalf("current chat does not show the tracked thought's content")
