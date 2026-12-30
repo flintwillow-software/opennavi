@@ -365,6 +365,16 @@ func (c *Connector) enqueueEvent(ctx context.Context, deps connector.Deps, sub S
 		// rather than attributing it to the connector. Returning nil marks the
 		// event HANDLED: a missing link is an operator's omission, not a
 		// transient failure, so retrying it every redelivery would only spam.
+		//
+		// The drop is decided BEFORE the thread lookup below, so it applies
+		// alike to an event that would OPEN a conversation and to one that
+		// would CONTINUE an already-open one (NAVI-942): RequireKnownAuthor is
+		// declared for a shared channel where every speaker is expected to be
+		// linked, and an unlinked speaker is refused rather than delivered into
+		// a linked person's conversation. The conversation still keeps the
+		// principal that opened it either way — a continuation is never
+		// re-attributed — so this narrows no attribution, only what reaches the
+		// queue.
 		return nil
 	}
 	base := threadThoughtID(sub.Name, ev.Guild, ev.ParentChannel, ev.ThreadID)
