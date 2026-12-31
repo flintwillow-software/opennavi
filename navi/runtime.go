@@ -208,7 +208,25 @@ func (n *Navi) assemble() error {
 	// is declared: the ceiling is compiled by now, so the loader the runtime
 	// compiles through has the surface it clamps against. A nil declaration is
 	// a configuration error, reported the way every other assembly failure is.
-	return n.assemblePolicyStore()
+	if err := n.assemblePolicyStore(); err != nil {
+		return err
+	}
+
+	// The backward-half clock-plausibility check (NAVI-414, ADR 0076): now
+	// that the queue has recovered the persisted thoughts, compare the wall
+	// clock against the build time and the newest persisted timestamp. A
+	// clock before either is implausible and deferred work will not run; the
+	// check warns and records a health entry (D1/D4) and otherwise changes
+	// nothing (D2: degraded serve, not a refusal; D5: testable via the clock
+	// seam). It does not cover the forward half (D3).
+	n.clockCheckResult = n.checkClock()
+	if n.clockCheckResult.implausible() {
+		h, bad := n.reportClockCheck()
+		if bad {
+			n.clockHealth = &h
+		}
+	}
+	return nil
 }
 
 // assembleMemory builds the short-term memory service when the navi declares

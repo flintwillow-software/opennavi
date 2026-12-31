@@ -1666,6 +1666,33 @@ func (q *Queue) GetThoughts() []*Thought {
 	return out
 }
 
+// NewestPersisted returns the newest timestamp among the thoughts the queue
+// holds (UpdatedAt, CreatedAt, DeferUntil — max of the three over every
+// thought). Zero when the queue has no thoughts. It is a read-only floor for
+// the clock-plausibility check (NAVI-414): a wall clock earlier than a
+// timestamp this navi wrote in its own past is implausible, and a deferred
+// thought will never become due until the clock is corrected. It is NOT a
+// lower bound for the forward case — a long power-off legitimately leaves now
+// far ahead of the newest persisted timestamp.
+func (q *Queue) NewestPersisted() time.Time {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	var newest time.Time
+	bump := func(t time.Time) {
+		if t.After(newest) {
+			newest = t
+		}
+	}
+	for _, list := range [][]*Thought{q.pending, q.running, q.paused, q.awaiting, q.terminal} {
+		for _, t := range list {
+			bump(t.UpdatedAt)
+			bump(t.CreatedAt)
+			bump(t.DeferUntil)
+		}
+	}
+	return newest
+}
+
 // GetThought returns a copy of a thought by ID. If the thought has
 // already left memory (terminal), it is loaded from the store.
 func (q *Queue) GetThought(id string) (*Thought, error) {
