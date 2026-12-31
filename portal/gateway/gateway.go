@@ -29,7 +29,6 @@ import (
 
 	"github.com/flintwillow-software/opennavi/object"
 	"github.com/flintwillow-software/opennavi/portal"
-	"github.com/flintwillow-software/opennavi/principal"
 	"github.com/flintwillow-software/opennavi/thought"
 )
 
@@ -41,13 +40,20 @@ const DefaultSubscriptionCap = 4096
 // Gateway serves a navi's portal over HTTP. It satisfies portal.Portal
 // (control methods delegate to the wrapped control portal) and
 // portal.Addressed (it binds a listen address).
+//
+// The framing, dispatch, credential wire form and opening snapshot are NOT
+// here: they live in the transport-neutral Core (core.go), which the libp2p
+// binding (portal/p2p) shares, so HTTP and p2p serve ONE implementation and
+// cannot drift into two dialects (ADR 0072). This type is the HTTP transport
+// around that core.
 type Gateway struct {
 	addr    string
 	control portal.Portal
 
-	obs     portal.Observer
-	sub     portal.Subscription
-	objects object.Surface
+	// core is the shared serving core: the object surface, the observation
+	// subscription, and the authenticator, wrapped so both bindings dispatch
+	// and push identically.
+	core *Core
 	// transport and channel label this binding's connections (ADR 0021
 	// decision 9): how a request arrived and what input channel carried it.
 	// A binding must not reuse a label for a different path, or every scoped
@@ -55,13 +61,9 @@ type Gateway struct {
 	// labels its own binding with SetBinding.
 	transport string
 	channel   string
-	// auth resolves a presented credential to a verified principal (ADR 0021
-	// decisions 6-8). Nil refuses every attachment: a gateway with no
-	// authenticator authenticates nobody (fail closed).
-	auth portal.Authenticator
-	ln   net.Listener
-	srv  *http.Server
-	log  *slog.Logger
+	ln        net.Listener
+	srv       *http.Server
+	log       *slog.Logger
 }
 
 // New builds a gateway that serves on addr and delegates attach/control to
@@ -106,12 +108,9 @@ func (g *Gateway) SetBinding(transport, channel string) {
 // routes then answer 503). auth resolves a presented credential to a verified
 // principal; nil refuses every attachment (fail closed).
 func Handler(control portal.Portal, obs portal.Observer, objects object.Surface, auth portal.Authenticator) http.Handler {
-	g := &Gateway{control: control, objects: objects, auth: auth}
+	g := &Gateway{control: control}
 	g.defaultBinding()
-	if obs != nil {
-		g.obs = obs
-		g.sub = obs.Subscribe(DefaultSubscriptionCap)
-	}
+	g.core = NewCore(control, objects, obs, auth, nil)
 	return g
 }
 
@@ -142,13 +141,10 @@ func (g *Gateway) Start(ctx context.Context, deps portal.Deps) error {
 	if deps.Log != nil {
 		g.log = deps.Log
 	}
-	// The object surface is handed in the same Deps (ADR 0017): the gateway
-	// serves whatever the navi exposes, exactly as the in-process portal does.
-	g.objects = deps.Objects
-	// The navi resolves trust for its portals (ADR 0022 decision 8): the
-	// gateway presents the credential and acts on the answer.
-	g.auth = deps.Authenticator
-
+	// The object surface, the observation source, and the authenticator arrive
+	// in the same Deps (ADR 0017, ADR 0022 decision 8): the shared core serves
+	// whatever the navi exposes and resolves trust for its portals.
+	//
 	// Bind before subscribing: a failed Start must release everything it
 	// acquired (the Connector/Portal Start contract), and the observation
 	// subscription cannot be unsubscribed, so a bind failure must not leave
@@ -158,8 +154,9 @@ func (g *Gateway) Start(ctx context.Context, deps portal.Deps) error {
 	if err != nil {
 		return fmt.Errorf("gateway: listen %s: %w", g.addr, err)
 	}
-	g.obs = deps.Observation
-	g.sub = deps.Observation.Subscribe(DefaultSubscriptionCap)
+	if g.core == nil {
+		g.core = NewCore(g.control, deps.Objects, deps.Observation, deps.Authenticator, g.log)
+	}
 	g.ln = ln
 	// The goroutine keeps its OWN reference: Stop nils g.srv, and reading the
 	// field from the serve goroutine raced that write — a fast shutdown
@@ -186,9 +183,8 @@ func (g *Gateway) Stop() error {
 		_ = g.srv.Shutdown(shutCtx)
 		g.srv = nil
 	}
-	if g.sub != nil {
-		g.sub.Close()
-		g.sub = nil
+	if g.core != nil {
+		g.core.Close()
 	}
 	return nil
 }
@@ -339,33 +335,11 @@ func requestBody(r *http.Request) []byte {
 // the gateway presents what the client sent and acts on the navi's answer. A
 // gateway with no authenticator authenticates nobody — fail closed.
 func (g *Gateway) authenticate(r *http.Request) (portal.Actor, error) {
-	if g.auth == nil {
-		return portal.Actor{}, fmt.Errorf("%w: no authenticator wired (fail closed)", portal.ErrUnauthenticated)
-	}
 	cred, err := credentialFromRequest(r, requestBody(r), time.Now())
 	if err != nil {
 		return portal.Actor{}, err
 	}
-	who, err := g.auth.Authenticate(r.Context(), cred)
-	if err != nil {
-		return portal.Actor{}, err
-	}
-	return g.actor(r, who), nil
-}
-
-// actor pairs a verified principal with the request facts this binding knows:
-// its declared transport label, its input channel, the source address, and the
-// time (ADR 0021 decision 9).
-func (g *Gateway) actor(r *http.Request, who principal.Ref) portal.Actor {
-	return portal.Actor{
-		Who: who,
-		Info: portal.RequestInfo{
-			Transport:  g.transport,
-			Channel:    g.channel,
-			RemoteAddr: r.RemoteAddr,
-			At:         time.Now().UTC(),
-		},
-	}
+	return g.core.Attach(r.Context(), cred, g.transport, g.channel, r.RemoteAddr, time.Now().UTC())
 }
 
 // controlRequest is the POST /portal/control body. It carries NO identity:
@@ -486,3 +460,15 @@ var (
 	_ portal.Portal    = (*Gateway)(nil)
 	_ portal.Addressed = (*Gateway)(nil)
 )
+
+// SetCore hands the gateway a prebuilt serving core, so a navi that serves
+// the p2p binding too can build ONE core and share it: HTTP and libp2p then
+// dispatch and push through the same implementation and cannot drift into two
+// dialects (ADR 0072). Start builds a core from Deps when none was set.
+func (g *Gateway) SetCore(c *Core) { g.core = c }
+
+// Core returns the shared serving core the gateway drives, or nil before
+// Start. It is the seam the libp2p binding (portal/p2p) shares the ONE core
+// with: a navi that serves both bindings builds one core and hands it to
+// both, so HTTP and p2p cannot drift into two dialects (ADR 0072).
+func (g *Gateway) Core() *Core { return g.core }

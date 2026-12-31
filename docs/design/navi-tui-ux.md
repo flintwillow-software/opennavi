@@ -113,8 +113,9 @@ learned them all. Columns:
   navis a relay answered with. **via** — `local` for a configured peer,
   `relay:<name>` for a discovered navi (verified against the trust store).
   Both are on the `/` filter grammar: `kind: relay`, `via: relay:home`.
-  A discovered navi (`via: relay:<name>`) is drawn **unreachable** until the
-  navi p2p portal binding lands: being listed is not reachability.
+  A discovered navi (`via: relay:<name>`) is dialed over the p2p portal binding
+  (ADR 0072); it is drawn **unreachable** only when a real dial fails. Being
+  listed is still not reachability (ADR 0042 decision 5).
 - **Favourite** is a local pin: a star in the flags gutter, toggled with `f`
   and stored in the hub's own settings (not on the peer entry), not a column of
   its own — home renders exactly the starred rows, in the same order. A pin
@@ -381,10 +382,16 @@ still reach it directly.
 **The relay forwards; the navi authenticates.** The relay is a message
 forwarder between principals, never a trust authority: the navi validates the
 requester's identity on the p2p portal binding exactly as it does on the HTTP
-gateway, with the same credential the hub presents everywhere. A **navi must
-allow the relay as a peer** (declare and trust its principal) before the relay
+gateway — the same `portal.Authenticator` and the same compiled policy, with
+the same credential the hub presents everywhere. On a **direct** dial the navi
+additionally requires the credential's principal's PeerID to equal the peer it
+is talking to (a check HTTP cannot make); on a **relayed** dial the transport
+identity is the relay, so the credential alone names the client. A **navi must
+allow the relay as a peer** (declare it with `WithPeerRelays`) before the relay
 may forward streams for p2p clients — a relay it has not allowed cannot become
-one on its own.
+one on its own, and the refusal happens before the navi reads any credential. A
+navi that declares no relay runs its peer host with circuit relay disabled, so
+no relayed hop can even be attempted (ADR 0073).
 
 - **Navis broadcast, they do not write the hub's file.** A navi publishes its
   presence to the relay (on connect and when its policy changes, ADR 0042
@@ -398,20 +405,30 @@ one on its own.
   inject a navi; an absent trust store means no discovery results, while a
   hand-listed navi peer still works.
 - **Verified navis join the peers table** marked `via: relay:<name>` and can be
-  pinned like a hand-listed peer — but a discovered navi is **listed, not yet
-  drivable**. The assertion carries multiaddresses, not a gateway URL, and the
-  navi's p2p portal binding (ADR 0042 decision 10) is unbuilt, so a discovered
-  row is drawn **unreachable** with a reason that says so rather than pretending
-  the navi can be opened. Being listed is not reachability (ADR 0042 decision
-  5). A discovered navi never overwrites a hand-listed peer of the same name:
-  the operator's declaration wins, because a discovery answer is a hint and a
-  hand-listed peer is a decision. A relay entry's `url` is a libp2p
-  multiaddress (the hub dials it as a peer, not over HTTP), so it is not
-  normalised to `http://` the way a navi entry is.
+  pinned like a hand-listed peer. A discovered navi's assertion carries
+  multiaddresses, and the navi's **p2p portal binding** (ADR 0072, ADR 0042
+  decision 10) is what the hub dials them with: the hub opens the unified portal
+  stream on `/navi/portal/1` over libp2p rather than needing a gateway URL. A
+  discovered row is drawn **unreachable** only when a real dial fails — a
+  failure names its reason rather than pretending the navi can be opened. Being
+  listed is still not reachability (ADR 0042 decision 5): a discovery answer is
+  a hint, and the hub dials it as a peer. A discovered navi never overwrites a
+  hand-listed peer of the same name: the operator's declaration wins. A relay
+  entry's `url` is a libp2p multiaddress (the hub dials it as a peer, not over
+  HTTP), so it is not normalised to `http://` the way a navi entry is.
 - **A discovered navi's credential** is the `peers:` entry's if one exists for
   that name, else the hub's `default_credential` (below) — the hub's own
   principal, which the fleet's navis trust (ADR 0021 decision 10). The navi
   verifies that credential itself; the relay only forwards the connection.
+- **Two dialling paths behind one peer** (ADR 0072). The hub picks the binding
+  from the peer's SHAPE: an `http(s)` endpoint is the gateway binding, a libp2p
+  multiaddress is the p2p portal binding. A discovered navi is the second case
+  by construction (its assertion carries multiaddresses, not a url), and a relay
+  entry is never portal-dialed at all — its row's state is whether it answered
+  the presence query. The hub dials a p2p peer on the SAME host its discovery
+  queries speak on, so it presents ONE PeerID on every transport, and it
+  enables the circuit-relay client so a navi that advertises a `/p2p-circuit`
+  address is reachable through the relay it named.
 - **The peer list is read, not written by the hub.** Adding or editing a peer or
   a relay is an `$EDITOR` job (settings' `peers` row opens the file), so a
   hand-curated list never churns with theme or pin changes.

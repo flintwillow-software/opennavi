@@ -2,7 +2,6 @@ package gateway
 
 import (
 	"encoding/json"
-	"errors"
 	"io"
 	"net/http"
 	"strconv"
@@ -89,7 +88,7 @@ func (g *Gateway) serveList(w http.ResponseWriter, r *http.Request, typeName str
 	if !ok {
 		return
 	}
-	objs, next, err := g.surfaceFor(actor).List(typeName, queryFrom(r))
+	objs, next, err := g.core.SurfaceFor(actor).List(typeName, queryFrom(r))
 	if err != nil {
 		g.objectRefusal(w, err)
 		return
@@ -109,7 +108,7 @@ func (g *Gateway) serveGet(w http.ResponseWriter, r *http.Request, typeName, id 
 	if !ok {
 		return
 	}
-	obj, err := g.surfaceFor(actor).Get(typeName, id)
+	obj, err := g.core.SurfaceFor(actor).Get(typeName, id)
 	if err != nil {
 		g.objectRefusal(w, err)
 		return
@@ -130,7 +129,7 @@ func (g *Gateway) serveDetail(w http.ResponseWriter, r *http.Request, typeName, 
 	if !ok {
 		return
 	}
-	objs, next, err := g.surfaceFor(actor).Detail(typeName, id, detail, queryFrom(r))
+	objs, next, err := g.core.SurfaceFor(actor).Detail(typeName, id, detail, queryFrom(r))
 	if err != nil {
 		g.objectRefusal(w, err)
 		return
@@ -157,7 +156,7 @@ func (g *Gateway) serveAction(w http.ResponseWriter, r *http.Request, typeName, 
 	if !ok {
 		return
 	}
-	if err := g.surfaceFor(actor).Act(typeName, id, action, args); err != nil {
+	if err := g.core.SurfaceFor(actor).Act(typeName, id, action, args); err != nil {
 		g.objectRefusal(w, err)
 		return
 	}
@@ -169,11 +168,11 @@ func (g *Gateway) serveAction(w http.ResponseWriter, r *http.Request, typeName, 
 // objectsOrRefuse returns the bound surface, or answers 503 when the
 // gateway has none (observation-only deployment).
 func (g *Gateway) objectsOrRefuse(w http.ResponseWriter) (object.Surface, bool) {
-	if g.objects == nil {
+	if g.core == nil || !g.core.HasObjects() {
 		http.Error(w, "gateway: no object surface bound", http.StatusServiceUnavailable)
 		return nil, false
 	}
-	return g.objects, true
+	return g.core.SurfaceFor(portal.Actor{}), true
 }
 
 // authorizeAttach gates a route on the same fail-closed attachment path the
@@ -187,22 +186,7 @@ func (g *Gateway) authorizeAttach(w http.ResponseWriter, r *http.Request) (porta
 		g.refusal(w, err)
 		return portal.Actor{}, false
 	}
-	if err := g.Attach(actor); err != nil {
-		g.refusal(w, err)
-		return portal.Actor{}, false
-	}
 	return actor, true
-}
-
-// surfaceFor returns the object surface as actor sees it (ADR 0022 decision
-// 1): a scoping surface is asked for a per-connection view, so reads and
-// actions authorize as the verified principal. A surface that does not scope
-// acts as its own declared actor.
-func (g *Gateway) surfaceFor(actor portal.Actor) object.Surface {
-	if s, ok := g.objects.(portal.Scoper); ok {
-		return s.Scope(actor)
-	}
-	return g.objects
 }
 
 // methodIs enforces one HTTP method, answering 405 otherwise.
@@ -267,24 +251,4 @@ func writeObjectPage(w http.ResponseWriter, objs []object.Object, next string) {
 // a server-side failure.
 func (g *Gateway) objectRefusal(w http.ResponseWriter, err error) {
 	http.Error(w, "object: "+err.Error(), statusForError(err))
-}
-
-// statusForError classifies a surface error, so the stream's POST channel and
-// the object routes answer with the same status.
-func statusForError(err error) int {
-	switch {
-	case errors.Is(err, portal.ErrUnauthorized):
-		return http.StatusForbidden
-	case errors.Is(err, object.ErrUnknownType),
-		errors.Is(err, object.ErrNotFound),
-		errors.Is(err, object.ErrUnknownDetail):
-		return http.StatusNotFound
-	case errors.Is(err, object.ErrUnknownAction),
-		errors.Is(err, object.ErrInvalidArgs):
-		return http.StatusBadRequest
-	case errors.Is(err, object.ErrUnsupported):
-		return http.StatusNotImplemented
-	default:
-		return http.StatusInternalServerError
-	}
 }

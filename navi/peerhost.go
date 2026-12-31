@@ -60,6 +60,9 @@ func WithPeerHost(addr string) Option {
 type peerHost struct {
 	addr string
 	id   *Identity
+	// relay reports whether the navi declared a relay (WithPeerRelays), which
+	// is what turns on the circuit-relay transport (ADR 0072 decision 10).
+	relay bool
 
 	h host.Host
 }
@@ -115,16 +118,25 @@ func (h *peerHost) Start(ctx context.Context, deps connector.Deps) error {
 	}
 	// QUIC + TCP only (ADR 0044 decision 5). NoTransports clears the default
 	// set (which also includes WebSocket, WebTransport, and relay); the two
-	// explicit transports are what this host runs. DisableRelay is required
-	// because libp2p enables circuit relay by default and ADR 0044 decision 5
-	// defers it.
+	// explicit transports are what this host runs.
+	//
+	// Circuit relay is enabled ONLY when the navi declares a relay
+	// (WithPeerRelays) — ADR 0072 decision 10's requirement made concrete: a
+	// relayed hop cannot even be used, for presence OR for an inbound p2p
+	// portal stream, until the host is willing to speak the circuit-relay
+	// protocol. A navi with no declared relay disables it, which is the
+	// fail-closed default and ADR 0044 decision 5's posture.
 	opts := []libp2p.Option{
 		libp2p.Identity(key),
 		libp2p.NoTransports,
 		libp2p.Transport(libp2pquic.NewTransport),
 		libp2p.Transport(tcp.NewTCPTransport),
-		libp2p.DisableRelay(),
 		libp2p.ListenAddrStrings(h.addr),
+	}
+	if h.relay {
+		opts = append(opts, libp2p.EnableRelay())
+	} else {
+		opts = append(opts, libp2p.DisableRelay())
 	}
 	host, err := libp2p.New(opts...)
 	if err != nil {
@@ -172,7 +184,7 @@ func (n *Navi) peerHostFor() (*peerHost, error) {
 	if n.identity == nil {
 		return nil, fmt.Errorf("%w: WithPeerHost(%q) requires WithIdentity", ErrNoIdentity, addr)
 	}
-	return &peerHost{addr: addr, id: n.identity}, nil
+	return &peerHost{addr: addr, id: n.identity, relay: len(n.peerRelays) > 0}, nil
 }
 
 // PeerHostID reports the running peer host's PeerID, or "" when the navi runs
