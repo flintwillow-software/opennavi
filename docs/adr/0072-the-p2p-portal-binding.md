@@ -142,7 +142,7 @@ transport-neutral serving core with the HTTP binding.**
   the contract package and the serving core never import libp2p (ADR 0004, ADR
   0032 decision 3). The core is exercised without a host.
 - **The shared framing is factored.** The u32-length-prefixed frame codec the
-  navi's libp2p protocols share is `internal/framing`, so a new protocol speaks
+  navi's libp2p protocols share is `portal/framing`, so a new protocol speaks
   the same discipline rather than a fourth near-copy.
 - **The HTTP binding is unchanged** (ADR 0031 decision 10 keeps it): a navi may
   serve both, one core behind two transports.

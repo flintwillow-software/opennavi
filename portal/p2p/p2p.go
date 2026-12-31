@@ -39,8 +39,8 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/protocol"
 
-	"github.com/flintwillow-software/opennavi/internal/framing"
 	"github.com/flintwillow-software/opennavi/portal"
+	"github.com/flintwillow-software/opennavi/portal/framing"
 	"github.com/flintwillow-software/opennavi/portal/gateway"
 )
 
