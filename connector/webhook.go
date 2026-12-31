@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 )
 
 // This file is the webhook ingress seam (ADR 0029 decisions 1-3): the navi
@@ -68,6 +69,45 @@ func Route(path string) error {
 		return fmt.Errorf("connector: webhook route %q must not carry a query or fragment", path)
 	}
 	return nil
+}
+
+// WebhookDelivery is the record of one inbound webhook delivery (ADR 0029
+// decision 3; the persisted form is NAVI-433). It carries the metadata and
+// outcome the navi's webhook-events log keeps — NEVER the secret, and not the
+// raw payload body, which may carry private or untrusted content.
+//
+// A connector fills it where it already logs the delivery (its logDelivery);
+// the navi's WebhookEvents sink stores it. The facts are the connector's
+// because they are provider-specific: the delivery id (X-GitHub-Delivery and
+// the like) and the verification outcome come from the provider's scheme.
+type WebhookDelivery struct {
+	// At is when the delivery was processed (UTC).
+	At time.Time
+	// Provider is the route's provider (e.g. "github"), the route's own name.
+	Provider string
+	// Route is the path the delivery arrived on (e.g. "/github").
+	Route string
+	// Binding names the declared webhook binding within the provider.
+	Binding string
+	// Source is where the delivery came from (the forwarded client, or the
+	// connection's peer host when no relay set one).
+	Source string
+	// DeliveryID is the provider's own delivery id, logged (not the dedupe
+	// key). May be empty when the provider sent none.
+	DeliveryID string
+	// Event is the provider's event name when known (e.g. "issues").
+	Event string
+	// Verification is the signature-verification outcome: "verified",
+	// "refused", "ignored", or "" when verification was not reached (the
+	// delivery was refused before it).
+	Verification string
+	// Outcome is the outcome of the delivery: "accepted", "duplicate",
+	// "ignored", "refused", or "error".
+	Outcome string
+	// Detail explains the outcome (a reason, never the presented material).
+	Detail string
+	// ThoughtID is the resulting thought id, when one was enqueued.
+	ThoughtID string
 }
 
 // Router is the default WebhookRouter: a path-keyed handler table safe for

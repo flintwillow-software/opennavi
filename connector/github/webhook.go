@@ -504,6 +504,34 @@ func parseWebhookEvent(sub Subscription, eventHeader string, body []byte) (inbou
 // payload body, which may carry private or untrusted content. It starts as
 // structured log lines; the persisted, browsable form is NAVI-433.
 func (c *Connector) logDelivery(deps connector.Deps, b *webhookBinding, r *http.Request, delivery, outcome, detail string, now time.Time) {
+	event := r.Header.Get("X-GitHub-Event")
+	source := clientSource(r)
+	verification := ""
+	switch {
+	case outcome == "refused" && (detail == "bad_signature" || detail == "secret_unresolved"):
+		verification = "refused"
+	case outcome == "refused" && detail != "bad_signature" && detail != "secret_unresolved":
+		// Refused before verification was reached (method, rate limit, body,
+		// malformed payload): no verification outcome to report.
+		verification = ""
+	default:
+		verification = "verified"
+	}
+	if deps.WebhookEvents != nil {
+		deps.WebhookEvents(connector.WebhookDelivery{
+			At:           now,
+			Provider:     "github",
+			Route:        b.route,
+			Binding:      b.decl.Name,
+			Source:       source,
+			DeliveryID:   delivery,
+			Event:        event,
+			Verification: verification,
+			Outcome:      outcome,
+			Detail:       detail,
+			ThoughtID:    thoughtIDFor(outcome, detail),
+		})
+	}
 	if deps.Log == nil {
 		return
 	}
@@ -511,13 +539,23 @@ func (c *Connector) logDelivery(deps connector.Deps, b *webhookBinding, r *http.
 		"provider", "github",
 		"route", b.route,
 		"binding", b.decl.Name,
-		"source", clientSource(r),
+		"source", source,
 		"delivery_id", delivery,
-		"event", r.Header.Get("X-GitHub-Event"),
+		"event", event,
 		"outcome", outcome,
 		"detail", detail,
 		"at", now.UTC().Format(time.RFC3339Nano),
 	)
+}
+
+// thoughtIDFor returns the resulting thought id for an accepted delivery —
+// the logDelivery call passes the normalised event id as `detail` when the
+// outcome is accepted. For any other outcome there is no thought.
+func thoughtIDFor(outcome, detail string) string {
+	if outcome == "accepted" {
+		return detail
+	}
+	return ""
 }
 
 // clientSource is the rate-limit key for a delivery: the forwarded client when

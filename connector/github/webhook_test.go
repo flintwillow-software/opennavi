@@ -677,3 +677,46 @@ func issueOpenedBodyWithID(t *testing.T, number int, login string, id int64, rep
 	}
 	return b
 }
+
+// TestWebhookDeliveryIsReportedToTheEventsSink pins NAVI-433's connector half:
+// a delivery is reported to connector.Deps.WebhookEvents (the navi's webhook
+// events log sink) with the metadata and outcome — no secret, no body.
+func TestWebhookDeliveryIsReportedToTheEventsSink(t *testing.T) {
+	ts := &fakeTS{}
+	router := connector.NewRouter()
+	c := New(Config{
+		Subscriptions: []Subscription{{Name: "sub", Repository: "acme/widgets", Events: []EventKind{EventIssueOpened}}},
+		Webhooks:      []WebhookBinding{{Name: "sub", Route: "/github", SecretRefs: []string{"GH_SECRET"}}},
+	}, WithStateStore(nil))
+	c.cfg.Webhooks[0].Env = func(string) string { return "s3cret" }
+	var got []connector.WebhookDelivery
+	deps := connector.Deps{
+		ThoughtSystem: ts,
+		Log:           discardLogger(),
+		Webhooks:      router,
+		WebhookEvents: func(d connector.WebhookDelivery) { got = append(got, d) },
+	}
+	if err := c.Start(context.Background(), deps); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer c.Stop()
+
+	body := issueOpenedBody(t, 42, "alice", "acme/widgets")
+	rec := post(t, router, "/github", "issues", body, "s3cret", "d1")
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("valid delivery: got %d, want 202", rec.Code)
+	}
+	if len(got) != 1 {
+		t.Fatalf("sink got %d deliveries, want 1", len(got))
+	}
+	d := got[0]
+	if d.Provider != "github" || d.Route != "/github" || d.Outcome != "accepted" || d.DeliveryID != "d1" {
+		t.Errorf("delivery = %+v, want provider=github route=/github outcome=accepted delivery_id=d1", d)
+	}
+	if d.Event != "issues" || d.Verification != "verified" || d.ThoughtID != "issue-42" {
+		t.Errorf("delivery = %+v, want event=issues verification=verified thought=issue-42", d)
+	}
+	if d.Source == "" {
+		t.Errorf("delivery source is empty")
+	}
+}

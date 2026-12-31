@@ -30,6 +30,11 @@ const (
 	// TypeTrustEvent is the trust ledger: the trust decisions the navi made
 	// (ADR 0027). It is read-only and separate from the navi's own state.
 	TypeTrustEvent = "trust_event"
+	// TypeWebhookEvent is the webhook events log (NAVI-433, ADR 0029 decision
+	// 3): one inbound webhook delivery per record — time, source, route, the
+	// provider delivery id, the verification outcome, the outcome and the
+	// resulting thought id. Read-only, bounded, never the secret or the body.
+	TypeWebhookEvent = "webhook_event"
 	// TypePeer is the declared peer roster (NAVI-629, ADR 0031 decision 7;
 	// ADR 0042 decisions 2-3). It is read-only, and it exists only when the
 	// navi declares peers — a peerless navi has no roster to show.
@@ -99,6 +104,7 @@ func (n *Navi) builtinTypes() []TypeRegistration {
 		{Type: entryType(), Provider: entryProvider{}},
 		{Type: memoryType(n), Provider: &memoryProvider{n: n}},
 		{Type: trustEventType(), Provider: trustEventProvider{n: n}},
+		{Type: webhookEventType(), Provider: webhookEventProvider{n: n}},
 		{Type: naviConfigType(), Provider: naviConfigProvider{n: n}},
 		// The navi's OWN presence is ALWAYS registered: every navi has a
 		// presence, and "can a principal see that this navi exists" is exactly
@@ -662,6 +668,87 @@ func trustEventObject(ev TrustEvent, index int) object.Object {
 		Fields: map[string]any{
 			"id": id, "at": ev.At, "kind": string(ev.Kind),
 			"principal": ev.Principal.String(), "scheme": ev.Scheme, "detail": ev.Detail,
+		},
+	}
+}
+
+// ── webhook_event ──────────────────────────────────────────────────────
+
+// webhookEventType is the webhook events log as a read-only type (NAVI-433,
+// ADR 0029 decision 3): one inbound webhook delivery per record. It mirrors
+// the trust ledger's shape (ADR 0027) — bounded, append-only from the router's
+// side, read-only, never writable by a connector. Reading it is a capability
+// (`read:webhook_event`), so who may audit inbound webhook events is a policy
+// decision.
+//
+// It carries metadata and outcome, NEVER the secret and not the raw body.
+func webhookEventType() object.Type {
+	return object.Type{
+		Name:  TypeWebhookEvent,
+		Label: "Webhook event",
+		ID:    "id",
+		Fields: []object.Field{
+			{Name: "id", Label: "ID", Kind: object.KindString, Section: "identity", ReadOnly: true},
+			{Name: "at", Label: "At", Kind: object.KindTime, Section: "delivery", ReadOnly: true},
+			{Name: "provider", Label: "Provider", Kind: object.KindString, Section: "delivery", ReadOnly: true},
+			{Name: "route", Label: "Route", Kind: object.KindString, Section: "delivery", ReadOnly: true},
+			{Name: "binding", Label: "Binding", Kind: object.KindString, Section: "delivery", ReadOnly: true},
+			{Name: "source", Label: "Source", Kind: object.KindString, Section: "delivery", ReadOnly: true},
+			{Name: "delivery_id", Label: "Delivery ID", Kind: object.KindString, Section: "delivery", ReadOnly: true},
+			{Name: "event", Label: "Event", Kind: object.KindString, Section: "delivery", ReadOnly: true},
+			{Name: "verification", Label: "Verification", Kind: object.KindEnum, Section: "outcome",
+				Enum: []string{"verified", "refused"}, ReadOnly: true},
+			{Name: "outcome", Label: "Outcome", Kind: object.KindEnum, Section: "outcome",
+				Enum: []string{"accepted", "duplicate", "ignored", "refused", "error"}, ReadOnly: true},
+			{Name: "detail", Label: "Detail", Kind: object.KindText, Section: "outcome", ReadOnly: true},
+			{Name: "thought_id", Label: "Thought", Kind: object.KindString, Section: "outcome", ReadOnly: true},
+		},
+		Views: []object.View{{Kind: object.ViewList, Name: "webhook-events", Label: "Webhook events",
+			Columns: []string{"at", "provider", "outcome", "verification", "delivery_id"}}},
+	}
+}
+
+// webhookEventProvider serves the webhook events log, newest first. Like the
+// trust ledger, an entry has no durable identity (the log is a ring), so Get
+// is unsupported and the log is read as a bounded list.
+type webhookEventProvider struct{ n *Navi }
+
+func (p webhookEventProvider) List(q object.Query) ([]object.Object, string, error) {
+	var events []WebhookEvent
+	if p.n != nil {
+		events = p.n.WebhookEventLog().Events()
+	}
+	sort.SliceStable(events, func(i, j int) bool { return events[i].At.After(events[j].At) })
+	objs := make([]object.Object, 0, len(events))
+	for i, ev := range events {
+		objs = append(objs, webhookEventObject(ev, i))
+	}
+	objs = filterObjects(objs, q.Filter)
+	start, end := pageWindow(len(objs), q)
+	return objs[start:end], nextCursor(end, len(objs)), nil
+}
+
+func (p webhookEventProvider) Get(string) (object.Object, error) {
+	return object.Object{}, object.ErrNotFound
+}
+
+func (p webhookEventProvider) Detail(string, string, object.Query) ([]object.Object, string, error) {
+	return nil, "", object.ErrUnknownDetail
+}
+
+// webhookEventObject projects one delivery. index is a display handle within
+// the page, not a durable identity: the log is a ring.
+func webhookEventObject(ev WebhookEvent, index int) object.Object {
+	id := strconv.Itoa(index)
+	return object.Object{
+		Type: TypeWebhookEvent,
+		ID:   id,
+		Fields: map[string]any{
+			"id": id, "at": ev.At,
+			"provider": ev.Provider, "route": ev.Route, "binding": ev.Binding,
+			"source": ev.Source, "delivery_id": ev.DeliveryID, "event": ev.Event,
+			"verification": ev.Verification, "outcome": ev.Outcome,
+			"detail": ev.Detail, "thought_id": ev.ThoughtID,
 		},
 	}
 }
