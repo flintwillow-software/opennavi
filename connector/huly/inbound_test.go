@@ -1050,8 +1050,8 @@ func TestInboundTwoCommentsStillSpawnTwoThoughts(t *testing.T) {
 // queue rather than spawning a thought.
 func TestInboundCommentThoughtIDIsKindIndependent(t *testing.T) {
 	cm := map[string]any{"_id": "abc", "attachedTo": "issue-1", "createdBy": "x", "message": "m"}
-	mention := commentEvent(EventIssueMentioned, cm, "m", "x", "")
-	comment := commentEvent(EventCommentOnMyIssue, cm, "m", "x", "")
+	mention := commentEvent(EventIssueMentioned, cm, "m", "x", "", commentIssueRef{})
+	comment := commentEvent(EventCommentOnMyIssue, cm, "m", "x", "", commentIssueRef{})
 
 	if thoughtID("s", mention) != thoughtID("s", comment) {
 		t.Fatalf("the two comment kinds produce different thought ids (%q vs %q), so the id backstop cannot collapse them",
@@ -1093,8 +1093,8 @@ func TestInboundDuplicateCommentIDIsCollapsedByTheQueueBackstop(t *testing.T) {
 	}}})
 
 	cm := f.comments[0]
-	mention := commentEvent(EventIssueMentioned, cm, "m", "social-9", "")
-	comment := commentEvent(EventCommentOnMyIssue, cm, "m", "social-9", "")
+	mention := commentEvent(EventIssueMentioned, cm, "m", "social-9", "", commentIssueRef{})
+	comment := commentEvent(EventCommentOnMyIssue, cm, "m", "social-9", "", commentIssueRef{})
 	deps := connector.Deps{ThoughtSystem: q}
 
 	if err := c.enqueueEvent(context.Background(), deps, c.cfg.Subscriptions[0], mention, c.clock()); err != nil {
@@ -1107,6 +1107,133 @@ func TestInboundDuplicateCommentIDIsCollapsedByTheQueueBackstop(t *testing.T) {
 	}
 	if got := len(q.GetThoughts()); got != 1 {
 		t.Fatalf("queued %d thoughts, want 1 (the id backstop collapsed them)", got)
+	}
+}
+
+// ── NAVI-717: a comment-derived event names the issue it sits on ────────
+
+// TestInboundCommentEventCarriesTheIssueIdentifier is NAVI-717's acceptance
+// case for a mention: a comment whose markup names the navi AND sits on an issue
+// the poll holds is emitted with the issue's identifier, title, and status —
+// reachable both from the thought's metadata and from its default prompt, so a
+// reader never has to be told the raw issue document id.
+func TestInboundCommentEventCarriesTheIssueIdentifier(t *testing.T) {
+	const personID = "6aa2a3038376b1c099c0403d"
+	f := newFakeHuly(t)
+	f.comments = []map[string]any{mentionComment("cm-id", "social-9", 6000, personID)}
+
+	ts := &fakeTS{}
+	c := inboundClient(t, f, Config{Subscriptions: []Subscription{{
+		Name: "m", Project: "NAVI", Events: []EventKind{EventIssueMentioned},
+	}}})
+	seen, _ := newSeenStore(nil)
+	pollOnceNow(t, c, ts, seen, time.Hour)
+
+	if ts.count() != 1 {
+		t.Fatalf("enqueued %d thoughts, want 1", ts.count())
+	}
+	got := ts.GetThoughts()[0]
+	if got.Metadata["identifier"] != "NAVI-408" {
+		t.Errorf("metadata identifier = %q, want NAVI-408", got.Metadata["identifier"])
+	}
+	for _, want := range []string{"issue: NAVI-408", "title: Huly connector", "status: tracker:status:InProgress"} {
+		if !strings.Contains(got.Context, want) {
+			t.Errorf("context = %q, want it to carry %q", got.Context, want)
+		}
+	}
+	if !strings.Contains(got.Prompt, "NAVI-408") {
+		t.Errorf("prompt = %q, want the issue identifier", got.Prompt)
+	}
+	if strings.Contains(got.Prompt, "6acd168268c57585aac3fa3f") {
+		t.Errorf("prompt = %q, want the identifier rather than the raw issue document id", got.Prompt)
+	}
+}
+
+// TestInboundCommentOnMyIssueEventCarriesTheIssueIdentifier is the same for the
+// weaker comment-on-my-issue kind: it too names the issue it sits on.
+func TestInboundCommentOnMyIssueEventCarriesTheIssueIdentifier(t *testing.T) {
+	f := newFakeHuly(t)
+	f.comments = []map[string]any{{
+		"_id": "cm-plain", "attachedTo": "6acd168268c57585aac3fa3f", "createdBy": "social-9",
+		"createdOn": int64(6000), "message": "no mention here, just a comment",
+	}}
+
+	ts := &fakeTS{}
+	c := inboundClient(t, f, Config{Subscriptions: []Subscription{{
+		Name: "c", Project: "NAVI", Events: []EventKind{EventCommentOnMyIssue},
+	}}})
+	seen, _ := newSeenStore(nil)
+	pollOnceNow(t, c, ts, seen, time.Hour)
+
+	if ts.count() != 1 {
+		t.Fatalf("enqueued %d thoughts, want 1", ts.count())
+	}
+	got := ts.GetThoughts()[0]
+	if got.Metadata["identifier"] != "NAVI-408" {
+		t.Errorf("metadata identifier = %q, want NAVI-408", got.Metadata["identifier"])
+	}
+	if !strings.Contains(got.Prompt, "NAVI-408") {
+		t.Errorf("prompt = %q, want the issue identifier", got.Prompt)
+	}
+}
+
+// TestInboundCommentEventOnAnUnknownIssueDegrades pins the required degradation
+// (NAVI-717): a comment that sits on an issue the poll did NOT hold — a mention
+// on someone else's issue — is still emitted, WITHOUT the issue identity, and
+// the poll still succeeds. It must not pay a per-comment lookup to resolve it:
+// the poll's issue reads stay the single listAssignedIssues call.
+func TestInboundCommentEventOnAnUnknownIssueDegrades(t *testing.T) {
+	const personID = "6aa2a3038376b1c099c0403d"
+	f := newFakeHuly(t)
+	cm := mentionComment("elsewhere", "social-9", 6000, personID)
+	cm["attachedTo"] = "some-other-issue" // not in the poll's assigned set
+	f.comments = []map[string]any{cm}
+
+	ts := &fakeTS{}
+	c := inboundClient(t, f, Config{Subscriptions: []Subscription{{
+		Name: "m", Project: "NAVI", Events: []EventKind{EventIssueMentioned},
+	}}})
+	seen, _ := newSeenStore(nil)
+	pollOnceNow(t, c, ts, seen, time.Hour)
+
+	if ts.count() != 1 {
+		t.Fatalf("enqueued %d thoughts, want 1 (a mention elsewhere is never dropped)", ts.count())
+	}
+	got := ts.GetThoughts()[0]
+	if id, ok := got.Metadata["identifier"]; ok {
+		t.Errorf("metadata identifier = %q, want it absent when the issue cannot be resolved", id)
+	}
+	if !strings.Contains(got.Prompt, "some-other-issue") {
+		t.Errorf("prompt = %q, want the raw issue id as the fallback name", got.Prompt)
+	}
+	if n := f.countRequests("find-all:" + classIssue); n != 1 {
+		t.Errorf("issue find-all requests = %d, want exactly 1 (the assigned-set read; no per-comment lookup)", n)
+	}
+}
+
+// TestCommentEventIssueRef pins the projection unit: a resolved ref fills the
+// issue identity, and the ZERO ref leaves it empty while the event stays keyed
+// on the COMMENT's own id (NAVI-585).
+func TestCommentEventIssueRef(t *testing.T) {
+	cm := map[string]any{"_id": "abc", "attachedTo": "issue-1", "createdBy": "x", "message": "m"}
+
+	withRef := commentEvent(EventIssueMentioned, cm, "m", "x", "", commentIssueRef{
+		Identifier: "NAVI-1", Title: "A title", Status: "tracker:status:InProgress",
+	})
+	if withRef.Identifier != "NAVI-1" || withRef.Title != "A title" || withRef.Status != "tracker:status:InProgress" {
+		t.Errorf("resolved ref = {%q %q %q}, want the three fields set",
+			withRef.Identifier, withRef.Title, withRef.Status)
+	}
+	if withRef.ID != "abc" {
+		t.Errorf("event id = %q, want the comment's own id", withRef.ID)
+	}
+
+	zero := commentEvent(EventIssueMentioned, cm, "m", "x", "", commentIssueRef{})
+	if zero.Identifier != "" || zero.Title != "" || zero.Status != "" {
+		t.Errorf("zero ref = {%q %q %q}, want the issue identity empty", zero.Identifier, zero.Title, zero.Status)
+	}
+	if zero.ID != "abc" || zero.IssueID != "issue-1" {
+		t.Errorf("zero ref event = {%q %q}, want the comment id and the raw attachedTo kept", zero.ID, zero.IssueID)
 	}
 }
 
