@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Tests
+- **The priority-reserved lane and its inclusive eligibility band are pinned (NAVI-724)** — with `MaxConcurrent 2` + `PrioritySlots 1` + `ForegroundSlots 0` a p1 arrival claims a free slot while a p3 runs and the running p3 is NOT parked (`PreemptedBy` stays empty); the eligibility band is inclusive, so a p3 thought CAN claim a Reserved slot and a p4 thought CANNOT. No behaviour change: the machinery already existed (`reservedSlotBand`, Reserved slots, `findSlotFor`) and NAVI-706's acceptance named the property without a test pinning it. — `Semver: patch`
+
 ### Fixed
 - **A declared `Confirm: true` action is enforced, not merely marked (NAVI-591, ADR 0038 decision 8)** — the `thought` descriptor sets `Confirm: true` on `cancel` and `end` (and the tool-state descriptors on `remove`), but the TUI read the flag only to print a `!` in the detail pane: pressing `c` cancelled a running thought on one keystroke, with no undo. Every declared action now dispatches through one path — `dispatchDeclared` — which holds a confirming action in a confirmation overlay (`y` confirm, anything else cancels) before it reaches `object.Surface.Act`; an action without `Confirm` still dispatches on the keystroke. The leader menu (`ctrl+a`) and the plain action letters both go through that path, so the guard cannot be bypassed by reaching the same verb another way, and the confirmation overlay's own answers are generated from the keymap (`confirmKeys`). — `Semver: minor`
 
