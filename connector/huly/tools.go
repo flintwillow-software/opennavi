@@ -31,6 +31,10 @@ const (
 const (
 	classIssue       = "tracker:class:Issue"
 	classIssueStatus = "tracker:class:IssueStatus"
+	// classTaskType is the class of a task type: the document an issue's
+	// `kind` names, whose `statuses` list is the set of statuses valid for
+	// that type (NAVI-628).
+	classTaskType    = "task:class:TaskType"
 	classPerson      = "contact:class:Person"
 	classChatMessage = "chunter:class:ChatMessage"
 	// classSocialIdentity is the contact class a comment's `createdBy` names: a social
