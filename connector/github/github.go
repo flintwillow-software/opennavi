@@ -333,7 +333,30 @@ func (c *Connector) SendTools() ([]tool.Tool, error) {
 	if err != nil {
 		return nil, err
 	}
-	return []tool.Tool{comment}, nil
+	// The read tools (NAVI-959): the state a PR is actually in, its checks,
+	// its reviews, and an issue — the connector could only POST a comment.
+	reads := []struct {
+		def tool.Def
+		fn  func(*client, context.Context, map[string]any) (string, error)
+	}{
+		{prGetDef(), (*client).prGet},
+		{prChecksDef(), (*client).prChecks},
+		{prReviewsDef(), (*client).prReviews},
+		{issueGetDef(), (*client).issueGet},
+		{issueListDef(), (*client).issueList},
+	}
+	out := []tool.Tool{comment}
+	for _, r := range reads {
+		fn := r.fn
+		t, err := connector.SendTool(r.def, c.live, func(ctx context.Context, cl *client, args map[string]any) (string, error) {
+			return fn(cl, ctx, args)
+		})
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, nil
 }
 
 // tokenSource is the configured source, or the static one over Credential.
