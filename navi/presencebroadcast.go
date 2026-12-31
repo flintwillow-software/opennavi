@@ -290,9 +290,18 @@ func (l *peerLink) policyRefreshLoop(ctx context.Context) {
 // ── the assertion's advertised permissions ──────────────────────────────
 
 // presenceAssertion builds this navi's signed presence assertion with the
-// advertised permission set attached (NAVI-752; ADR 0042 decision 2). It is
-// the one place the assertion is composed, so the connect push, the half-TTL
+// advertised permission set attached (NAVI-752; ADR 0042 decision 2). It is the
+// one place the assertion is composed, so the connect push, the half-TTL
 // refresh, and the policy republish all carry the same fields.
+//
+// On a multi-tier path (ADR 0075) the assertion a navi pushes is the SAME
+// signed blob whichever relay ends up holding it: a downstream relay forwards
+// it byte-identically and the querier verifies it against this navi's pinned
+// key, so the navi needs to know nothing about the tier its assertion crosses
+// and declares nothing new. Its own allow-list rule is unchanged and stays
+// PER-RELAY (ADR 0075 D6): WithPeerRelays names the relay this navi RESERVES
+// with — the one that terminates an inbound hop — and discovery can never add a
+// relay to it, because the acceptor that compares it reads no assertion.
 func (l *peerLink) presenceAssertion() ([]byte, error) {
 	addrs := make([]string, 0, len(l.h.Addrs()))
 	for _, a := range l.h.Addrs() {

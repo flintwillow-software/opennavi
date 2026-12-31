@@ -27,7 +27,11 @@ import (
 //   - DECLARED RELAYS ONLY. The querier asks the relays the operator's
 //     peers.yaml declares (`kind: relay`), never a relay a result pointed it
 //     at. A relay can withhold or lie about what exists; it can never extend
-//     the set of parties the hub asks.
+//     the set of parties the hub asks. A SECOND-TIER relay is reached because
+//     the operator wrote a `via:` entry naming its upstream (ADR 0075 D3), not
+//     because a relay suggested it — a relay's pointer is refused explicitly
+//     (ADR 0075 D2), so the multi-tier path widens the querier's relay set by
+//     a DECLARATION and never by an answer.
 //   - PINNED-KEY VERIFICATION, per assertion. Every returned blob is verified
 //     against a key the hub's OWN trust.yaml resolves for the principal the
 //     assertion names — never against a key the relay supplied (ADR 0042
@@ -93,6 +97,12 @@ type Discovered struct {
 	Scopes []string
 	// Relay is the NAME of the declared relay peer that answered.
 	Relay string
+	// Through is the forwarding relay's PeerID when the assertion reached the
+	// answering relay by a FORWARD (ADR 0075 D4) — the tier boundary the
+	// listing crossed — and empty when the answering relay holds the
+	// publisher's own assertion directly. It is PROVENANCE, like Relay: a
+	// label the relay supplied, never an authority (ADR 0042 decision 9).
+	Through string
 	// Seen is when the hub verified this assertion — the moment it last heard
 	// from the navi.
 	Seen time.Time
@@ -119,6 +129,12 @@ type Discovery struct {
 	h      host.Host
 	log    *slog.Logger
 	now    func() time.Time
+	// dialURL maps a declared relay peer to the address the hub DIALS it at,
+	// which differs from its own url for a CHAINED relay (ADR 0075 D3): the
+	// upstream relay's address plus a circuit hop to the downstream one. It is
+	// nil for a Discovery built without a peers file, in which case an entry's
+	// own url is used — the pre-NAVI-754 shape.
+	dialURL func(Peer) string
 }
 
 // NewDiscovery builds the hub's relay querier. A nil trust source or a nil or
@@ -130,10 +146,19 @@ type Discovery struct {
 // a malformed key file, a bind failure — because that is a configuration
 // mistake an operator should see, not a silent "discovery is off".
 func NewDiscovery(relays []Peer, trust navi.TrustSource, settings *Settings, log *slog.Logger) (*Discovery, error) {
+	return NewDiscoveryWithDialer(relays, trust, settings, log, nil)
+}
+
+// NewDiscoveryWithDialer is NewDiscovery with the DECLARED chained-relay
+// resolution (ADR 0075 D3): dialURL maps a relay peer to the address the hub
+// dials it at, so a `via:` entry is reached through its declared upstream. A
+// nil dialURL (what NewDiscovery passes) uses each entry's own url, which is
+// exactly the pre-NAVI-754 behaviour for a peer list that declares no chains.
+func NewDiscoveryWithDialer(relays []Peer, trust navi.TrustSource, settings *Settings, log *slog.Logger, dialURL func(Peer) string) (*Discovery, error) {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	d := &Discovery{trust: trust, log: log, now: time.Now}
+	d := &Discovery{trust: trust, log: log, now: time.Now, dialURL: dialURL}
 	for _, p := range relays {
 		if p.IsRelay() {
 			d.relays = append(d.relays, p)
@@ -207,7 +232,7 @@ func (d *Discovery) Discover(ctx context.Context) []RelayResult {
 	for _, relay := range d.relays {
 		res := RelayResult{Relay: relay.Name}
 		for _, scope := range relayQueryScopes(relay) {
-			assertions, err := navi.QueryPresence(ctx, d.h, relay.URL, scope, d.trust.Resolve, d.now(), d.log)
+			answers, err := navi.QueryPresenceWithProvenance(ctx, d.h, d.relayDialURL(relay), scope, d.trust.Resolve, d.now(), d.log)
 			if err != nil {
 				// The first failure is the one reported, but a partial answer's
 				// verified assertions are still kept: what verified verified.
@@ -216,17 +241,27 @@ func (d *Discovery) Discover(ctx context.Context) []RelayResult {
 				}
 				d.log.Warn("hub: presence query failed", "relay", relay.Name, "scope", scope, "err", err)
 			}
-			for _, a := range assertions {
-				if seen[a.Ref] {
+			for _, a := range answers {
+				if seen[a.Assertion.Ref] {
 					continue
 				}
-				seen[a.Ref] = true
+				seen[a.Assertion.Ref] = true
 				res.Found = append(res.Found, discoveredFrom(relay.Name, a, d.now()))
 			}
 		}
 		out = append(out, res)
 	}
 	return out
+}
+
+// relayDialURL is the address the hub dials a declared relay peer at: the
+// declared chained-relay resolution when one was installed (ADR 0075 D3), else
+// the entry's own url.
+func (d *Discovery) relayDialURL(p Peer) string {
+	if d.dialURL != nil {
+		return d.dialURL(p)
+	}
+	return p.URL
 }
 
 // relayQueryScopes is the scope list to ask a relay about: its declared scopes,
@@ -253,20 +288,21 @@ func relayQueryScopes(p Peer) []string {
 // discoveredFrom projects a VERIFIED assertion into the hub's own vocabulary.
 // It reads only what verification established: the reference, the PeerID the
 // pinned key derives, the advertised addresses and scopes.
-func discoveredFrom(relay string, a *navi.PresenceAssertion, seen time.Time) Discovered {
+func discoveredFrom(relay string, a navi.PresenceAnswer, seen time.Time) Discovered {
 	d := Discovered{
-		Ref:    a.Ref,
-		PeerID: a.PeerID,
-		Scopes: append([]string(nil), a.Scopes...),
-		Relay:  relay,
-		Seen:   seen.UTC(),
+		Ref:     a.Assertion.Ref,
+		PeerID:  a.Assertion.PeerID,
+		Scopes:  append([]string(nil), a.Assertion.Scopes...),
+		Relay:   relay,
+		Through: a.Forwarded,
+		Seen:    seen.UTC(),
 	}
-	if ref, err := principal.Parse(a.Ref); err == nil {
+	if ref, err := principal.Parse(a.Assertion.Ref); err == nil {
 		d.Name = ref.Name()
 	}
-	if len(a.Addrs) > 0 {
-		d.Endpoint = a.Addrs[0]
-		d.Addrs = append([]string(nil), a.Addrs...)
+	if len(a.Assertion.Addrs) > 0 {
+		d.Endpoint = a.Assertion.Addrs[0]
+		d.Addrs = append([]string(nil), a.Assertion.Addrs...)
 	}
 	return d
 }

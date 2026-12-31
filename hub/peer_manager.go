@@ -68,6 +68,12 @@ type PeerState struct {
 	// Via is "local" for a configured peer, "relay:<name>" for a discovered
 	// navi.
 	Via string
+	// Through is the DECLARED upstream relay name for a relay entry the
+	// operator reaches through another one (ADR 0075 D3), and for a discovered
+	// navi it is the FORWARDING relay's PeerID — the tier boundary the listing
+	// crossed (ADR 0075 D4) — empty when the answering relay held the
+	// assertion directly. Like Via it is PROVENANCE, never an authority.
+	Through string
 	// Endpoint is the peer's endpoint: a gateway url for a configured navi,
 	// or the first multiaddress a discovered navi advertised.
 	Endpoint string
@@ -169,6 +175,7 @@ func NewPeerManager(peers []Peer, settings *Settings, stateDir string) *PeerMana
 			Name:     p.Name,
 			Kind:     p.Kind,
 			Via:      "local",
+			Through:  p.Via,
 			Endpoint: p.URL,
 			Scopes:   append([]string(nil), p.Scopes...),
 			Status:   StatusUnreachable,
@@ -286,6 +293,7 @@ func (m *PeerManager) mergeDiscovered(results []RelayResult) {
 				Name:     d.Name,
 				Kind:     KindNavi,
 				Via:      "relay:" + res.Relay,
+				Through:  d.Through,
 				Endpoint: d.Endpoint,
 				PeerID:   d.PeerID,
 				Addrs:    append([]string(nil), d.Addrs...),
@@ -299,6 +307,11 @@ func (m *PeerManager) mergeDiscovered(results []RelayResult) {
 	}
 }
 
+// refreshOne dials one configured peer. A relay is never portal-dialed (it
+// serves the relay's own protocols); its row's state comes from whether it
+// answered the presence query. A CHAINED relay (ADR 0075 D3) is therefore not
+// dialed here either — the circuit hop is taken by the querier, on the hub's
+// discovery host, at the address the peers file resolves for the entry.
 func (m *PeerManager) refreshOne(ctx context.Context, p Peer) {
 	if p.IsRelay() {
 		// A relay peer is not portal-dialed: it serves the relay's own
@@ -765,6 +778,7 @@ func (m *PeerManager) PeerRows(favourites func(name string) bool) []tui.PeerRow 
 			Name:     st.Name,
 			Kind:     st.Kind,
 			Via:      st.Via,
+			Through:  st.Through,
 			Endpoint: st.Endpoint,
 			Status:   string(st.Status),
 			Stale:    st.Stale,

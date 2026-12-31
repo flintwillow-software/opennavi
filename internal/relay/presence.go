@@ -33,6 +33,7 @@ import (
 	"strings"
 
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/multiformats/go-multiaddr"
 	"gopkg.in/yaml.v3"
 )
 
@@ -57,6 +58,22 @@ type PresenceConfig struct {
 	// the caller (ADR 0042 decision 9). It filters answers; it does not
 	// authorize anyone.
 	Withhold []string `yaml:"withhold"`
+	// Forward names the RELAYS whose forwarded assertions this relay accepts
+	// (ADR 0075 D1, D5), each by its transport PeerID. It says whose FEED this
+	// relay will hold, never who a requester IS: a forwarded blob is still
+	// verified by the querier against the publisher's own pinned key.
+	//
+	// It is fail-closed on its own: a relay that declared no `presence:`
+	// section at all accepts NO forward, because an undeclared relay must not
+	// be an open sink for another relay's feed (ADR 0075 D5).
+	Forward []string `yaml:"forward"`
+	// Upstream names the relays this relay PUSHES the assertions it holds to
+	// (ADR 0075 D1, D7), each as a libp2p multiaddress. It is the downstream
+	// half of the declaration: the operator of the relay that HOLDS the
+	// assertions says where they may travel, and the upstream operator says
+	// separately whose feed it accepts (Forward). Neither is inferred from the
+	// other, and neither is learned from discovery.
+	Upstream []string `yaml:"upstream"`
 }
 
 // PresenceAllow is one declared caller of the presence surface: the caller's
@@ -102,6 +119,8 @@ func LoadRelayTable(path string) (WebhookConfig, PresenceConfig, error) {
 		Presence *struct {
 			Allow    []PresenceAllow `yaml:"allow"`
 			Withhold []string        `yaml:"withhold"`
+			Forward  []string        `yaml:"forward"`
+			Upstream []string        `yaml:"upstream"`
 		} `yaml:"presence"`
 	}
 	if err := decodeKnownFields(raw, &doc); err != nil {
@@ -116,6 +135,8 @@ func LoadRelayTable(path string) (WebhookConfig, PresenceConfig, error) {
 			Declared: true,
 			Allow:    doc.Presence.Allow,
 			Withhold: doc.Presence.Withhold,
+			Forward:  doc.Presence.Forward,
+			Upstream: doc.Presence.Upstream,
 		}
 	}
 	if err := presence.Validate(); err != nil {
@@ -154,6 +175,34 @@ func (c PresenceConfig) Validate() error {
 			scopes[s] = true
 		}
 	}
+	forwarded := map[string]bool{}
+	for i, f := range c.Forward {
+		peerID := strings.TrimSpace(f)
+		if peerID == "" {
+			return fmt.Errorf("presence.forward[%d]: peer is required", i)
+		}
+		if err := validPeerID(peerID); err != nil {
+			return fmt.Errorf("presence.forward[%d]: %w", i, err)
+		}
+		if forwarded[peerID] {
+			return fmt.Errorf("presence.forward[%d]: peer %q is declared twice", i, peerID)
+		}
+		forwarded[peerID] = true
+	}
+	upstream := map[string]bool{}
+	for i, u := range c.Upstream {
+		addr := strings.TrimSpace(u)
+		if addr == "" {
+			return fmt.Errorf("presence.upstream[%d]: address is required", i)
+		}
+		if err := validRelayMultiaddr(addr); err != nil {
+			return fmt.Errorf("presence.upstream[%d]: %w", i, err)
+		}
+		if upstream[addr] {
+			return fmt.Errorf("presence.upstream[%d]: address %q is declared twice", i, addr)
+		}
+		upstream[addr] = true
+	}
 	held := map[string]bool{}
 	for i, p := range c.Withhold {
 		peerID := strings.TrimSpace(p)
@@ -183,6 +232,40 @@ func validPeerID(s string) error {
 		return fmt.Errorf("peer %q is not a valid libp2p PeerID: %w", s, err)
 	}
 	return nil
+}
+
+// validRelayMultiaddr refuses an upstream entry that is not a libp2p
+// multiaddress naming a peer. The upstream half says where to PUSH, so it must
+// be dialable: a bare PeerID is refused rather than guessed at, because a relay
+// holds no discovery of its own (ADR 0075 D1 — the operator declares the
+// address).
+func validRelayMultiaddr(s string) error {
+	if !strings.HasPrefix(s, "/") {
+		return fmt.Errorf("address %q is not a multiaddress (it must say where to push, e.g. /ip4/…/udp/7300/quic-v1/p2p/<id>)", s)
+	}
+	ma, err := multiaddr.NewMultiaddr(s)
+	if err != nil {
+		return fmt.Errorf("address %q is not a valid multiaddress: %w", s, err)
+	}
+	if _, err := peer.AddrInfoFromP2pAddr(ma); err != nil {
+		return fmt.Errorf("address %q does not name a peer: %w", s, err)
+	}
+	return nil
+}
+
+// forwards reports whether a RELAY whose transport PeerID is `relay` may push
+// the assertions it holds to this relay (ADR 0075 D1, D5). Unlike caller and
+// withholds it is fail-closed on its own: an UNDECLARED presence table accepts
+// no forward, because accepting one would make an undeclared relay an open sink
+// for another relay's feed. A declared table accepts exactly the PeerIDs its
+// `forward:` list names.
+func (c PresenceConfig) forwards(relay string) bool {
+	for _, f := range c.Forward {
+		if strings.TrimSpace(f) == relay {
+			return true
+		}
+	}
+	return false
 }
 
 // caller answers the two questions a query asks of the table for the
