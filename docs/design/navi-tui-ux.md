@@ -420,6 +420,15 @@ no relayed hop can even be attempted (ADR 0073).
   that name, else the hub's `default_credential` (below) — the hub's own
   principal, which the fleet's navis trust (ADR 0021 decision 10). The navi
   verifies that credential itself; the relay only forwards the connection.
+- **Two dialling paths behind one peer** (ADR 0072). The hub picks the binding
+  from the peer's SHAPE: an `http(s)` endpoint is the gateway binding, a libp2p
+  multiaddress is the p2p portal binding. A discovered navi is the second case
+  by construction (its assertion carries multiaddresses, not a url), and a relay
+  entry is never portal-dialed at all — its row's state is whether it answered
+  the presence query. The hub dials a p2p peer on the SAME host its discovery
+  queries speak on, so it presents ONE PeerID on every transport, and it
+  enables the circuit-relay client so a navi that advertises a `/p2p-circuit`
+  address is reachable through the relay it named.
 - **The peer list is read, not written by the hub.** Adding or editing a peer or
   a relay is an `$EDITOR` job (settings' `peers` row opens the file), so a
   hand-curated list never churns with theme or pin changes.

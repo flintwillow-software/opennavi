@@ -55,12 +55,15 @@ import (
 // everywhere else (ADR 0021 decision 10), so a relay's allow entry and a
 // navi's pin name one principal, not two.
 
-// DiscoveryNotDrivable is the reason a discovered navi carries. A verified
-// assertion names the navi and the multiaddresses it listens on — NOT a
-// gateway URL — so driving it needs the navi's p2p portal binding, which is
-// unbuilt (ADR 0031 decision 10). The row says so plainly rather than
-// pretending the navi is reachable: being listed is not reachability.
-const DiscoveryNotDrivable = "discovered via relay; not dialable yet (no p2p portal binding)"
+// DiscoveryPending is the reason a discovered navi carries in the moment
+// between being listed and being dialed. It is a TRANSIENT value, not a
+// verdict: Refresh folds the discovery answers in and then dials each
+// discovered navi over p2p, so this reason is overwritten by the dial's
+// outcome — a real state, or a real failure — before any caller reads the
+// rows back. Before the p2p portal binding existed (ADR 0072, NAVI-753) this
+// slot held a permanent "not dialable yet"; the point of the binding is that
+// it is no longer true, so the row no longer says it.
+const DiscoveryPending = "discovered via relay; dial pending"
 
 // Discovered is one VERIFIED presence assertion as the hub holds it: the navi
 // it names, where the assertion says it can be dialed, the scopes it publishes
@@ -81,6 +84,10 @@ type Discovered struct {
 	// Endpoint is the first multiaddress the assertion advertises, empty when
 	// it advertises none.
 	Endpoint string
+	// Addrs are EVERY multiaddress the assertion advertises. A dialer wants
+	// them all: a navi may advertise a QUIC and a TCP address, or a direct one
+	// and a relayed one, and the dial succeeds on whichever works.
+	Addrs []string
 	// Scopes are the scopes the navi publishes to (its discoverability
 	// decision, ADR 0042 decision 6).
 	Scopes []string
@@ -160,6 +167,18 @@ func (d *Discovery) PeerID() string {
 		return ""
 	}
 	return d.h.ID().String()
+}
+
+// Host returns the querier's libp2p host, or nil when it built none. It is
+// the host the hub's p2p PORTAL dials speak on: the hub presents ONE PeerID
+// on every transport (ADR 0042 decision 10), so a navi's pin and a relay's
+// allow entry name one principal, and the hub never needs a second network
+// identity to reach a discovered navi.
+func (d *Discovery) Host() host.Host {
+	if d == nil {
+		return nil
+	}
+	return d.h
 }
 
 // Close shuts the querier's host down, if it built one.
@@ -247,6 +266,7 @@ func discoveredFrom(relay string, a *navi.PresenceAssertion, seen time.Time) Dis
 	}
 	if len(a.Addrs) > 0 {
 		d.Endpoint = a.Addrs[0]
+		d.Addrs = append([]string(nil), a.Addrs...)
 	}
 	return d
 }
@@ -259,8 +279,16 @@ func discoveredFrom(relay string, a *navi.PresenceAssertion, seen time.Time) Dis
 // No credential, or one without a key file, is nil with no error: the
 // fail-closed default, not a fault. The host listens on nothing
 // (NoListenAddrs) — the hub asks questions, it answers none — and runs QUIC +
-// TCP with circuit relay disabled, the same transport set the navi's peer host
-// uses (ADR 0044 decision 5).
+// TCP, the same transport set the navi's peer host uses (ADR 0044 decision 5).
+//
+// Circuit relay is ENABLED, because the hub is a DIALER and a declared relay is
+// exactly how it reaches a navi that is not directly dialable: a navi behind
+// NAT advertises a `/p2p-circuit` address in its assertion, and the hub cannot
+// open that stream at all unless it speaks the circuit-relay client protocol.
+// This is the hub-side counterpart of navi/peerhost.go's rule (the navi
+// enables the relay transport when it declares a relay, NAVI-753 stage 3). The
+// hub never ACCEPTS a relayed stream — it registers no stream handlers — so
+// enabling the client half widens nothing inbound.
 func hubHost(settings *Settings) (host.Host, error) {
 	if settings == nil || settings.DefaultCredential == nil {
 		return nil, nil
@@ -286,7 +314,7 @@ func hubHost(settings *Settings) (host.Host, error) {
 		libp2p.NoTransports,
 		libp2p.Transport(libp2pquic.NewTransport),
 		libp2p.Transport(tcp.NewTCPTransport),
-		libp2p.DisableRelay(),
+		libp2p.EnableRelay(),
 		libp2p.NoListenAddrs,
 	)
 	if err != nil {

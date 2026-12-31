@@ -296,7 +296,9 @@ func TestDiscoveryRejectsUnpinnedAndWrongKey(t *testing.T) {
 }
 
 // TestPeerManagerMarksDiscoveredNavis: a verified answer joins the fleet under
-// `via: relay:<name>`, is not dialable yet (so it is unreachable with a reason
+// `via: relay:<name>`, stamped with its dial facts and a TRANSIENT pending
+// state (mergeDiscovered alone; a refresh then dials it over p2p), unreachable
+// with a reason
 // TestDiscoveryWithoutTrustStoreListsNothing: no trust.yaml means no discovery
 // results — the fail-closed default — while a hand-listed navi peer still
 // works (a direct peers: entry needs no assertion at all).
@@ -371,8 +373,11 @@ func TestPeerManagerMarksDiscoveredNavis(t *testing.T) {
 	if alpha.Kind != KindNavi {
 		t.Errorf("Kind = %q, want navi", alpha.Kind)
 	}
-	if alpha.Status != StatusUnreachable || alpha.Reason == "" {
-		t.Errorf("discovered navi state = %+v, want unreachable with a reason (no p2p portal binding yet)", alpha)
+	// mergeDiscovered alone (no refreshDiscovered) stamps the row TRANSIENTLY:
+	// unreachable with a dial-pending reason, which a refresh overwrites with
+	// the p2p dial s real outcome (NAVI-753).
+	if alpha.Status != StatusUnreachable || alpha.Reason != DiscoveryPending {
+		t.Errorf("discovered navi state = %+v, want unreachable with the dial-pending reason", alpha)
 	}
 	if !alpha.Stale {
 		t.Error("a discovered navi is not dialable yet, so its row is stale")
@@ -566,8 +571,12 @@ func TestRelayDiscoveryEndToEnd(t *testing.T) {
 	if alpha.Via != "relay:home-relay" || alpha.Kind != KindNavi {
 		t.Errorf("discovered alpha = %+v, want kind navi via relay:home-relay", alpha)
 	}
+	// alpha publishes its presence but serves no p2p portal, so the p2p dial
+	// this refresh attempts is a REAL failure: unreachable with a reason, and
+	// the last-known values kept stale. That is the honest path NAVI-753 keeps
+	// for a real failure rather than a not-dialable-yet stamp.
 	if alpha.Status != StatusUnreachable || alpha.Reason == "" || !alpha.Stale {
-		t.Errorf("discovered alpha = %+v, want unreachable with a reason and stale (no p2p portal binding yet)", alpha)
+		t.Errorf("discovered alpha = %+v, want unreachable with a reason and stale (a real p2p dial failure)", alpha)
 	}
 	if _, listed := m.Get("beta"); listed {
 		t.Error("a withheld publisher joined the fleet")

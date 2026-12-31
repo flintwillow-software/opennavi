@@ -11,9 +11,14 @@ import (
 	"sync"
 	"time"
 
+	"github.com/libp2p/go-libp2p/core/host"
+	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/multiformats/go-multiaddr"
+
 	"github.com/flintwillow-software/opennavi/object"
 	"github.com/flintwillow-software/opennavi/portal"
 	"github.com/flintwillow-software/opennavi/portal/gateway"
+	"github.com/flintwillow-software/opennavi/portal/p2p"
 	"github.com/flintwillow-software/opennavi/portal/tui"
 	"github.com/flintwillow-software/opennavi/principal"
 )
@@ -61,10 +66,19 @@ type PeerState struct {
 	// Kind is navi or relay.
 	Kind string
 	// Via is "local" for a configured peer, "relay:<name>" for a discovered
-	// navi (a later slice).
+	// navi.
 	Via string
-	// Endpoint is the peer's url.
+	// Endpoint is the peer's endpoint: a gateway url for a configured navi,
+	// or the first multiaddress a discovered navi advertised.
 	Endpoint string
+	// PeerID is the peer's libp2p PeerID, known for a relay-discovered navi
+	// (the assertion carries it, already checked to derive from the pinned
+	// key). It is one of the two facts a p2p dial needs.
+	PeerID string
+	// Addrs are every multiaddress the peer advertises. A p2p dial offers
+	// them all: a navi may listen on QUIC and TCP, or on a direct address and
+	// a relayed one, and the dial succeeds on whichever works.
+	Addrs []string
 	// Scopes are a relay's declared query scopes (UX doc §2: a relay row shows
 	// its scope instead of queue/memory). Empty for a navi.
 	Scopes []string
@@ -91,28 +105,47 @@ type PeerState struct {
 // decision 5; UX doc "The model in one paragraph"). No UI: this is the model
 // layer the TUI binds to.
 //
-// A navi peer is dialed over its gateway stream (`gateway.Client` — the
-// unified stream + object surface). A relay peer is a later slice (relay
-// discovery, NAVI-752): the model leaves room for it — a relay's state is
-// tracked but it exposes no queue/memory stats, and it has no stats here yet.
+// TWO DIALLING PATHS BEHIND ONE PEER (ADR 0072, NAVI-753): the path is derived
+// from the peer's SHAPE, never a flag. An http(s) endpoint is the gateway
+// binding (`gateway.Client`); a libp2p multiaddress is the p2p portal binding
+// (`p2p.Client`, dialed on the hub's own peer host). A relay-discovered navi is
+// exactly the second case — its assertion carries multiaddresses, not a
+// gateway url — so the p2p binding is what makes it drivable rather than merely
+// listed. A relay peer is not portal-dialed at all (it serves the relay's
+// protocols, not `/navi/portal/1`): its state comes from whether it answered
+// the presence query (NAVI-752).
 //
 // State-dir cache: the last-known stats are kept on disk while a peer is
 // unreachable, refreshed on reconnect, and marked stale with LastSeen.
 type PeerManager struct {
-	peers  []Peer
-	cfg    *Settings
-	state  *stateStore
-	logf   func(msg string, kv ...any)
-	now    func() time.Time
-	dialer func(peer Peer) (*gateway.Client, error)
+	peers []Peer
+	cfg   *Settings
+	state *stateStore
+	logf  func(msg string, kv ...any)
+	now   func() time.Time
 	// discovery is the hub's relay querier (NAVI-752). Nil means no relay is
 	// asked: no declared relay, no pinned trust store, or no credential to
 	// build a host from — the fail-closed default, which leaves the fleet
-	// exactly the hand-listed peers it was before discovery existed.
+	// exactly the hand-listed peers it was before discovery existed. It is ALSO
+	// the source of the hub's peer host for a p2p dial (Discovery.Host), so
+	// with no discovery there is no host and no p2p dial — and no credential to
+	// present on one either.
 	discovery *Discovery
 
 	mu     sync.RWMutex
 	byName map[string]*PeerState
+}
+
+// peerClient is the ONE dialling seam the model needs: the portal stream
+// (which carries its own object.Surface) plus the stream lifecycle. Both
+// bindings satisfy it — `gateway.Client` over HTTP, `p2p.Client` over libp2p —
+// so PeerManager picks a transport without knowing either one (ADR 0072).
+type peerClient interface {
+	// OpenStream opens the portal stream and reads the opening snapshot.
+	OpenStream(ctx context.Context) error
+	// Close ends the stream.
+	Close() error
+	portal.Stream
 }
 
 // NewPeerManager builds a manager over the peer list and settings. The state
@@ -131,7 +164,6 @@ func NewPeerManager(peers []Peer, settings *Settings, stateDir string) *PeerMana
 		m.state = newStateStore(filepath.Join(stateDir, "peer-state.json"))
 	}
 	m.now = time.Now
-	m.dialer = defaultDialer(settings)
 	for _, p := range peers {
 		m.byName[p.Name] = &PeerState{
 			Name:     p.Name,
@@ -150,7 +182,9 @@ func (m *PeerManager) SetLogger(logf func(msg string, kv ...any)) { m.logf = log
 
 // SetDiscovery installs the hub's relay querier (NAVI-752). Without one a
 // relay peer is tracked but never asked — the pre-NAVI-752 behaviour, and the
-// fail-closed default for a hub with no trust store or no credential.
+// fail-closed default for a hub with no trust store or no credential. It is
+// also what gives the hub a peer host to dial a p2p peer on (Discovery.Host),
+// so no discovery means no p2p dial either.
 func (m *PeerManager) SetDiscovery(d *Discovery) { m.discovery = d }
 
 // Peers returns the tracked peer states: the configured peers in the order the
@@ -194,15 +228,18 @@ func (m *PeerManager) Get(name string) (PeerState, bool) {
 
 // Refresh dials every configured navi peer once, updates its state and stats,
 // and writes the last-known stats to the state cache. A relay peer is ASKED
-// for the navis it lists (NAVI-752), and each verified answer joins the fleet
-// as a discovered peer. Refresh is safe to call concurrently and is the one
-// entry point the TUI's refresh/redial action calls.
+// for the navis it lists (NAVI-752), each verified answer joins the fleet as a
+// discovered peer, and every discovered navi is then DIALED over p2p
+// (NAVI-753) — being listed is no longer the end of the story. Refresh is safe
+// to call concurrently and is the one entry point the TUI's refresh/redial
+// action calls.
 func (m *PeerManager) Refresh(ctx context.Context) {
 	for _, p := range m.peers {
 		m.refreshOne(ctx, p)
 	}
 	if m.discovery != nil {
 		m.mergeDiscovered(m.discovery.Discover(ctx))
+		m.refreshDiscovered(ctx)
 	}
 	if m.state != nil {
 		m.state.save(m.Peers())
@@ -214,11 +251,14 @@ func (m *PeerManager) Refresh(ctx context.Context) {
 // when it could not be asked); a discovered navi is added under
 // `via: relay:<name>` UNLESS the operator has hand-listed a peer of that name
 // — the operator's declaration always wins, because a discovery answer is a
-// hint and a hand-listed peer is a decision (ADR 0042 decisions 5 and 9). A
-// discovered navi is not dialable yet (its assertion carries multiaddresses,
-// not a gateway URL, and the navi's p2p portal binding is unbuilt, ADR 0031
-// decision 10), so it is recorded unreachable with a reason that says so
-// rather than pretending otherwise.
+// hint and a hand-listed peer is a decision (ADR 0042 decisions 5 and 9).
+//
+// The row is stamped with the DIAL FACTS the assertion carried (its PeerID and
+// every multiaddress) and an initial unreachable/DiscoveryPending state; the
+// state is TRANSIENT, because Refresh dials the navi over p2p right after this
+// (refreshDiscovered) and overwrites it with the dial's real outcome
+// (NAVI-753). Before the p2p portal binding existed this slot held a permanent
+// "not dialable yet"; the binding is what removed that verdict.
 func (m *PeerManager) mergeDiscovered(results []RelayResult) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -247,9 +287,11 @@ func (m *PeerManager) mergeDiscovered(results []RelayResult) {
 				Kind:     KindNavi,
 				Via:      "relay:" + res.Relay,
 				Endpoint: d.Endpoint,
+				PeerID:   d.PeerID,
+				Addrs:    append([]string(nil), d.Addrs...),
 				Scopes:   append([]string(nil), d.Scopes...),
 				Status:   StatusUnreachable,
-				Reason:   DiscoveryNotDrivable,
+				Reason:   DiscoveryPending,
 				Stale:    true,
 				LastSeen: d.Seen,
 			}
@@ -259,8 +301,11 @@ func (m *PeerManager) mergeDiscovered(results []RelayResult) {
 
 func (m *PeerManager) refreshOne(ctx context.Context, p Peer) {
 	if p.IsRelay() {
-		// Relay discovery (NAVI-752) is a later slice: the peer is tracked but
-		// not dialed for stats yet. The model leaves room for it.
+		// A relay peer is not portal-dialed: it serves the relay's own
+		// protocols, not `/navi/portal/1`, so a portal dial could only ever
+		// fail. Its state comes from whether it answered the presence query
+		// (mergeDiscovered) — the honest answer to "is this relay usable"
+		// (NAVI-752).
 		m.mu.Lock()
 		if st, ok := m.byName[p.Name]; ok && st.Status == "" {
 			st.Status = StatusUnreachable
@@ -268,9 +313,17 @@ func (m *PeerManager) refreshOne(ctx context.Context, p Peer) {
 		m.mu.Unlock()
 		return
 	}
-	client, err := m.dialer(p)
+	m.refreshPortal(ctx, p, p.URL, "", nil)
+}
+
+// refreshPortal dials ONE portal-bearing peer and records the outcome. It is
+// the single dial path whatever binding the endpoint's shape names, so a
+// configured navi reached by gateway url and a relay-discovered navi reached
+// by multiaddress differ only in the transport (ADR 0072).
+func (m *PeerManager) refreshPortal(ctx context.Context, p Peer, endpoint, peerID string, addrs []string) {
+	client, err := m.dialPeer(p, endpoint, peerID, addrs)
 	if err != nil {
-		m.fail(p, StatusUnreachable, err)
+		m.fail(p.Name, StatusUnreachable, err)
 		return
 	}
 	openCtx, cancel := context.WithTimeout(ctx, m.timeout())
@@ -278,7 +331,7 @@ func (m *PeerManager) refreshOne(ctx context.Context, p Peer) {
 	cancel()
 	if err != nil {
 		_ = client.Close()
-		m.fail(p, StatusUnreachable, err)
+		m.fail(p.Name, StatusUnreachable, err)
 		return
 	}
 	defer client.Close()
@@ -287,13 +340,101 @@ func (m *PeerManager) refreshOne(ctx context.Context, p Peer) {
 	// navi refused the read (a policy refusal, a broken surface) → down, not
 	// unreachable. A stream that opened but whose surface errors is "degraded"
 	// per the UX doc ("stream open, a door reported failed"), so report that.
-	stats, name, serr := readStats(ctx, client)
+	stats, name, serr := readStats(ctx, client.Objects())
 	if serr != nil {
-		m.fail(p, StatusDegraded, serr)
+		m.fail(p.Name, StatusDegraded, serr)
 		return
 	}
-	st := m.success(p, stats, name)
-	_ = st
+	m.success(p.Name, stats, name)
+}
+
+// refreshDiscovered dials every relay-discovered navi over p2p (NAVI-753):
+// with the p2p portal binding in place a discovered navi IS drivable, so its
+// row's state comes from a real dial rather than a "not dialable yet" stamp.
+// A hand-listed peer never appears here — its row is dialed by refreshOne and
+// the operator's declaration wins (ADR 0042 decision 9) — which is why the
+// rows are selected by the `via: relay:<name>` marker discovery itself set.
+func (m *PeerManager) refreshDiscovered(ctx context.Context) {
+	type row struct {
+		name, endpoint, peerID string
+		addrs                  []string
+	}
+	m.mu.RLock()
+	var rows []row
+	for name, st := range m.byName {
+		if st.Kind != KindNavi || !strings.HasPrefix(st.Via, "relay:") {
+			continue
+		}
+		rows = append(rows, row{name, st.Endpoint, st.PeerID, append([]string(nil), st.Addrs...)})
+	}
+	m.mu.RUnlock()
+	// A stable order, so two runs of the same fleet dial the same sequence and
+	// a failure is reproducible.
+	sort.Slice(rows, func(i, j int) bool { return rows[i].name < rows[j].name })
+	for _, r := range rows {
+		m.refreshPortal(ctx, Peer{Name: r.name, URL: r.endpoint, Kind: KindNavi}, r.endpoint, r.peerID, r.addrs)
+	}
+}
+
+// host is the libp2p host the hub dials a p2p peer on: its discovery host,
+// built from default_credential.key. Nil when the hub has no credential, which
+// is also when it has no identity to present on the stream — so a p2p dial is
+// impossible rather than anonymous, and the caller says so.
+func (m *PeerManager) host() host.Host {
+	if m.discovery == nil {
+		return nil
+	}
+	return m.discovery.Host()
+}
+
+// dialPeer opens a portal to one peer over whichever binding its SHAPE names
+// (ADR 0072): an http(s) endpoint is the gateway binding, a libp2p
+// multiaddress is the p2p portal binding. The credential is the peer's own
+// reference, else the hub's default — the same rule HTTP follows, so a navi
+// sees ONE principal whichever transport the hub reached it by (ADR 0072
+// decision 6).
+func (m *PeerManager) dialPeer(p Peer, endpoint, peerID string, addrs []string) (peerClient, error) {
+	if isMultiaddr(endpoint) {
+		return m.dialP2P(p, endpoint, peerID, addrs)
+	}
+	src, err := credentialSource(m.credentialFor(p))
+	if err != nil {
+		return nil, err
+	}
+	return gateway.NewClient(endpoint, src), nil
+}
+
+// dialP2P opens the p2p portal binding to a peer: it dials the assertion's
+// multiaddresses on the HUB'S OWN host and presents the hub's operator
+// credential, so the PeerID a relay's allow table names and the principal a
+// navi pins are the same identity (ADR 0031 decision 2, ADR 0072 decision 6).
+func (m *PeerManager) dialP2P(p Peer, endpoint, peerID string, addrs []string) (peerClient, error) {
+	h := m.host()
+	if h == nil {
+		return nil, fmt.Errorf("hub: %s: no peer host to dial p2p (declare default_credential with a key)", p.Name)
+	}
+	ai, err := p2pAddrInfo(peerID, addrs, endpoint)
+	if err != nil {
+		return nil, fmt.Errorf("hub: %s: %w", p.Name, err)
+	}
+	creds, err := p2pCredential(m.credentialFor(p))
+	if err != nil {
+		return nil, err
+	}
+	return p2p.NewClient(h, ai, creds)
+}
+
+// credentialFor picks a peer's credential reference: its own, else the hub's
+// default, else none (the client presents nothing, which a fail-closed navi
+// refuses).
+func (m *PeerManager) credentialFor(p Peer) *Credential {
+	if p.Credential != nil {
+		return p.Credential
+	}
+	if m.cfg != nil {
+		return m.cfg.DefaultCredential
+	}
+	return nil
 }
 
 // timeout bounds one peer's dial + read attempt.
@@ -306,10 +447,10 @@ func (m *PeerManager) timeout() time.Duration {
 
 // fail records a failure, keeping the last-known stats as stale (so a down navi
 // shows its last known values greyed with the age rather than zeros).
-func (m *PeerManager) fail(p Peer, status Status, err error) {
+func (m *PeerManager) fail(name string, status Status, err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	st, ok := m.byName[p.Name]
+	st, ok := m.byName[name]
 	if !ok {
 		return
 	}
@@ -324,13 +465,13 @@ func (m *PeerManager) fail(p Peer, status Status, err error) {
 
 // success records a successful dial + read: the stats are fresh and LastSeen is
 // now.
-func (m *PeerManager) success(p Peer, stats *PeerState, name string) PeerState {
+func (m *PeerManager) success(peerName string, stats *PeerState, name string) PeerState {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	st, ok := m.byName[p.Name]
+	st, ok := m.byName[peerName]
 	if !ok {
-		st = &PeerState{Name: p.Name, Kind: p.Kind, Via: "local", Endpoint: p.URL}
-		m.byName[p.Name] = st
+		st = &PeerState{Name: peerName}
+		m.byName[peerName] = st
 	}
 	st.Status = stats.Status
 	st.Queue = stats.Queue
@@ -345,9 +486,12 @@ func (m *PeerManager) success(p Peer, stats *PeerState, name string) PeerState {
 }
 
 // readStats reads a navi's queue/memory stats and own name through its object
-// surface. It returns a PeerState carrying Status (busy/idle/degraded) computed
-// from the queue counts.
-func readStats(ctx context.Context, c *gateway.Client) (*PeerState, string, error) {
+// surface. It takes the SURFACE rather than a binding, so the same reading
+// serves both transports: a gateway client and a p2p client expose the same
+// contract, and the numbers the fleet shows cannot differ by transport. It
+// returns a PeerState carrying Status (busy/idle/degraded) computed from the
+// queue counts.
+func readStats(ctx context.Context, c object.Surface) (*PeerState, string, error) {
 	types, err := c.Types()
 	if err != nil {
 		return nil, "", fmt.Errorf("types: %w", err)
@@ -417,23 +561,57 @@ func readStats(ctx context.Context, c *gateway.Client) (*PeerState, string, erro
 	return out, out.NameFromSurface, nil
 }
 
-// defaultDialer builds a gateway client for a navi peer, presenting the
-// peer's credential reference (or the hub's default credential, or nothing).
-func defaultDialer(settings *Settings) func(Peer) (*gateway.Client, error) {
-	return func(p Peer) (*gateway.Client, error) {
-		if p.IsRelay() {
-			return nil, fmt.Errorf("hub: relay peer %q has no gateway", p.Name)
-		}
-		cred := p.Credential
-		if cred == nil && settings != nil {
-			cred = settings.DefaultCredential
-		}
-		src, err := credentialSource(cred)
-		if err != nil {
-			return nil, err
-		}
-		return gateway.NewClient(p.URL, src), nil
+// isMultiaddr reports whether an endpoint names a libp2p multiaddress rather
+// than an HTTP url — the SHAPE that selects the p2p portal binding. It is a
+// leading slash: every multiaddress is rooted (`/ip4/...`, `/dns4/...`,
+// `/p2p/...`), and no http url is.
+func isMultiaddr(endpoint string) bool {
+	return strings.HasPrefix(strings.TrimSpace(endpoint), "/")
+}
+
+// p2pAddrInfo resolves a discovered navi's dial target from the facts its
+// assertion carried: every advertised multiaddress plus its PeerID. An address
+// that already names a PeerID (`.../p2p/<id>`) supplies it; a bare transport
+// address is paired with the assertion's own PeerID, which is the common case
+// because a libp2p host advertises transport addresses and the PeerID
+// separately. A malformed address is skipped rather than fatal — one bad
+// address must not make a reachable navi undialable — and the target is
+// refused only when nothing at all names a peer.
+func p2pAddrInfo(peerID string, addrs []string, endpoint string) (peer.AddrInfo, error) {
+	candidates := addrs
+	if len(candidates) == 0 && strings.TrimSpace(endpoint) != "" {
+		candidates = []string{endpoint}
 	}
+	out := peer.AddrInfo{}
+	var bare []multiaddr.Multiaddr
+	for _, a := range candidates {
+		ma, err := multiaddr.NewMultiaddr(strings.TrimSpace(a))
+		if err != nil {
+			continue
+		}
+		if ai, err := peer.AddrInfoFromP2pAddr(ma); err == nil {
+			if out.ID == "" {
+				out.ID = ai.ID
+			}
+			if ai.ID == out.ID {
+				out.Addrs = append(out.Addrs, ai.Addrs...)
+			}
+			continue
+		}
+		bare = append(bare, ma)
+	}
+	if out.ID == "" && strings.TrimSpace(peerID) != "" {
+		id, err := peer.Decode(strings.TrimSpace(peerID))
+		if err != nil {
+			return peer.AddrInfo{}, fmt.Errorf("peer id %q: %w", peerID, err)
+		}
+		out.ID = id
+	}
+	out.Addrs = append(out.Addrs, bare...)
+	if out.ID == "" {
+		return peer.AddrInfo{}, fmt.Errorf("discovered navi has no PeerID and no address naming one")
+	}
+	return out, nil
 }
 
 // credentialSource turns a credential REFERENCE into the CredentialSource a
@@ -464,6 +642,43 @@ func credentialSource(c *Credential) (portal.CredentialSource, error) {
 		return nil, err
 	}
 	return gateway.Ed25519Signer(who, c.KeyID, key)
+}
+
+// p2pCredential turns the SAME credential REFERENCE into the stream-shaped
+// presenter the p2p client uses — one identity, two transports (ADR 0072
+// decision 6). It signs the ATTACHMENT's canonical message
+// (`gateway.CanonicalStreamAuth`: the verb "attach" and the timestamp), because
+// a stream has no method or path to bind and the credential rides inside the
+// frame it would otherwise have to sign (ADR 0073). A nil reference presents
+// nothing, which a fail-closed navi refuses.
+func p2pCredential(c *Credential) (p2p.CredentialFunc, error) {
+	if c == nil {
+		return nil, nil
+	}
+	if c.TokenEnv != "" {
+		token := strings.TrimSpace(os.Getenv(c.TokenEnv))
+		if token == "" {
+			return nil, fmt.Errorf("credential: environment variable %s is empty", c.TokenEnv)
+		}
+		return func(time.Time) (portal.Credential, error) {
+			return portal.Credential{Scheme: portal.SchemeBearer, Token: token}, nil
+		}, nil
+	}
+	if c.Principal == "" || c.Key == "" || c.KeyID == "" {
+		return nil, fmt.Errorf("credential: incomplete reference")
+	}
+	who, err := principal.Parse(c.Principal)
+	if err != nil {
+		return nil, err
+	}
+	key, err := gateway.LoadEd25519Key(expandHome(c.Key))
+	if err != nil {
+		return nil, err
+	}
+	keyID := c.KeyID
+	return func(now time.Time) (portal.Credential, error) {
+		return gateway.SignStream(who, keyID, key, "attach", now.Unix(), nil), nil
+	}, nil
 }
 
 // expandHome resolves a leading ~/ against the home directory, so a

@@ -2,7 +2,9 @@ package p2p
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -306,5 +308,172 @@ func TestP2PProtocolIsDistinct(t *testing.T) {
 	a, _, _ := newAdapter(t, server, portal.AllowAllAuthenticator(principal.MustParse("service:test")))
 	if a.ProtocolID() != ProtocolPortal {
 		t.Fatalf("adapter protocol = %q, want %q", a.ProtocolID(), ProtocolPortal)
+	}
+}
+
+// ── the client half (NAVI-753 stage 4) ──────────────────────────────────
+
+// TestP2PClientDrivesTheAdapter is the client gate: the p2p client dials the
+// adapter, reads the version preamble, presents a credential, reads the SAME
+// opening snapshot the HTTP client reads, issues Surface calls correlated by
+// Req, and sees a live delta — all over one real libp2p stream.
+func TestP2PClientDrivesTheAdapter(t *testing.T) {
+	server := newTestHost(t)
+	clientHost := newTestHost(t)
+	_, fake, _ := newAdapter(t, server, portal.AllowAllAuthenticator(principal.MustParse("service:test")))
+
+	c, err := NewClient(clientHost, peer.AddrInfo{ID: server.ID(), Addrs: server.Addrs()}, nil)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer c.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := c.OpenStream(ctx); err != nil {
+		t.Fatalf("OpenStream: %v", err)
+	}
+
+	// The opening snapshot filled the descriptor cache.
+	types, err := c.Types()
+	if err != nil {
+		t.Fatalf("Types: %v", err)
+	}
+	if len(types) != 1 || types[0].Name != "thought" {
+		t.Fatalf("types = %+v, want the thought descriptor from the snapshot", types)
+	}
+
+	// A Surface call is answered by the result echoing its Req.
+	objs, next, err := c.List("thought", object.Query{})
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(objs) != 1 || objs[0].ID != "t1" || next != "" {
+		t.Fatalf("List = %+v / %q, want the one thought page", objs, next)
+	}
+
+	// A pushed delta reaches the local window, so Watch is a local read.
+	fake.pushDelta(object.Delta{Type: "thought", ID: "t1", Op: object.OpUpdate,
+		Fields: map[string]any{"status": "complete"}})
+	deadline := time.Now().Add(5 * time.Second)
+	var got []object.Delta
+	for time.Now().Before(deadline) {
+		deltas, _, _, err := c.Watch(0)
+		if err != nil {
+			t.Fatalf("Watch: %v", err)
+		}
+		if len(deltas) > 0 {
+			got = deltas
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if len(got) != 1 || got[0].ID != "t1" {
+		t.Fatalf("Watch = %+v, want the pushed delta delivered on the stream", got)
+	}
+}
+
+// TestP2PClientRefusesAMismatchedVersion pins the version rule on the CLIENT
+// side: a stream whose preamble carries a dialect the client does not speak is
+// refused before anything else is read — the same rule the HTTP client follows
+// on a mismatched X-Navi-Stream-Version header.
+func TestP2PClientRefusesAMismatchedVersion(t *testing.T) {
+	server := newTestHost(t)
+	clientHost := newTestHost(t)
+
+	// A bare stream handler that writes a WRONG version preamble and nothing
+	// else: the client must refuse rather than read on.
+	server.SetStreamHandler(ProtocolPortal, func(s network.Stream) {
+		defer s.Close()
+		_ = writeFrame(s, DefaultMaxFrame, portal.Frame{Kind: portal.FrameVersion, Version: portal.StreamVersion + 1})
+	})
+
+	c, err := NewClient(clientHost, peer.AddrInfo{ID: server.ID(), Addrs: server.Addrs()}, nil)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer c.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	err = c.OpenStream(ctx)
+	if err == nil {
+		t.Fatal("a stream in a dialect the client does not speak must be refused")
+	}
+	if !errors.Is(err, gateway.ErrVersion) {
+		t.Fatalf("OpenStream err = %v, want the version refusal", err)
+	}
+}
+
+// TestP2PClientReportsACredentialRefusal pins that a refusal from the navi
+// reaches the caller as an error naming WHY, rather than a bare reset: the
+// adapter writes an error result frame before it ends the stream, and the
+// client surfaces it from OpenStream.
+func TestP2PClientReportsACredentialRefusal(t *testing.T) {
+	server := newTestHost(t)
+	clientHost := newTestHost(t)
+	refuse := portal.AuthenticatorFunc(func(_ context.Context, cred portal.Credential) (principal.Ref, error) {
+		if cred.Scheme == "" {
+			return principal.Ref{}, fmt.Errorf("%w: no credential presented", portal.ErrUnauthenticated)
+		}
+		return principal.MustParse("service:test"), nil
+	})
+	newAdapter(t, server, refuse)
+
+	c, err := NewClient(clientHost, peer.AddrInfo{ID: server.ID(), Addrs: server.Addrs()}, nil)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer c.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	err = c.OpenStream(ctx)
+	if err == nil {
+		t.Fatal("a refused attachment must not open the stream")
+	}
+	if !strings.Contains(err.Error(), "refused") {
+		t.Fatalf("OpenStream err = %v, want the navi's refusal reason", err)
+	}
+}
+
+// TestP2PClientPresentsTheCredentialFunc pins the credential path: a
+// CredentialFunc is asked once per attachment and its credential is what rides
+// the auth preamble — so a hub can present its operator default_credential on
+// the p2p dial exactly as it does over HTTP (ADR 0072 decision 6).
+func TestP2PClientPresentsTheCredentialFunc(t *testing.T) {
+	server := newTestHost(t)
+	clientHost := newTestHost(t)
+	var seen []portal.Credential
+	auth := portal.AuthenticatorFunc(func(_ context.Context, cred portal.Credential) (principal.Ref, error) {
+		seen = append(seen, cred)
+		if cred.Scheme != portal.SchemeBearer || cred.Token != "op-token" {
+			return principal.Ref{}, fmt.Errorf("%w: want the operator bearer", portal.ErrUnauthenticated)
+		}
+		return principal.MustParse("user:operator"), nil
+	})
+	newAdapter(t, server, auth)
+
+	called := 0
+	present := func(time.Time) (portal.Credential, error) {
+		called++
+		return portal.Credential{Scheme: portal.SchemeBearer, Token: "op-token"}, nil
+	}
+	c, err := NewClient(clientHost, peer.AddrInfo{ID: server.ID(), Addrs: server.Addrs()}, present)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer c.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := c.OpenStream(ctx); err != nil {
+		t.Fatalf("OpenStream with the operator credential: %v", err)
+	}
+	if called != 1 {
+		t.Fatalf("the credential func was asked %d times, want once per attachment", called)
+	}
+	if len(seen) != 1 || seen[0].Token != "op-token" {
+		t.Fatalf("the navi saw %+v, want the presented operator credential", seen)
 	}
 }
