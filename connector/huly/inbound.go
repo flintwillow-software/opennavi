@@ -413,6 +413,13 @@ func (c *Connector) pollSubscription(ctx context.Context, deps connector.Deps, c
 	// (Done/Canceled): a comment on one is not work either (NAVI-732), the same
 	// rule noOpStatus applies to the assignment and status-change paths.
 	done := make(map[string]bool, len(issues))
+	// refs carries each assigned issue's display identity, so a comment-derived
+	// event can name the issue it sits on (NAVI-717) without a second RPC: the
+	// poll already holds every assigned issue document here. A comment on an
+	// issue OUTSIDE this set (a mention on someone else's issue) misses the map,
+	// and the zero value degrades the event exactly as before rather than
+	// costing a lookup or dropping the notification.
+	refs := make(map[string]commentIssueRef, len(issues))
 	// A cold start SEEDS the baseline instead of replaying it (NAVI-711): with no
 	// baseline every assigned issue looks like a first sighting, so a fresh
 	// database enqueued one assignment thought per assigned issue. Whether this
@@ -433,6 +440,13 @@ func (c *Connector) pollSubscription(ctx context.Context, deps connector.Deps, c
 		status := stringField(is, "status")
 		if noOpStatus(status) {
 			done[id] = true
+		}
+		// Recorded BEFORE the seed-mode continue, so a seeded poll still knows
+		// each issue's identity for the comments it may later emit.
+		refs[id] = commentIssueRef{
+			Identifier: stringField(is, "identifier"),
+			Title:      stringField(is, "title"),
+			Status:     status,
 		}
 		if seed {
 			// Seed mode: record the baseline and emit NOTHING — no description
@@ -593,7 +607,7 @@ func (c *Connector) pollSubscription(ctx context.Context, deps connector.Deps, c
 				deps.Log.Warn("huly: resolving a comment author to a Person failed; the event is emitted without the stable id",
 					"subscription", sub.Name, "comment", stringField(cm, "_id"), "err", aerr.Error())
 			}
-			out = append(out, commentEvent(kind, cm, text, author, authorID))
+			out = append(out, commentEvent(kind, cm, text, author, authorID, refs[issueID]))
 		}
 	}
 	return out, nil
@@ -663,18 +677,39 @@ func issuePriorityName(is map[string]any) string {
 	}
 }
 
+// commentIssueRef is the display identity of the issue a comment sits on:
+// its identifier, title, and status. It is resolved from the issue documents
+// the poll already holds (NAVI-717) — never from a per-comment lookup — so a
+// comment event can name its issue without a second RPC. The ZERO value is a
+// valid degrade: the comment sits on an issue the poll did not see (a mention
+// on someone else's issue), and the event is emitted with no issue identity
+// exactly as it was before this fix.
+type commentIssueRef struct {
+	Identifier string
+	Title      string
+	Status     string
+}
+
 // commentEvent projects a comment document to a normalized event. author is the
 // comment's `createdBy` (the social id) and authorID the Person document `_id` it
 // resolves to — the stable subject a Huly link is keyed on (NAVI-943). authorID
-// is "" when the author has no Person, which the seam reads as no account.
-func commentEvent(kind EventKind, cm map[string]any, text, author, authorID string) inboundEvent {
+// is "" when the author has no Person, which the seam reads as no account. ref
+// is the issue the comment sits on, when the poll resolved it (NAVI-717); the
+// zero value leaves the issue identity empty rather than failing the event.
+//
+// The event ID stays the COMMENT's `_id`, not the issue's: a comment-derived
+// thought is identified by the comment, not by the kind or the issue (NAVI-585).
+func commentEvent(kind EventKind, cm map[string]any, text, author, authorID string, ref commentIssueRef) inboundEvent {
 	return inboundEvent{
-		Kind:     kind,
-		ID:       stringField(cm, "_id"),
-		IssueID:  stringField(cm, "attachedTo"),
-		Body:     text,
-		Author:   author,
-		AuthorID: authorID,
+		Kind:       kind,
+		ID:         stringField(cm, "_id"),
+		IssueID:    stringField(cm, "attachedTo"),
+		Identifier: ref.Identifier,
+		Title:      ref.Title,
+		Status:     ref.Status,
+		Body:       text,
+		Author:     author,
+		AuthorID:   authorID,
 	}
 }
 
