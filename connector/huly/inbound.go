@@ -409,6 +409,10 @@ func (c *Connector) pollSubscription(ctx context.Context, deps connector.Deps, c
 		return nil, err
 	}
 	mine := make(map[string]bool, len(issues))
+	// done records the assigned issues whose observed status is terminal
+	// (Done/Canceled): a comment on one is not work either (NAVI-732), the same
+	// rule noOpStatus applies to the assignment and status-change paths.
+	done := make(map[string]bool, len(issues))
 	// A cold start SEEDS the baseline instead of replaying it (NAVI-711): with no
 	// baseline every assigned issue looks like a first sighting, so a fresh
 	// database enqueued one assignment thought per assigned issue. Whether this
@@ -427,6 +431,9 @@ func (c *Connector) pollSubscription(ctx context.Context, deps connector.Deps, c
 		id := stringField(is, "_id")
 		mine[id] = true
 		status := stringField(is, "status")
+		if noOpStatus(status) {
+			done[id] = true
+		}
 		if seed {
 			// Seed mode: record the baseline and emit NOTHING — no description
 			// read, no event — so a later reopen reads as a transition rather
@@ -556,6 +563,16 @@ func (c *Connector) pollSubscription(ctx context.Context, deps connector.Deps, c
 			// one event is emitted and the two layers agree by construction.
 			// Precedence only chooses between kinds that BOTH match, so a
 			// subscription declaring one of them is unaffected.
+			// A comment on an issue that is already Done/Canceled is the echo
+			// of the work closing — the operator's "merged → PR #N" report is
+			// the everyday case (NAVI-732: 49 of 50 comment thoughts on a
+			// Done issue were no-ops). The assignment and status-change paths
+			// already drop terminal statuses via noOpStatus; the comment path
+			// must too, or every close-out comment costs a triage thought that
+			// can only conclude "nothing to do".
+			if done[issueID] {
+				continue
+			}
 			var kind EventKind
 			switch {
 			case sub.declares(EventIssueMentioned) && mentionsPerson(raw, personID):
