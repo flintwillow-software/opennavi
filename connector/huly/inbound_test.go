@@ -320,6 +320,56 @@ func TestInboundCommentOnMyIssueEnqueuesThought(t *testing.T) {
 	}
 }
 
+// TestInboundCommentOnDoneIssueIsSuppressed pins NAVI-732: a comment on an
+// issue that is already Done/Canceled is the echo of the work closing — the
+// operator's "merged → PR #N" report is the everyday case — so it must not
+// cost a triage thought that can only conclude "nothing to do". The
+// assignment and status-change paths already drop terminal statuses via
+// noOpStatus; the comment path must too.
+func TestInboundCommentOnDoneIssueIsSuppressed(t *testing.T) {
+	f := newFakeHuly(t)
+	f.issues[0]["status"] = "tracker:status:Done"
+	f.comments = []map[string]any{{
+		"_id": "cm-2", "attachedTo": "6acd168268c57585aac3fa3f", "createdBy": "social-9",
+		"createdOn": int64(6000),
+		"message":   `{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"merged — PR #625, all checks green"}]}]}`,
+	}}
+	ts := &fakeTS{}
+	c := inboundClient(t, f, Config{Subscriptions: []Subscription{{
+		Name: "c", Project: "NAVI", Events: []EventKind{EventCommentOnMyIssue},
+	}}})
+	seen, _ := newSeenStore(nil)
+	// Cold-start seed, then the comment lands on the Done issue.
+	pollOnceNow(t, c, ts, seen, time.Hour)
+	pollOnceNow(t, c, ts, seen, time.Hour)
+
+	if ts.count() != 0 {
+		t.Fatalf("enqueued %d thoughts for a comment on a Done issue, want 0", ts.count())
+	}
+}
+
+// TestInboundCommentOnOpenIssueStillEmits is the control for the Done-issue
+// suppression: a comment on an open issue is still work.
+func TestInboundCommentOnOpenIssueStillEmits(t *testing.T) {
+	f := newFakeHuly(t)
+	// The fake's default issue is In Progress — not terminal.
+	f.comments = []map[string]any{{
+		"_id": "cm-2", "attachedTo": "6acd168268c57585aac3fa3f", "createdBy": "social-9",
+		"createdOn": int64(6000),
+		"message":   `{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"any update?"}]}]}`,
+	}}
+	ts := &fakeTS{}
+	c := inboundClient(t, f, Config{Subscriptions: []Subscription{{
+		Name: "c", Project: "NAVI", Events: []EventKind{EventCommentOnMyIssue},
+	}}})
+	seen, _ := newSeenStore(nil)
+	pollOnceNow(t, c, ts, seen, time.Hour)
+
+	if ts.count() != 1 {
+		t.Fatalf("enqueued %d thoughts for a comment on an open issue, want 1", ts.count())
+	}
+}
+
 // TestInboundSeenSetPersistsAcrossRestart pins the persisted half of ADR 0023
 // decision 5: a new seen-store over the same database suppresses the event.
 func TestInboundSeenSetPersistsAcrossRestart(t *testing.T) {
