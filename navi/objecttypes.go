@@ -170,6 +170,13 @@ func thoughtType() object.Type {
 			{Name: "verification", Label: "Verification", Kind: object.KindBool,
 				Section: "run", ReadOnly: true},
 			{Name: "defer_until", Label: "Defer until", Kind: object.KindTime, Section: "schedule"},
+			// Derived (NAVI-414, ADR 0076 D4): a pending thought whose
+			// DeferUntil is before the clock floor is past-due but the queue's
+			// now is behind it, so it cannot be claimed — surfaced so an
+			// operator sees a deferred thought that "should have run" rather
+			// than one that silently is not claimable.
+			{Name: "defer_overdue", Label: "Defer overdue", Kind: object.KindBool,
+				Section: "schedule", ReadOnly: true},
 			{Name: "created_at", Label: "Created", Kind: object.KindTime, Section: "timestamps"},
 			{Name: "updated_at", Label: "Updated", Kind: object.KindTime, Section: "timestamps"},
 			// Not exposed by default: agent working state, a free-form map,
@@ -298,6 +305,17 @@ func (n *Navi) effectiveOrigin(t *thought.Thought) string {
 	return n.serviceRef().String()
 }
 
+// deferOverdue reports a pending thought whose deferral is past due by the
+// clock floor but which the queue's own now cannot claim: the clock is
+// implausible backwards (ADR 0076 D1) and DeferUntil is before the floor's
+// timestamp. It is a derived diagnostic (D4), never a lifecycle status.
+func (n *Navi) deferOverdue(t *thought.Thought) bool {
+	if !n.clockCheckResult.implausible() || t.Status != thought.ThoughtPending {
+		return false
+	}
+	return !t.DeferUntil.IsZero() && t.DeferUntil.Before(n.clockCheckResult.floor)
+}
+
 func (n *Navi) thoughtObject(t *thought.Thought) object.Object {
 	return object.Object{
 		Type:    TypeThought,
@@ -316,6 +334,7 @@ func (n *Navi) thoughtObject(t *thought.Thought) object.Object {
 			// the free-form metadata it is recorded in stays omitted.
 			"verification": t.IsVerification(),
 			"defer_until":  t.DeferUntil, "created_at": t.CreatedAt, "updated_at": t.UpdatedAt,
+			"defer_overdue": n.deferOverdue(t),
 			// Sensitive: present here, stripped by the surface's projection.
 			"assembled": t.Assembled, "checkpoint": string(t.Checkpoint),
 			"metadata": t.Metadata, "log_path": t.LogPath,

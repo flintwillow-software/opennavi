@@ -283,7 +283,14 @@ type Navi struct {
 	// healthRecorder receives the start-time connector-health view, and
 	// health is that view (NAVI-329). Set at serve; read through Health().
 	healthRecorder HealthRecorder
-	health         []ConnectorHealth
+	// clockHealth is the backward-half clock-plausibility entry the startup
+	// check produced (NAVI-414, ADR 0076), if any. Recorded at assembly and
+	// folded into the health view at serve.
+	clockHealth *ConnectorHealth
+	// clockCheckResult is the outcome of the same check (floor + now), kept
+	// so the thought object surface can derive `defer_overdue` from it (D4).
+	clockCheckResult clockCheck
+	health           []ConnectorHealth
 
 	// Execution.
 	runner   Runner
@@ -1189,6 +1196,13 @@ func (n *Navi) serve(ctx context.Context) error {
 				n.log.Error("portal stop", "portal", describe(p), "err", err)
 			}
 		})
+	}
+
+	// The clock-plausibility check's entry (NAVI-414, ADR 0076) is folded in
+	// first: it is a startup diagnostic, not a door, and it must be visible
+	// in the health view the recorder persists.
+	if n.clockHealth != nil {
+		health = append([]ConnectorHealth{*n.clockHealth}, health...)
 	}
 
 	// Record the start-time connector health before blocking (NAVI-329).

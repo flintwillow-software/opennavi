@@ -913,3 +913,41 @@ func TestCompleteRecordsTheResult(t *testing.T) {
 		t.Fatalf("a failed thought must carry no result, got %q", f.Result)
 	}
 }
+
+// TestNewestPersisted is the read-only floor NAVI-414's clock check compares
+// against: the newest of UpdatedAt, CreatedAt and DeferUntil over every
+// thought the queue holds (pending, running, paused, awaiting, terminal).
+func TestNewestPersisted(t *testing.T) {
+	q, err := NewQueue(Config{MaxConcurrent: 2, SlotExhaustion: PolicyQueue}, NewMemoryStore())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := q.NewestPersisted(); !got.IsZero() {
+		t.Fatalf("empty queue newest = %v, want zero", got)
+	}
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	// Enqueue stamps UpdatedAt to the wall clock, so the persisted stamp of
+	// a recovered thought is what SetUpdatedAt/seed gives it; set the
+	// timestamps after the enqueue so the test does not depend on now().
+	older := newThought("older", 3)
+	if err := q.Enqueue(older); err != nil {
+		t.Fatal(err)
+	}
+	older.CreatedAt = base
+	older.UpdatedAt = base.Add(time.Hour)
+	if got := q.NewestPersisted(); !got.Equal(base.Add(time.Hour)) {
+		t.Fatalf("newest = %v, want UpdatedAt %v", got, base.Add(time.Hour))
+	}
+
+	deferred := newThought("deferred", 3)
+	if err := q.Enqueue(deferred); err != nil {
+		t.Fatal(err)
+	}
+	deferred.CreatedAt = base
+	deferred.UpdatedAt = base
+	deferred.DeferUntil = base.Add(10 * time.Hour) // the newest timestamp
+	if got := q.NewestPersisted(); !got.Equal(base.Add(10 * time.Hour)) {
+		t.Fatalf("newest = %v, want DeferUntil %v", got, base.Add(10*time.Hour))
+	}
+}
