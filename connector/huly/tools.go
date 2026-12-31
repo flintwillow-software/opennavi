@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -264,6 +265,11 @@ func (c *Client) findIssue(ctx context.Context, ref string) (map[string]any, err
 
 // statusRef resolves a status name (case-insensitive) or a raw status id to the
 // status reference a query filters on. It returns "" when nothing matches.
+//
+// Resolution is deliberately UNSCOPED: the write path uses statusRefFor so a
+// status is checked against the target issue's own task type, while the read
+// path (a list filter) keeps the workspace-wide lookup it has always had
+// (NAVI-628).
 func (c *Client) statusRef(ctx context.Context, name string) (string, error) {
 	statuses, err := c.findAll(ctx, classIssueStatus, nil, map[string]any{"limit": 200})
 	if err != nil {
@@ -275,6 +281,104 @@ func (c *Client) statusRef(ctx context.Context, name string) (string, error) {
 		}
 	}
 	return "", nil
+}
+
+// statusRefFor resolves a status name for an issue OF A GIVEN TASK TYPE: the
+// name must be one the type declares (NAVI-628). An Issue (`tracker:class:Issue`)
+// and a Pull request (`github:class:GithubPullRequest`) share the status class
+// but not the status SET, so a workspace-wide lookup resolves "Merged" for an
+// Issue and writes a status the Issue type does not define — the board drift of
+// NAVI-627. This scopes the lookup to `taskType`'s own `statuses` list, so a
+// status of another type is refused with an error naming the valid ones, while a
+// status BOTH types declare (e.g. "Canceled") still resolves.
+//
+// A raw status id is still returned as-is: only a display NAME is scoped, so a
+// caller that already holds a reference is not second-guessed.
+func (c *Client) statusRefFor(ctx context.Context, taskType, name string) (string, error) {
+	// A name that resolves to no status at all is an unknown name, not a
+	// wrong-type one, and the caller's existing empty-ref error covers it.
+	// Scoping only changes the outcome for a name that DOES exist somewhere.
+	workspace, err := c.statusRef(ctx, name)
+	if err != nil {
+		return "", err
+	}
+	if workspace == "" {
+		return "", nil
+	}
+	valid, err := c.taskTypeStatuses(ctx, taskType)
+	if err != nil {
+		return "", err
+	}
+	for _, s := range valid {
+		if strings.EqualFold(stringField(s, "name"), name) {
+			return stringField(s, "_id"), nil
+		}
+	}
+	typeName := c.taskTypeName(ctx, taskType)
+	return "", fmt.Errorf("huly: status %q is not valid for the issue's task type (%s); valid statuses: %s",
+		name, typeName, validStatusNames(valid))
+}
+
+// taskTypeStatuses reads the statuses a task type declares, in the order the
+// type lists them. An empty or unknown task type yields no statuses, which the
+// caller treats as a refusal.
+func (c *Client) taskTypeStatuses(ctx context.Context, taskType string) ([]map[string]any, error) {
+	if taskType == "" {
+		return nil, nil
+	}
+	types, err := c.findAll(ctx, classTaskType, map[string]any{"_id": taskType}, map[string]any{"limit": 1})
+	if err != nil {
+		return nil, err
+	}
+	if len(types) == 0 {
+		return nil, nil
+	}
+	ids := statusIDs(types[0])
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	return c.findAll(ctx, classIssueStatus, map[string]any{"_id": map[string]any{"$in": ids}}, nil)
+}
+
+// taskTypeName is a task type's display name, for an error message. It falls
+// back to the raw id when the type cannot be read.
+func (c *Client) taskTypeName(ctx context.Context, taskType string) string {
+	if taskType == "" {
+		return "unknown"
+	}
+	types, err := c.findAll(ctx, classTaskType, map[string]any{"_id": taskType}, map[string]any{"limit": 1})
+	if err != nil || len(types) == 0 {
+		return taskType
+	}
+	if name := stringField(types[0], "name"); name != "" {
+		return name
+	}
+	return taskType
+}
+
+// statusIDs pulls a task type's `statuses` list — bare status id strings.
+func statusIDs(taskType map[string]any) []string {
+	raw, _ := taskType["statuses"].([]any)
+	out := make([]string, 0, len(raw))
+	for _, v := range raw {
+		if s, ok := v.(string); ok && s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// validStatusNames joins the display names of a set of statuses for an error
+// message, sorted so the message is stable.
+func validStatusNames(statuses []map[string]any) string {
+	names := make([]string, 0, len(statuses))
+	for _, s := range statuses {
+		if name := stringField(s, "name"); name != "" {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	return strings.Join(names, ", ")
 }
 
 // statusNames maps every status id to its display name.

@@ -116,7 +116,10 @@ func (c *Client) issueUpdate(ctx context.Context, args map[string]any) (string, 
 		if name == "" {
 			return "", fmt.Errorf("huly: status cannot be empty")
 		}
-		status, err := c.statusRef(ctx, name)
+		// Scope the lookup to the target issue's own task type, so a status of
+		// another type (e.g. "Merged" on an Issue) is refused rather than
+		// written (NAVI-628).
+		status, err := c.statusRefFor(ctx, stringField(issue, "kind"), name)
 		if err != nil {
 			return "", err
 		}

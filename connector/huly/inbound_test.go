@@ -1148,6 +1148,16 @@ func addFakeStatus(f *fakeHuly, id, name, category string) {
 	f.statuses = append(f.statuses, map[string]any{
 		"_id": id, "name": name, "category": category,
 	})
+	// The status is added to the workspace AND to the Issue task type, which is
+	// the type the fake's issue has: statusRefFor scopes a name to the target
+	// issue's own task type (NAVI-628), so a status a test writes by name must
+	// be one the Issue type declares or the write is refused.
+	for _, tt := range f.taskTypes {
+		if stringField(tt, "_id") == taskTypeIssueID {
+			list, _ := tt["statuses"].([]any)
+			tt["statuses"] = append(list, id)
+		}
+	}
 }
 
 // setFakeIssueStatus moves the fake's issue to a status the way the server would
