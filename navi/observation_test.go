@@ -133,3 +133,21 @@ func TestPortalObservesRunningThoughtOutput(t *testing.T) {
 	defer obs.mu.Unlock()
 	t.Fatalf("portal did not observe the running thought; saw %v", obs.kinds)
 }
+
+// TestReasoningDeltaMapsToAgentReasoningDelta pins NAVI-590's navi half: an
+// agent reasoning event normalizes onto the observation stream as the distinct
+// kind `agent_reasoning_delta` (ADR 0038 decision 9), and a reasoning detail is
+// a fragment like a content delta (whitespace preserved).
+func TestReasoningDeltaMapsToAgentReasoningDelta(t *testing.T) {
+	ev := agent.AgentEvent{Type: agent.AgentEventReasoningDelta, Message: &agent.AgentMessage{Content: " let me think"}}
+	out := agentObservation("t1", ev)
+	if out.Kind != "agent_reasoning_delta" {
+		t.Fatalf("kind = %q, want agent_reasoning_delta", out.Kind)
+	}
+	if out.Category != portal.CategoryAgent {
+		t.Fatalf("category = %q, want agent", out.Category)
+	}
+	if out.Detail != " let me think" {
+		t.Fatalf("detail = %q, want the fragment with whitespace preserved", out.Detail)
+	}
+}

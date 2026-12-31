@@ -118,13 +118,18 @@ type Reasoning struct {
 type StreamEventType string
 
 const (
-	StreamEventMessageStart  StreamEventType = "message_start"
-	StreamEventContentDelta  StreamEventType = "content_delta"
-	StreamEventToolCallStart StreamEventType = "tool_call_start"
-	StreamEventToolCallEnd   StreamEventType = "tool_call_end"
-	StreamEventMessageEnd    StreamEventType = "message_end"
-	StreamEventStop          StreamEventType = "stop"
-	StreamEventError         StreamEventType = "error"
+	StreamEventMessageStart StreamEventType = "message_start"
+	StreamEventContentDelta StreamEventType = "content_delta"
+	// StreamEventReasoningDelta is a fragment of the model's reasoning
+	// content (ADR 0038 decision 9, NAVI-590): the provider's thinking stream,
+	// kept SEPARATE from content_delta so a reader that switches on the event
+	// kind renders it in its own role. Providers that expose none emit none.
+	StreamEventReasoningDelta StreamEventType = "reasoning_delta"
+	StreamEventToolCallStart  StreamEventType = "tool_call_start"
+	StreamEventToolCallEnd    StreamEventType = "tool_call_end"
+	StreamEventMessageEnd     StreamEventType = "message_end"
+	StreamEventStop           StreamEventType = "stop"
+	StreamEventError          StreamEventType = "error"
 )
 
 // UsageInfo carries token usage when the provider reports it.
@@ -137,7 +142,7 @@ type UsageInfo struct {
 // StreamEvent is one event of a streaming response.
 type StreamEvent struct {
 	Type     StreamEventType
-	Content  string         // text delta for content events
+	Content  string         // text delta for content / reasoning events
 	ToolCall *ToolCallDelta // tool call start/end
 	Usage    *UsageInfo     // token usage (if available)
 	Error    error          // stream error

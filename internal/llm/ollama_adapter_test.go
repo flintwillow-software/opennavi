@@ -229,3 +229,35 @@ func TestOllamaProviderThinkParameter(t *testing.T) {
 		t.Fatalf("think=true missing from the request: %s", got)
 	}
 }
+
+// TestOllamaProviderStreamThinking pins NAVI-590's Ollama half: a chunk's
+// `thinking` field emits a StreamEventReasoningDelta, kept separate from
+// content.
+func TestOllamaProviderStreamThinking(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		w.Write([]byte(`{"message":{"role":"assistant","thinking":"hmm"}}` + "\n"))
+		w.Write([]byte(`{"message":{"role":"assistant","content":"answer"}}` + "\n"))
+		w.Write([]byte(`{"done":true}` + "\n"))
+	}))
+	defer srv.Close()
+
+	p := &OllamaProvider{BaseURL: srv.URL, client: srv.Client()}
+	ch, err := p.Stream(context.Background(), []Message{{Role: "user", Content: "hi"}}, nil, Config{Model: "test-model"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	evts := drain(t, ch)
+	var sawReasoning, sawContent bool
+	for _, ev := range evts {
+		if ev.Type == StreamEventReasoningDelta && ev.Content == "hmm" {
+			sawReasoning = true
+		}
+		if ev.Type == StreamEventContentDelta && ev.Content == "answer" {
+			sawContent = true
+		}
+	}
+	if !sawReasoning || !sawContent {
+		t.Fatalf("events = %v, want both a reasoning delta (hmm) and a content delta (answer)", evts)
+	}
+}

@@ -1358,6 +1358,8 @@ func turnsOf(chat view.Chat) []turn {
 				role = TurnUser
 			case "system":
 				role = TurnSystem
+			case "thinking":
+				role = TurnThinking
 			}
 			out = append(out, turn{role: role, text: t.Text})
 		}

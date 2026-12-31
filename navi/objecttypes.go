@@ -359,7 +359,7 @@ func entryType() object.Type {
 			{Name: "id", Label: "ID", Kind: object.KindString},
 			{Name: "thought_id", Label: "Thought", Kind: object.KindRef, RefType: TypeThought},
 			{Name: "role", Label: "Role", Kind: object.KindEnum,
-				Enum: []string{"user", "assistant", "tool", "system"}},
+				Enum: []string{"user", "assistant", "thinking", "tool", "system"}},
 			{Name: "message", Label: "Message", Kind: object.KindText},
 			{Name: "tool_call_id", Label: "Tool call", Kind: object.KindString},
 			{Name: "tool_name", Label: "Tool", Kind: object.KindString},

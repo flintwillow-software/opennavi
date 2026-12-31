@@ -175,8 +175,14 @@ func orSynthID(id string, msgIdx, callIdx int) string {
 type openaiChunk struct {
 	Choices []struct {
 		Delta struct {
-			Content   string `json:"content"`
-			ToolCalls []struct {
+			Content string `json:"content"`
+			// ReasoningContent is the OpenAI-compatible reasoning field
+			// (deepseek, OpenRouter, and others); some providers also send
+			// `reasoning` (a string). Both are the model's thinking, kept
+			// separate from content (ADR 0038 decision 9, NAVI-590).
+			ReasoningContent string `json:"reasoning_content"`
+			Reasoning        string `json:"reasoning"`
+			ToolCalls        []struct {
 				Index    int    `json:"index"`
 				ID       string `json:"id"`
 				Function struct {
@@ -211,6 +217,17 @@ type openaiSSEParser struct {
 
 func newOpenAISSEParser(provider string) *openaiSSEParser {
 	return &openaiSSEParser{provider: provider, pending: make(map[int]*openaiToolUse)}
+}
+
+// reasoningText returns the reasoning fragment a chunk carries, preferring
+// `reasoning_content` (deepseek/OpenRouter) over `reasoning` (some OpenAI-
+// compatible providers spell it that way). Both are the model's thinking,
+// kept separate from content (ADR 0038 decision 9, NAVI-590).
+func reasoningText(reasoningContent, reasoning string) string {
+	if reasoningContent != "" {
+		return reasoningContent
+	}
+	return reasoning
 }
 
 // feed processes one SSE line, returning the events it produces plus a
@@ -250,6 +267,9 @@ func (p *openaiSSEParser) feed(line string) ([]StreamEvent, bool) {
 	}
 
 	for _, choice := range chunk.Choices {
+		if r := reasoningText(choice.Delta.ReasoningContent, choice.Delta.Reasoning); r != "" {
+			evts = append(evts, StreamEvent{Type: StreamEventReasoningDelta, Content: r})
+		}
 		if choice.Delta.Content != "" {
 			evts = append(evts, StreamEvent{Type: StreamEventContentDelta, Content: choice.Delta.Content})
 		}

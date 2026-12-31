@@ -122,6 +122,20 @@ loop:
 					IsStreaming: true,
 				}})
 
+			case EventReasoningDelta:
+				// The model's reasoning stream (ADR 0038 decision 9, NAVI-590):
+				// a distinct agent event so the observation stream maps it to
+				// `agent_reasoning_delta` and the TUI renders its thinking role.
+				// It is kept out of fullMessage.Content — reasoning is not the
+				// assistant's answer.
+				fullMessage.IsStreaming = true
+				haveMessage = true
+				a.FireEvent(AgentEvent{Type: AgentEventReasoningDelta, Message: &AgentMessage{
+					Role:        RoleAssistant,
+					Content:     ev.Content,
+					IsStreaming: true,
+				}})
+
 			case EventToolCall:
 				if ev.Tool != nil {
 					// A Complete update carries the fully accumulated
