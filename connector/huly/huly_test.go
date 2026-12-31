@@ -19,6 +19,14 @@ import (
 	"github.com/flintwillow-software/opennavi/connector"
 )
 
+// The two task types the NAVI project declares, as the fake seeds them. The
+// Issue type is the platform's system id; a Pull-request type is minted per
+// project, so the fake's is synthetic (NAVI-628).
+const (
+	taskTypeIssueID       = "tracker:taskTypes:Issue"
+	taskTypePullRequestID = "tasktype:fake:PullRequest"
+)
+
 // fakeHuly is a stand-in for a Huly instance: config.json, the accounts RPC,
 // and the transactor's find-all/tx routes. It records what it was asked, so a
 // test can assert the wire shape the connector produces.
@@ -30,11 +38,12 @@ type fakeHuly struct {
 	loginCalls int
 	requests   []string
 
-	issues   []map[string]any
-	statuses []map[string]any
-	persons  []map[string]any
-	comments []map[string]any
-	project  map[string]any
+	issues    []map[string]any
+	statuses  []map[string]any
+	taskTypes []map[string]any
+	persons   []map[string]any
+	comments  []map[string]any
+	project   map[string]any
 	// socialIdentities are the `contact:class:SocialIdentity` documents a
 	// comment author's `createdBy` names; each carries the `attachedTo` Person
 	// _id a Huly link is keyed on (NAVI-943). A social id with no entry here is
@@ -64,15 +73,36 @@ func newFakeHuly(t *testing.T) *fakeHuly {
 		issues: []map[string]any{
 			{"_id": "6acd168268c57585aac3fa3f", "identifier": "NAVI-408", "title": "Huly connector",
 				"status": "tracker:status:InProgress", "assignee": "6aa2a3038376b1c099c0403d",
-				"priority": 2, "number": 408, "modifiedOn": 1000, "space": "space-1", "rank": "0|i001c7:"},
+				"priority": 2, "number": 408, "modifiedOn": 1000, "space": "space-1", "rank": "0|i001c7:",
+				"kind": taskTypeIssueID},
 		},
 		project: map[string]any{
 			"_id": "space-1", "identifier": "NAVI", "name": "OpenNAVI", "sequence": 418,
 			"defaultIssueStatus": "tracker:status:Backlog", "space": "core:space:Space",
 		},
+		// The workspace's statuses, shared by both task types: the Issue type
+		// defines the six tracker ones, the Pull-request type "Review in
+		// progress" and "Merged", and "Canceled" is defined by BOTH (NAVI-628).
 		statuses: []map[string]any{
 			{"_id": "tracker:status:Backlog", "name": "Backlog", "category": "task:statusCategory:UnStarted"},
+			{"_id": "tracker:status:Todo", "name": "To Do", "category": "task:statusCategory:ToDo"},
 			{"_id": "tracker:status:InProgress", "name": "In Progress", "category": "task:statusCategory:Active"},
+			{"_id": "tracker:status:ReadyForReview", "name": "Ready for Review", "category": "task:statusCategory:Active"},
+			{"_id": "tracker:status:Done", "name": "Done", "category": "task:statusCategory:Won"},
+			{"_id": "tracker:status:Canceled", "name": "Canceled", "category": "task:statusCategory:Lost"},
+			{"_id": "tracker:status:ReviewInProgress", "name": "Review in progress", "category": "task:statusCategory:Active"},
+			{"_id": "tracker:status:Merged", "name": "Merged", "category": "task:statusCategory:Won"},
+		},
+		// The two task types the NAVI project allows: an Issue, and a Pull
+		// request. `statuses` is the set valid for each — the scope statusRef
+		// must respect (NAVI-628).
+		taskTypes: []map[string]any{
+			{"_id": taskTypeIssueID, "name": "Issue", "ofClass": classIssue, "statusClass": classIssueStatus,
+				"statuses": []any{"tracker:status:Backlog", "tracker:status:Todo", "tracker:status:InProgress",
+					"tracker:status:ReadyForReview", "tracker:status:Done", "tracker:status:Canceled"}},
+			{"_id": taskTypePullRequestID, "name": "Pull request", "ofClass": "github:class:GithubPullRequest",
+				"statusClass": classIssueStatus,
+				"statuses":    []any{"tracker:status:ReviewInProgress", "tracker:status:Merged", "tracker:status:Canceled"}},
 		},
 		persons: []map[string]any{
 			{"_id": "6aa2a3038376b1c099c0403d", "name": "bastilli", "personUuid": "acct-uuid"},
@@ -165,6 +195,8 @@ func (f *fakeHuly) serveFindAll(w http.ResponseWriter, r *http.Request) {
 		data = f.issues
 	case classIssueStatus:
 		data = f.statuses
+	case classTaskType:
+		data = f.taskTypes
 	case classPerson:
 		data = f.persons
 	case classChatMessage:

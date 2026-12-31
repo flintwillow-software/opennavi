@@ -114,7 +114,10 @@ func (c *Client) issueCreate(ctx context.Context, args map[string]any) (string, 
 
 	status := stringField(project, "defaultIssueStatus")
 	if name := strings.TrimSpace(stringArg(args, "status")); name != "" {
-		ref, err := c.statusRef(ctx, name)
+		// A created issue is Issue-type, so the status must be one the Issue
+		// task type declares (NAVI-628); the unscoped lookup would resolve a
+		// Pull-request-only status like "Merged" and write it onto a new issue.
+		ref, err := c.statusRefFor(ctx, taskTypeIssue, name)
 		if err != nil {
 			return "", err
 		}
