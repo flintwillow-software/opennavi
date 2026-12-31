@@ -46,6 +46,12 @@ type Deps struct {
 	// that declared a webhook binding must fail Start with
 	// ErrNoWebhookRouter rather than silently serving nothing.
 	Webhooks WebhookRouter
+	// WebhookEvents receives the record of each inbound webhook delivery
+	// (ADR 0029 decision 3, NAVI-433): the navi's webhook-events log. The
+	// connector fills one where it logs the delivery; the navi stores it in
+	// its bounded ring behind the read-only `webhook_event` type. Nil = no
+	// events log composed (the connector still logs to Deps.Log).
+	WebhookEvents func(WebhookDelivery)
 	// Identity resolves the EVIDENCE a connector hands up about an inbound
 	// event's author to a principal through the navi's trust directory
 	// (ADR 0068 decision 3). Nil = no linking is composed: a connector's

@@ -290,7 +290,11 @@ type Navi struct {
 	// clockCheckResult is the outcome of the same check (floor + now), kept
 	// so the thought object surface can derive `defer_overdue` from it (D4).
 	clockCheckResult clockCheck
-	health           []ConnectorHealth
+	// webhookLog is the webhook events log (NAVI-433): a bounded ring of the
+	// deliveries the webhook router's choke point recorded, read through the
+	// read-only `webhook_event` type. Lazily created, so it is never nil.
+	webhookLog *WebhookEventLog
+	health     []ConnectorHealth
 
 	// Execution.
 	runner   Runner
@@ -991,6 +995,11 @@ func (n *Navi) serve(ctx context.Context) error {
 		Model:         n,
 		Log:           n.log,
 		Webhooks:      n.webhooks,
+		// WebhookEvents is the persisted webhook events log's sink (NAVI-433,
+		// ADR 0029 decision 3): the connector records each delivery's metadata
+		// and outcome here; the navi keeps it in a bounded ring behind the
+		// read-only `webhook_event` type.
+		WebhookEvents: n.recordWebhookDelivery,
 		// Identity is the navi's resolution seam (ADR 0068 decision 3): a
 		// connector hands up the EVIDENCE it observed and the navi answers from
 		// its own trust directory, so a connector never holds the link table and
