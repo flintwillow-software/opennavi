@@ -51,22 +51,29 @@ const (
 	AgentEventMessageStart AgentEventType = "message_start"
 	AgentEventMessageEnd   AgentEventType = "message_end"
 	AgentEventContentDelta AgentEventType = "content_delta"
-	AgentEventToolCall     AgentEventType = "tool_call"
-	AgentEventToolResult   AgentEventType = "tool_result"
-	AgentEventAbort        AgentEventType = "agent_abort"
-	AgentEventTurnEnd      AgentEventType = "turn_end"
-	AgentEventError        AgentEventType = "error"
-	AgentEventEnd          AgentEventType = "agent_end"
+	// AgentEventReasoningDelta is a fragment of the model's reasoning
+	// content (ADR 0038 decision 9, NAVI-590): a distinct kind rather than a
+	// flag on content_delta, so a reader that switches on the kind renders it
+	// in its own role.
+	AgentEventReasoningDelta AgentEventType = "agent_reasoning_delta"
+	AgentEventToolCall       AgentEventType = "tool_call"
+	AgentEventToolResult     AgentEventType = "tool_result"
+	AgentEventAbort          AgentEventType = "agent_abort"
+	AgentEventTurnEnd        AgentEventType = "turn_end"
+	AgentEventError          AgentEventType = "error"
+	AgentEventEnd            AgentEventType = "agent_end"
 )
 
 // Stream event types emitted by providers on the Event channel.
 const (
 	EventMessageStart = "message_start"
 	EventContentDelta = "content_delta"
-	EventToolCall     = "tool_call"
-	EventMessageEnd   = "message_end"
-	EventError        = "error"
-	EventStop         = "stop"
+	// EventReasoningDelta is a reasoning fragment from the provider stream.
+	EventReasoningDelta = "reasoning_delta"
+	EventToolCall       = "tool_call"
+	EventMessageEnd     = "message_end"
+	EventError          = "error"
+	EventStop           = "stop"
 )
 
 // ── Queue Modes ──────────────────────────────────────────────────────────

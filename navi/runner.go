@@ -367,7 +367,11 @@ func agentDetail(ev agent.AgentEvent) string {
 		return strings.TrimSpace(ev.Tool.Name + " " + input)
 	}
 	if ev.Message != nil {
-		if ev.Type == agent.AgentEventContentDelta {
+		// A content or reasoning delta is a FRAGMENT: its whitespace is
+		// preserved so a consumer that concatenates deltas joins words
+		// correctly (NAVI-380). The reasoning delta behaves the same way
+		// (NAVI-590).
+		if ev.Type == agent.AgentEventContentDelta || ev.Type == agent.AgentEventReasoningDelta {
 			return clip(ev.Message.Content, 256)
 		}
 		return clip(strings.TrimSpace(ev.Message.Content), 256)

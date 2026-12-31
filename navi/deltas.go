@@ -63,6 +63,15 @@ func (s *objectSurface) observeAgent(thoughtID string, ev agent.AgentEvent) {
 		}
 		fields["role"] = "assistant"
 		fields["message"] = ev.Message.Content
+	case agent.AgentEventReasoningDelta:
+		// The model's reasoning stream (ADR 0038 decision 9, NAVI-590): a
+		// distinct transcript role so a portal renders it as thinking rather
+		// than the assistant's answer.
+		if ev.Message == nil {
+			return
+		}
+		fields["role"] = "thinking"
+		fields["message"] = ev.Message.Content
 	case agent.AgentEventToolCall:
 		if ev.Tool == nil {
 			return

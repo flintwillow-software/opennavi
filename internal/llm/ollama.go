@@ -101,6 +101,7 @@ type ollamaOptions struct {
 type ollamaMessage struct {
 	Role      string           `json:"role"`
 	Content   string           `json:"content"`
+	Thinking  string           `json:"thinking,omitempty"`
 	ToolCalls []ollamaToolCall `json:"tool_calls,omitempty"`
 }
 
@@ -226,6 +227,11 @@ func (p *OllamaProvider) consume(ctx context.Context, body io.ReadCloser, out ch
 		}
 
 		if chunk.Message != nil {
+			if chunk.Message.Thinking != "" {
+				// Ollama's thinking stream (a reasoning model with think on):
+				// kept separate from content (ADR 0038 decision 9, NAVI-590).
+				p.send(ctx, out, StreamEvent{Type: StreamEventReasoningDelta, Content: chunk.Message.Thinking})
+			}
 			if chunk.Message.Content != "" {
 				p.send(ctx, out, StreamEvent{Type: StreamEventContentDelta, Content: chunk.Message.Content})
 			}

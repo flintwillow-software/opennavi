@@ -115,6 +115,8 @@ func streamFromLLM(ctx context.Context, inner llm.Provider, name string, message
 				deliver(ctx, out, Event{Type: EventMessageStart})
 			case llm.StreamEventContentDelta:
 				deliver(ctx, out, Event{Type: EventContentDelta, Content: ev.Content})
+			case llm.StreamEventReasoningDelta:
+				deliver(ctx, out, Event{Type: EventReasoningDelta, Content: ev.Content})
 			case llm.StreamEventToolCallStart:
 				if ev.ToolCall != nil {
 					deliver(ctx, out, Event{

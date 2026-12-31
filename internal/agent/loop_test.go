@@ -529,3 +529,43 @@ func TestMaxTurnsErrorSaysWhatRepeated(t *testing.T) {
 		t.Errorf("summary does not lead with the most-called tool: %q", got)
 	}
 }
+
+// TestRunLoopReasoningDelta pins NAVI-590's agent half: a reasoning fragment
+// from the provider stream fires AgentEventReasoningDelta (a distinct kind),
+// and it is kept OUT of the assistant's message content.
+func TestRunLoopReasoningDelta(t *testing.T) {
+	a := NewAgent(AgentConfig{Provider: "mock", Model: "test-model"})
+	a.Provider = &mockProvider{responses: [][]Event{{
+		{Type: EventMessageStart},
+		{Type: EventReasoningDelta, Content: "let me think"},
+		{Type: EventContentDelta, Content: "answer"},
+		{Type: EventMessageEnd},
+		{Type: EventStop},
+	}}}
+
+	var reasoning []string
+	var mu sync.Mutex
+	a.Subscribe(func(ev AgentEvent) {
+		if ev.Type == AgentEventReasoningDelta && ev.Message != nil {
+			mu.Lock()
+			reasoning = append(reasoning, ev.Message.Content)
+			mu.Unlock()
+		}
+	}, false)
+
+	if err := a.Prompt("hi", nil); err != nil {
+		t.Fatal(err)
+	}
+	a.WaitForIdle()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(reasoning) != 1 || reasoning[0] != "let me think" {
+		t.Fatalf("reasoning events = %v, want [let me think]", reasoning)
+	}
+	st := a.State()
+	last := st.Messages[len(st.Messages)-1]
+	if last.Content != "answer" {
+		t.Fatalf("assistant content = %q, want only the answer (reasoning kept out)", last.Content)
+	}
+}
