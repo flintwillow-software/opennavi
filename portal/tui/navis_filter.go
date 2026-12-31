@@ -6,8 +6,8 @@ import (
 
 // The navis tab's filter (NAVI-748; UX doc §2): the same filter BAR as the
 // queue table (`/` opens it, enter applies, esc cancels), with the peer
-// vocabulary: `status:`, `kind:`, `via:`, `name:`, and bare free text matched
-// against the peer's name and endpoint.
+// vocabulary: `status:`, `kind:`, `via:`, `through:`, `name:`, and bare free
+// text matched against the peer's name and endpoint.
 //
 // It is deliberately a SEPARATE type from queueFilter — the axes are peers,
 // not thoughts — but it reuses the queue bar's editing state (m.filtering /
@@ -25,6 +25,11 @@ type navisFilter struct {
 	// via is "local" or "relay:<name>" (matched as a prefix when it ends in
 	// `:`); empty = all.
 	via string
+	// through is the tier boundary a row crossed (ADR 0075): a declared
+	// upstream relay's name, or a forwarding relay's PeerID. Matched as a
+	// substring, because a PeerID is long and an operator filters it by its
+	// head; empty = all.
+	through string
 	// name is a substring of the peer's name; empty = all.
 	name string
 	// text is free text matched against the name and endpoint.
@@ -34,7 +39,7 @@ type navisFilter struct {
 // active reports whether any axis is set — the condition for showing the
 // filter indicator.
 func (f navisFilter) active() bool {
-	return f.status != "" || f.kind != "" || f.via != "" || f.name != "" || f.text != ""
+	return f.status != "" || f.kind != "" || f.via != "" || f.through != "" || f.name != "" || f.text != ""
 }
 
 // clear resets every axis.
@@ -58,6 +63,9 @@ func (f navisFilter) matches(p PeerRow) bool {
 		} else if v != f.via {
 			return false
 		}
+	}
+	if f.through != "" && !strings.Contains(strings.ToLower(p.Through), f.through) {
+		return false
 	}
 	if f.name != "" && !strings.Contains(strings.ToLower(p.Name), f.name) {
 		return false
@@ -99,6 +107,9 @@ func (f navisFilter) describe() string {
 	if f.via != "" {
 		parts = append(parts, "via="+f.via)
 	}
+	if f.through != "" {
+		parts = append(parts, "through="+f.through)
+	}
 	if f.name != "" {
 		parts = append(parts, "name="+f.name)
 	}
@@ -109,7 +120,7 @@ func (f navisFilter) describe() string {
 }
 
 // parseNavisFilter reads the filter bar's text into a navis filter. Keys:
-// status, kind, via, name; bare words are free text. An unknown key or a bad
+// status, kind, via, through, name; bare words are free text. An unknown key or a bad
 // enum value returns an error message for the bar rather than silently
 // dropping a term.
 func parseNavisFilter(s string) (navisFilter, string) {
@@ -156,6 +167,11 @@ func parseNavisFilter(s string) (navisFilter, string) {
 			// `via: relay:home` splits on the first colon, so the value can
 			// carry its own colon (`relay:home`).
 			f.via = val
+		case "through", "tier":
+			if val == "" {
+				return f, "through needs a value (an upstream relay name, or a forwarding relay's PeerID)"
+			}
+			f.through = val
 		case "name", "peer":
 			f.name = val
 		default:

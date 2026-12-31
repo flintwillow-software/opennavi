@@ -98,12 +98,13 @@ a marker gutter, a flags gutter), so a reader who has learned one table has
 learned them all. Columns:
 
 ```
-  peer         kind    status   queue  memory  mem    via         endpoint
-▸ bastilli     navi    busy     2/3    41%     1.2k   local       10.0.0.51:8090
-  tutore       navi    down     —      —       —      local       10.0.0.52:8090
-  keeper       navi    idle     0/0    12%     380    local       keeper.tail:8090
-  alpha        navi    unreach  —      —       —      relay:home  alpha.tail:4001
-  home-relay   relay   idle     —      —       —      local       relay.flintwillow.software
+  peer        kind   status  queue memory mem  via                       endpoint
+▸ bastilli    navi   busy    2/3   41%    1.2k local                     10.0.0.51:8090
+  tutore      navi   down    —     —      —    local                     10.0.0.52:8090
+  keeper      navi   idle    0/0   12%    380  local                     keeper.tail:8090
+  alpha       navi   unreach —     —      —    relay:home                alpha.tail:4001
+  home-relay  relay  idle    —     —      —    local                     relay.flintwillow.software
+  team-relay  relay  idle    —     —      —    local through home-relay  relay.team:7300
 ```
 
 - **peer**, **status**, **queue**, **memory**, **mem**, **via**, **endpoint** —
@@ -116,6 +117,19 @@ learned them all. Columns:
   A discovered navi (`via: relay:<name>`) is dialed over the p2p portal binding
   (ADR 0072); it is drawn **unreachable** only when a real dial fails. Being
   listed is still not reachability (ADR 0042 decision 5).
+- **through** — the **tier boundary** a row crossed, drawn beside `via` (never
+  in place of it, so which relay the hub actually asked stays legible): the
+  declared upstream relay's name for a relay the operator reaches through
+  another one, or the forwarding relay's PeerID for a navi whose assertion
+  reached the answering relay by a forward (ADR 0075 decisions 3 and 4). It is
+  empty for a row that crossed no tier, and it has its own `/` filter axis
+  (`through: home-relay`), like `via:` a prefix match on a trailing `:`. The
+  multi-tier path widens the querier's relay set by a **declaration**, never by
+  an answer: the hub asks exactly the relays `peers.yaml` declares, and a relay
+  can neither add a relay to that set nor hand the hub a pointer to follow
+  (ADR 0075 decision 2). Scope composition across a tier is by **push-up** — the
+  downstream relay forwards what it holds to the upstream, which answers for its
+  own list plus what was pushed to it (ADR 0075 decision 7).
 - **Favourite** is a local pin: a star in the flags gutter, toggled with `f`
   and stored in the hub's own settings (not on the peer entry), not a column of
   its own — home renders exactly the starred rows, in the same order. A pin
@@ -331,6 +345,11 @@ peers:
       principal: user:operator
       key: ~/.config/navi/keys/operator.pem
       key_id: laptop-1
+  - name: team-relay
+    kind: relay                      # a relay the hub reaches THROUGH home-relay (ADR 0075)
+    url: /ip4/203.0.113.9/udp/7300/quic-v1/p2p/<team-relay-id>
+    via: home-relay                  # a DECLARED upstream relay entry, by NAME
+    scopes: [team/alpha]
 ```
 
 **Every entry is a configured peer, and the hub dials all of them** — a direct
@@ -352,6 +371,9 @@ relay kind.
 **A relay peer** is the discovery source (ADR 0042): the hub connects, and the
 relay answers a query for the `scopes` it declares with the **signed presence
 assertions** the navis themselves broadcast to it (ADR 0042 decisions 1-2). The
+relay validates access — who may query, and which scopes it lists — and the
+hub takes its answer as a **hint**, never as permission (ADR 0042 decisions 5,
+6 and 9): the navi's gateway still authorizes the attach.
 relay validates access — who may query, and which scopes it lists — and the
 hub takes its answer as a **hint**, never as permission (ADR 0042 decisions 5,
 6 and 9): the navi's gateway still authorizes the attach.
@@ -464,14 +486,24 @@ still works, because a direct `peers:` entry does not need an assertion.
 
 ## Deferred
 
-1. **A relay behind another relay** (multi-tier relays — ADR 0042 decision 7's
-   cross-relay path). The hub dials its configured peers directly for now. The
-   shape is left open so it can land later without redesign: relay entries are
-   peers, assertions carry multiaddresses, and queries are scope-based. Filed
-   as its own low-priority issue in the **P2P Core** milestone.
+1. **A chained transport hop** — a relay reached *through* another relay at the
+   TRANSPORT layer, rather than the discovery layer. Discovery chaining landed
+   (NAVI-754, ADR 0075): a declared chained relay entry, an upstream push, and
+   the `through:` provenance. What is still open is the circuit-v2 half a hop
+   needs — the upstream relay offering the service, and the downstream relay
+   holding a **reservation** at it. Nothing reserves today, so a chained entry
+   resolves and is asked, but the hop itself is the separate decision ADR 0075's
+   open questions name.
+2. **The upstream relay's own presence policy for a forwarded feed** — whether a
+   forwarded record should carry the forwarder's expiry policy rather than the
+   publisher's TTL. Today the TTL a forward declares is clamped to the relay's
+   own bounds, which is enough while the only forwarders are relays the operator
+   declared (ADR 0075 open questions).
 
 ## Related
 
+- [ADR 0075](../adr/0075-multi-tier-relays.md) — the multi-tier relay path this
+  design's navis tab and peers file now describe
 - [ADR 0058](../adr/0058-portal-shipped-from-the-sdk.md) — the hub and the
   portal commands this UX is for
 - [ADR 0049](../adr/0049-the-portal-tui-is-a-tabbed-client.md) — the tabbed

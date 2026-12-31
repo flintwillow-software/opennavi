@@ -49,6 +49,19 @@ type Peer struct {
 	URL string `yaml:"url"`
 	// Kind is "navi" (default) or "relay".
 	Kind string `yaml:"kind,omitempty"`
+	// Via names the DECLARED upstream relay entry to reach this relay THROUGH
+	// (ADR 0075 D3), for a relay that is only reachable behind another one.
+	// It is a peer NAME, never an address, so a hop is always through a relay
+	// the operator declared — the same DECLARED RELAYS ONLY rule the querier
+	// keeps (ADR 0042 decisions 2-3). Only a `kind: relay` entry may carry one
+	// (a navi is not hopped), and the chain is validated at load: the named
+	// entry must exist, be a relay, and form no cycle.
+	//
+	// It is deliberately NOT PeerState.Via, which is provenance ("local", or
+	// "relay:<name>" for a discovered navi): this one is a DECLARATION the
+	// operator wrote, and overloading the provenance field would make the two
+	// indistinguishable on a row that has both.
+	Via string `yaml:"via,omitempty"`
 	// Scopes names the namespaces to ask a relay about (ADR 0042 decision 6).
 	// `*` (or an omitted list) asks for everything the calling principal may
 	// see; on a navi entry scopes are declared namespaces (ValidateScope).
@@ -59,6 +72,10 @@ type Peer struct {
 
 // IsRelay reports whether the entry is a relay peer.
 func (p Peer) IsRelay() bool { return p.Kind == KindRelay }
+
+// IsChained reports whether the entry is a relay reached through another
+// declared relay (ADR 0075 D3).
+func (p Peer) IsChained() bool { return p.IsRelay() && p.Via != "" }
 
 // PeersFile is the peers.yaml document: one list, every entry a configured
 // peer the hub dials. The hub READS this file; it never rewrites it (settings'
@@ -116,6 +133,9 @@ func (f *PeersFile) Validate() error {
 		if err := p.Credential.validate(); err != nil {
 			return fmt.Errorf("peer %q: %w", p.Name, err)
 		}
+		if p.Via != "" && !p.IsRelay() {
+			return fmt.Errorf("peer %q: via is only for a relay entry (a navi is not reached through a relay hop)", p.Name)
+		}
 		for _, s := range p.Scopes {
 			if strings.TrimSpace(s) == Wildcard {
 				continue
@@ -125,7 +145,91 @@ func (f *PeersFile) Validate() error {
 			}
 		}
 	}
+	return f.validateChains()
+}
+
+// validateChains checks every `via:` declaration as a whole (ADR 0075 D3): the
+// named entry must exist and be a relay, and following the chain must not
+// cycle. It is a separate pass because it is a statement about the LIST, not
+// about one entry — and it is fail-closed at load, so an operator's typo is a
+// startup error naming the peer rather than a relay the hub silently never
+// asks.
+func (f *PeersFile) validateChains() error {
+	byName := make(map[string]Peer, len(f.Peers))
+	for _, p := range f.Peers {
+		byName[p.Name] = p
+	}
+	for _, p := range f.Peers {
+		if p.Via == "" {
+			continue
+		}
+		if p.Via == p.Name {
+			return fmt.Errorf("peer %q: via names itself", p.Name)
+		}
+		up, ok := byName[p.Via]
+		if !ok {
+			return fmt.Errorf("peer %q: via names %q, which is not a declared peer", p.Name, p.Via)
+		}
+		if !up.IsRelay() {
+			return fmt.Errorf("peer %q: via names %q, which is a %s entry, not a relay", p.Name, p.Via, up.Kind)
+		}
+		// Walk the chain from this entry; a repeat is a cycle.
+		seen := map[string]bool{p.Name: true}
+		for cur := p.Via; cur != ""; {
+			if seen[cur] {
+				return fmt.Errorf("peer %q: via chain cycles through %q", p.Name, cur)
+			}
+			seen[cur] = true
+			cur = byName[cur].Via
+		}
+	}
 	return nil
+}
+
+// RelayDialURL is the address the hub DIALS a relay entry at (ADR 0075 D3).
+// For a plain relay it is the entry's own url. For a CHAINED relay it is the
+// entry's url reached THROUGH the declared upstream: the upstream relay's
+// multiaddress, then `/p2p-circuit`, then the downstream relay's own
+// `/p2p/<id>` suffix. That is the standard circuit-v2 address form, and the
+// hub needs no new dial code for it — `peer.AddrInfoFromP2pAddr` splits the
+// LAST `/p2p` component, so the transport half is the upstream's address plus
+// the circuit hop and the ID is the downstream relay's.
+//
+// A chain that cannot be resolved (an unknown or non-relay `via`, or an url
+// with no `/p2p/<id>` suffix) falls back to the entry's own url: load
+// validation has already refused that declaration, so this is the shape a
+// PeersFile built by hand in a test may hold, and the honest answer there is
+// the address the operator wrote rather than a mangled one.
+func (f *PeersFile) RelayDialURL(p Peer) string {
+	if !p.IsChained() {
+		return p.URL
+	}
+	var up *Peer
+	for i := range f.Peers {
+		if f.Peers[i].Name == p.Via {
+			up = &f.Peers[i]
+			break
+		}
+	}
+	if up == nil || !up.IsRelay() {
+		return p.URL
+	}
+	target := p2pSuffix(p.URL)
+	if target == "" {
+		return p.URL
+	}
+	return strings.TrimRight(up.URL, "/") + "/p2p-circuit" + target
+}
+
+// p2pSuffix returns the trailing `/p2p/<id>` of a multiaddress, or "" when
+// there is none — the half of a downstream relay's address a circuit hop
+// needs.
+func p2pSuffix(addr string) string {
+	i := strings.LastIndex(addr, "/p2p/")
+	if i < 0 {
+		return ""
+	}
+	return addr[i:]
 }
 
 // normalise fills defaults a loaded entry may omit: kind defaults to navi, url
@@ -140,6 +244,7 @@ func (f *PeersFile) Validate() error {
 func (p *Peer) normalise() error {
 	p.Name = strings.TrimSpace(p.Name)
 	p.URL = strings.TrimSpace(p.URL)
+	p.Via = strings.TrimSpace(p.Via)
 	if p.Kind == "" {
 		p.Kind = KindNavi
 	}

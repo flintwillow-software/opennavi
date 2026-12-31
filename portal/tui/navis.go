@@ -19,6 +19,12 @@ type PeerRow struct {
 	Kind string
 	// Via is "local" for a configured peer, "relay:<name>" for a discovered one.
 	Via string
+	// Through is the tier boundary a row crossed: the DECLARED upstream relay
+	// name for a relay the operator reaches through another one (ADR 0075 D3),
+	// or the forwarding relay's PeerID for a discovered navi whose assertion
+	// reached the answering relay by a forward (ADR 0075 D4). Empty when the
+	// row crossed no tier. Provenance, like Via.
+	Through string
 	// Endpoint is the peer's url.
 	Endpoint string
 	// Status is the honest status word: busy / idle / degraded / down / unreachable.
@@ -186,11 +192,19 @@ func (m *tuiModel) bodyNavis(f frame) []string {
 				qCell = "—"
 			}
 		}
+		via := sanitizeLine(p.Via)
+		if p.Through != "" {
+			// The tier boundary is drawn BESIDE via, never in place of it: a
+			// row can be both discovered through a relay and forwarded by one
+			// (ADR 0075 D4), and collapsing the two would hide which relay the
+			// hub actually asked.
+			via += " through " + sanitizeLine(p.Through)
+		}
 		line := " " + mark + star + " " + fit(sanitizeLine(p.Name), kName) + " " +
 			fit(sanitizeLine(p.Kind), kKind) + " " + fit(statusWord(status), kSt) + " " +
 			fit(sanitizeLine(qCell), kQ) + " " + fit(sanitizeLine(memCell), kMem) + " " +
 			fit(sanitizeLine(notesCell), kNotes) + " " +
-			sanitizeLine(p.Via) + "  " + sanitizeLine(p.Endpoint)
+			via + "  " + sanitizeLine(p.Endpoint)
 		out = append(out, " "+truncate(line, f.innerWidth()-2, "…"))
 	}
 	return padBody(out, f.bodyHeight())

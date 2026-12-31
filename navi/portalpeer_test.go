@@ -446,3 +446,32 @@ func TestDeclaredRelayPeersIgnoresMalformedAddrs(t *testing.T) {
 		t.Fatalf("the well-formed relay is missing from %v", got)
 	}
 }
+
+// TestPortalPeerAcceptorOnAChainedPathNamesTheTerminatingRelay pins the
+// multi-tier rule the chained-relay work must NOT change (NAVI-754; ADR 0075
+// D6): on a path that crosses two tiers the transport identity a navi sees is
+// the relay that TERMINATES the hop — the one it reserved with — so declaring
+// the UPSTREAM tier is not enough, and declaring the terminating relay is. The
+// allowed set is a DECLARATION read from the navi's own composition and never
+// from discovery, so a relay a chained assertion was forwarded through can
+// never widen it.
+func TestPortalPeerAcceptorOnAChainedPathNamesTheTerminatingRelay(t *testing.T) {
+	upstream, terminating := peerIdentity(t, "relay-upstream"), peerIdentity(t, "relay-team")
+	termID, err := peer.Decode(terminating.PeerID())
+	if err != nil {
+		t.Fatalf("decode relay-team: %v", err)
+	}
+
+	// The navi declares the relay it RESERVES with (the terminating one).
+	declared := portalPeerAcceptor([]string{"/ip4/127.0.0.1/tcp/4001/p2p/" + terminating.PeerID()})
+	if err := declared(p2p.RequestContext{RemotePeer: termID, Relayed: true}); err != nil {
+		t.Errorf("the terminating relay should be allowed, got %v", err)
+	}
+
+	// Declaring only the UPSTREAM tier allows nothing: the upstream is not the
+	// peer that opens the stop stream, so it is never the identity seen here.
+	upstreamOnly := portalPeerAcceptor([]string{"/ip4/127.0.0.1/tcp/4001/p2p/" + upstream.PeerID()})
+	if err := upstreamOnly(p2p.RequestContext{RemotePeer: termID, Relayed: true}); err == nil {
+		t.Error("declaring the upstream tier must not allow a stream terminated by another relay")
+	}
+}
