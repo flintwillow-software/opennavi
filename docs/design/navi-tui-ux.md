@@ -382,10 +382,16 @@ still reach it directly.
 **The relay forwards; the navi authenticates.** The relay is a message
 forwarder between principals, never a trust authority: the navi validates the
 requester's identity on the p2p portal binding exactly as it does on the HTTP
-gateway, with the same credential the hub presents everywhere. A **navi must
-allow the relay as a peer** (declare and trust its principal) before the relay
+gateway — the same `portal.Authenticator` and the same compiled policy, with
+the same credential the hub presents everywhere. On a **direct** dial the navi
+additionally requires the credential's principal's PeerID to equal the peer it
+is talking to (a check HTTP cannot make); on a **relayed** dial the transport
+identity is the relay, so the credential alone names the client. A **navi must
+allow the relay as a peer** (declare it with `WithPeerRelays`) before the relay
 may forward streams for p2p clients — a relay it has not allowed cannot become
-one on its own.
+one on its own, and the refusal happens before the navi reads any credential. A
+navi that declares no relay runs its peer host with circuit relay disabled, so
+no relayed hop can even be attempted (ADR 0073).
 
 - **Navis broadcast, they do not write the hub's file.** A navi publishes its
   presence to the relay (on connect and when its policy changes, ADR 0042

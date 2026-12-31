@@ -534,6 +534,18 @@ func CanonicalStreamRequest(verb string, unixSeconds int64, frame []byte) []byte
 	return []byte(fmt.Sprintf("%s\n%d\n%x", verb, unixSeconds, digest))
 }
 
+// CanonicalStreamAuth is the exact message a signed AUTH preamble covers: the
+// verb "attach" and the client's timestamp. It is NOT a digest of the auth
+// frame, because the credential rides INSIDE that frame — a signature over the
+// bytes that contain it would be circular and could never verify (ADR 0073).
+// The shape is still CanonicalStreamRequest's; the payload a stream has to
+// bind beyond the credential itself is empty, so the digest is over nothing.
+// The protection is the same one an HTTP Authorization header has: replay is
+// bounded by the signature window, and a captured preamble is useless past it.
+func CanonicalStreamAuth(unixSeconds int64) []byte {
+	return CanonicalStreamRequest("attach", unixSeconds, nil)
+}
+
 // SignStream signs a stream frame's canonical message with key, so a client
 // presents the same Ed25519 proof shape the HTTP signer presents.
 func SignStream(ref principal.Ref, keyID string, key ed25519.PrivateKey, verb string, unixSeconds int64, frame []byte) portal.Credential {

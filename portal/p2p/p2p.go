@@ -66,6 +66,18 @@ const DefaultMaxFrame = 8 << 20 // 8 MiB
 // refreshed on every frame read or written.
 const DefaultIdleTimeout = 10 * time.Minute
 
+// DefaultTransport and DefaultChannel label how a p2p portal stream arrived
+// (ADR 0021 decision 9, ADR 0072 decision 8). They are the BINDING's own
+// labels — "libp2p" is distinct from the HTTP gateway's "http", so a policy
+// scoped to a transport can tell the two bindings apart — and they are
+// exported because the navi composes this binding's identity seam with them:
+// one label must name one path, and a second, drifting copy in the composition
+// root would be a second answer.
+const (
+	DefaultTransport = "libp2p"
+	DefaultChannel   = "api"
+)
+
 // RequestContext is the transport facts of an inbound stream: who the navi
 // sees at the other end and how the stream arrived. It is the seam stage 3
 // plugs the identity binding and the relay gate into (see Verifier).
@@ -81,6 +93,16 @@ type RequestContext struct {
 	// (RemoteMultiaddr contains /p2p-circuit).
 	Relayed bool
 }
+
+// Acceptor is the COARSE gate on an inbound stream: it is handed the
+// transport facts BEFORE the credential is read, and a refusal ends the
+// stream there (ADR 0072 decision 10). It exists so a peer the navi has not
+// allowed — a relay it never declared, whose transport identity the navi
+// would otherwise accept as the client's — is refused before the navi does
+// any credential work at all. A nil Acceptor accepts every stream, which is
+// the transport binding's own default: deciding who is allowed is the navi's
+// business, not the adapter's.
+type Acceptor func(rc RequestContext) error
 
 // Verifier resolves an inbound stream's credential and transport facts to an
 // authorized portal.Actor. It is the ONE place a p2p stream's identity is
@@ -120,6 +142,7 @@ func CredentialVerifier(core *gateway.Core, transport, channel string) Verifier 
 type Adapter struct {
 	h         host.Host
 	core      *gateway.Core
+	accept    Acceptor
 	verify    Verifier
 	transport string
 	channel   string
@@ -138,6 +161,17 @@ func WithVerifier(v Verifier) Option {
 	return func(a *Adapter) {
 		if v != nil {
 			a.verify = v
+		}
+	}
+}
+
+// WithAcceptor sets the coarse gate (see Acceptor): a refusal ends the stream
+// before the credential is read. A nil acceptor leaves the default in place
+// (accept, then decide on the credential).
+func WithAcceptor(a Acceptor) Option {
+	return func(ad *Adapter) {
+		if a != nil {
+			ad.accept = a
 		}
 	}
 }
@@ -187,8 +221,8 @@ func New(h host.Host, core *gateway.Core, opts ...Option) (*Adapter, error) {
 	a := &Adapter{
 		h:         h,
 		core:      core,
-		transport: "libp2p",
-		channel:   "api",
+		transport: DefaultTransport,
+		channel:   DefaultChannel,
 		maxFrame:  DefaultMaxFrame,
 		idle:      DefaultIdleTimeout,
 	}
@@ -275,6 +309,23 @@ func (a *Adapter) serve(s network.Stream) error {
 		RemoteMultiaddr: s.Conn().RemoteMultiaddr().String(),
 	}
 	rc.Relayed = isRelayed(rc.RemoteMultiaddr)
+
+	// 2a. The coarse gate (ADR 0072 decision 10): a stream from a peer the
+	// navi has not allowed is refused BEFORE its credential is read, so a
+	// relay the navi never declared cannot become a transparent conduit to
+	// its portal and cannot even make the navi do credential work. The
+	// version preamble has already been written, so the client reads the
+	// dialect it is being refused under rather than a bare reset.
+	if a.accept != nil {
+		if err := a.accept(rc); err != nil {
+			_ = writeFrame(ws, a.maxFrame, portal.Frame{
+				Kind:   portal.FrameResult,
+				Result: &portal.Result{Error: err.Error()},
+			})
+			return err
+		}
+	}
+
 	cred, err := a.readCredential(ws)
 	if err != nil {
 		return err
@@ -307,12 +358,14 @@ func (a *Adapter) serve(s network.Stream) error {
 // presented), so the verifier — not this binding — decides what that means
 // (fail closed).
 //
-// The credential's signature covers a canonical message bound to the frame
-// bytes: the stream has no method or path, so the verb is the auth preamble's
-// method name and the digest is over the auth frame — the stream form of the
-// HTTP binding's canonicalRequest (ADR 0072). A client signs each CALL's frame
-// the same way with the verb "call"; the auth preamble binds its own bytes so
-// a captured preamble cannot be replayed against a different one.
+// The credential's signature covers a canonical message (ADR 0072 decision 7):
+// the stream has no method or path, so the verb names what the frame is
+// ("attach") and the client's timestamp bounds replay exactly as it does over
+// HTTP. It is deliberately NOT a digest of the auth frame, because the
+// credential rides INSIDE that frame — a signature over the bytes that carry
+// it would be circular and could never verify (ADR 0073). A client signs each
+// CALL's frame over the frame's own bytes with the verb "call", which is
+// possible precisely because a call frame carries no credential.
 func (a *Adapter) readCredential(ws network.Stream) (portal.Credential, error) {
 	body, err := framing.Read(ws, a.maxFrame)
 	if err != nil {
@@ -331,7 +384,7 @@ func (a *Adapter) readCredential(ws network.Stream) (portal.Credential, error) {
 		return portal.Credential{}, nil
 	}
 	return gateway.CredentialFromBytes(f.Auth, func(signedAt int64) []byte {
-		return gateway.CanonicalStreamRequest("attach", signedAt, body)
+		return gateway.CanonicalStreamAuth(signedAt)
 	}, time.Now())
 }
 

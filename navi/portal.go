@@ -195,14 +195,19 @@ func (s *portalServer) Start(ctx context.Context, deps portal.Deps) error {
 	}
 
 	// The libp2p binding, when declared, serves the SAME core on the navi's
-	// own host. Its verifier is the stage-2 credential path (the same
-	// portal.Authenticator and the same attachment authorization as HTTP);
-	// stage 3 replaces it with a navi-side verifier that adds the PeerID
-	// cross-check and the declared-relay gate (portal/p2p.Verifier is the
-	// seam).
+	// own host. Its identity seam is the NAVI's (ADR 0072 decisions 9-10,
+	// ADR 0073): the fine gate is the HTTP gateway's own credential path
+	// (core.Attach — the same portal.Authenticator and the same attachment
+	// authorization) plus the PeerID cross-check a direct dial makes
+	// possible, and the coarse gate refuses a stream from a relay the navi
+	// did not declare before the credential is read.
 	var adapter *p2p.Adapter
 	if s.peer {
-		a, err := p2p.New(h, core, p2p.WithLogger(deps.Log))
+		a, err := p2p.New(h, core,
+			p2p.WithLogger(deps.Log),
+			p2p.WithVerifier(portalPeerVerifier(core, s.navi.trust)),
+			p2p.WithAcceptor(portalPeerAcceptor(s.navi.portalPeerRelaysFor())),
+		)
 		if err != nil {
 			_ = gw.Stop()
 			_ = control.Stop()
