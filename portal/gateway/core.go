@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/flintwillow-software/opennavi/object"
@@ -38,9 +39,23 @@ type Core struct {
 	control portal.Portal
 	objects object.Surface
 	obs     portal.Observer
-	sub     portal.Subscription
 	auth    portal.Authenticator
 	log     Logger
+
+	// mu guards sub. Close may run while a binding's serving goroutine is
+	// inside Notify or Flush (the p2p adapter stops the core from another
+	// goroutine), so every read and the one write go through the lock
+	// rather than racing on the field.
+	mu  sync.RWMutex
+	sub portal.Subscription
+}
+
+// subscription returns the current observation subscription, or nil when the
+// core has none (no observer wired, or Close has released it).
+func (c *Core) subscription() portal.Subscription {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.sub
 }
 
 // Logger is the minimal logging seam a Core reports a refusal through. It is
@@ -63,11 +78,18 @@ func NewCore(control portal.Portal, objects object.Surface, obs portal.Observer,
 }
 
 // Close releases the core's observation subscription. Safe to call more than
-// once.
+// once, and safe to call while another goroutine is inside Notify or Flush:
+// the subscription is taken under the lock and cleared before it is closed,
+// so a concurrent reader sees either the subscription or nil, never a torn
+// value. A reader that captured the subscription before the clear may still
+// use it — Subscription.Close leaves already-queued events readable.
 func (c *Core) Close() {
-	if c.sub != nil {
-		c.sub.Close()
-		c.sub = nil
+	c.mu.Lock()
+	sub := c.sub
+	c.sub = nil
+	c.mu.Unlock()
+	if sub != nil {
+		sub.Close()
 	}
 }
 
@@ -141,7 +163,7 @@ func (c *Core) SurfaceFor(actor portal.Actor) object.Surface {
 func (c *Core) HasObjects() bool { return c.objects != nil }
 
 // HasFeed reports whether an observation feed is bound.
-func (c *Core) HasFeed() bool { return c.sub != nil }
+func (c *Core) HasFeed() bool { return c.subscription() != nil }
 
 // ── stream frames ───────────────────────────────────────────────────────
 
@@ -397,8 +419,8 @@ func (c *Core) Flush(deltaCursor, obsCursor *int, emit func(portal.Frame) bool) 
 		}
 		*deltaCursor = next
 	}
-	if c.sub != nil && obsCursor != nil {
-		events, next, lost := c.sub.ReadAfter(*obsCursor)
+	if sub := c.subscription(); sub != nil && obsCursor != nil {
+		events, next, lost := sub.ReadAfter(*obsCursor)
 		if lost {
 			if !emit(portal.Frame{Kind: portal.FrameResult, Result: &portal.Result{Lost: true}}) {
 				return false
@@ -423,7 +445,7 @@ func (c *Core) Notify() (surface, observation <-chan struct{}) {
 	if n, ok := c.objects.(object.Notifier); ok {
 		surface = n.Notify()
 	}
-	if wk, ok := c.sub.(portal.Waker); ok {
+	if wk, ok := c.subscription().(portal.Waker); ok {
 		observation = wk.Notify()
 	}
 	return surface, observation
