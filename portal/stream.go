@@ -1,6 +1,7 @@
 package portal
 
 import (
+	"encoding/json"
 	"time"
 
 	"github.com/flintwillow-software/opennavi/object"
@@ -14,13 +15,27 @@ import (
 // the same contract to the same model.
 //
 // The first remote binding is SSE downstream plus POST upstream
-// (ADR 0019 decision 4). A socket binding is added only when a named
-// consumer needs low-latency upstream; the frames below are binding-neutral.
+// (ADR 0019 decision 4). A second remote binding is the libp2p stream
+// (ADR 0072): one bidirectional stream speaking the SAME frames, so the
+// binding a client reaches a navi by is a transport choice and never a
+// dialect choice.
+//
+// Two things differ between a header-carrying binding and a raw stream, and
+// both are forced rather than invented. First, the DIALECT has no out-of-band
+// channel on a stream, so the binding writes a PREAMBLE frame (FrameVersion)
+// before anything else and the client refuses a stream whose Version is not
+// StreamVersion, exactly as the HTTP client refuses a mismatched
+// X-Navi-Stream-Version header (ADR 0019 decision 9). Second, a stream
+// INTERLEAVES calls and pushes, so a Result must be matched to its Call: Call
+// carries an optional ID and Result echoes it as Re (both additive, so the
+// frame dialect is unchanged in meaning — ADR 0019 decision 9's bump rule).
 
 // StreamVersion identifies the frame dialect. A binding carries it out of
 // band (the gateway sets the X-Navi-Stream-Version response header) so a
 // client refuses a stream it does not understand rather than misreading it
-// (ADR 0019 decision 9). Bump it only for an incompatible frame change.
+// (ADR 0019 decision 9). A binding with no out-of-band channel carries it in
+// a FrameVersion preamble frame instead. Bump it only for an incompatible
+// frame change.
 const StreamVersion = 1
 
 // FrameKind discriminates a stream frame.
@@ -35,6 +50,19 @@ const (
 	FrameEvent FrameKind = "event"
 	// FrameDelta is a live object delta (object.Delta).
 	FrameDelta FrameKind = "delta"
+	// FrameAuth is the upstream preamble frame a header-less binding writes
+	// before any call: it carries the credential (CredentialJSON) so a navi can
+	// resolve the requester's identity on the stream exactly as it resolves it
+	// from the Authorization header on HTTP (ADR 0072). A binding that carries
+	// the credential out of band (the Authorization header) never sends it.
+	FrameAuth FrameKind = "auth"
+	// FrameVersion is the preamble frame a header-less binding writes first,
+	// carrying Version. It is the stream's stand-in for the
+	// X-Navi-Stream-Version header: a client reads it and refuses the stream
+	// when Version is not StreamVersion, before it reads any other frame. It
+	// carries no payload and no cursor, and the unchanged frame dialect
+	// follows it.
+	FrameVersion FrameKind = "version"
 )
 
 // Frame is one item on the portal stream. Exactly one of the payload fields
@@ -45,6 +73,12 @@ type Frame struct {
 	Result *Result       `json:"result,omitempty"`
 	Event  *Event        `json:"event,omitempty"`
 	Delta  *object.Delta `json:"delta,omitempty"`
+	// Auth is the credential wire form (gateway.CredentialJSON), carried by a
+	// FrameAuth preamble frame on a binding with no Authorization header.
+	Auth json.RawMessage `json:"auth,omitempty"`
+	// Version is the frame dialect, carried by a FrameVersion preamble frame
+	// on a binding with no out-of-band channel for it (a libp2p stream).
+	Version int `json:"version,omitempty"`
 	// Cursor is the server's delta cursor after this frame, so a reconnecting
 	// client resumes exactly where it stopped (ADR 0019 decision 6).
 	Cursor int `json:"cursor,omitempty"`
@@ -67,6 +101,15 @@ const (
 // data record so any binding (POST today, a socket frame later) can carry it.
 type Call struct {
 	Method string `json:"method"`
+
+	// Req correlates this call with its result on a binding that interleaves
+	// calls and pushes (a stream, where calls are not one-per-transaction as
+	// they are over HTTP). Empty on a binding that does not need it, and the
+	// server echoes it as Result.Re. It is named Req, not ID, because ID
+	// already addresses the OBJECT this call acts on; the correlation is a second,
+	// independent fact. Additive: a binding that ignores it behaves exactly as
+	// before (ADR 0072).
+	Req string `json:"req,omitempty"`
 
 	// Type/ID/Detail/Action address the object (List/Get/Detail/Act).
 	Type   string `json:"type,omitempty"`
@@ -94,6 +137,11 @@ type Call struct {
 // because a frame must survive a binding that cannot carry Go error values;
 // a caller that needs the sentinel matches on the message's prefix.
 type Result struct {
+	// Re echoes the Call.Req this result answers, so a client with several
+	// calls in flight on one stream can match each result to its call. Empty
+	// when the call carried no ID, and empty on a binding that does not
+	// interleave (HTTP, where a result IS the response to its POST).
+	Re string `json:"re,omitempty"`
 	// Types is the descriptor set (MethodTypes, or the opening snapshot).
 	Types []object.Type `json:"types,omitempty"`
 	// Type names the type an opening-snapshot page belongs to.

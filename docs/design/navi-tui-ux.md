@@ -113,8 +113,9 @@ learned them all. Columns:
   navis a relay answered with. **via** — `local` for a configured peer,
   `relay:<name>` for a discovered navi (verified against the trust store).
   Both are on the `/` filter grammar: `kind: relay`, `via: relay:home`.
-  A discovered navi (`via: relay:<name>`) is drawn **unreachable** until the
-  navi p2p portal binding lands: being listed is not reachability.
+  A discovered navi (`via: relay:<name>`) is dialed over the p2p portal binding
+  (ADR 0072); it is drawn **unreachable** only when a real dial fails. Being
+  listed is still not reachability (ADR 0042 decision 5).
 - **Favourite** is a local pin: a star in the flags gutter, toggled with `f`
   and stored in the hub's own settings (not on the peer entry), not a column of
   its own — home renders exactly the starred rows, in the same order. A pin
@@ -398,16 +399,17 @@ one on its own.
   inject a navi; an absent trust store means no discovery results, while a
   hand-listed navi peer still works.
 - **Verified navis join the peers table** marked `via: relay:<name>` and can be
-  pinned like a hand-listed peer — but a discovered navi is **listed, not yet
-  drivable**. The assertion carries multiaddresses, not a gateway URL, and the
-  navi's p2p portal binding (ADR 0042 decision 10) is unbuilt, so a discovered
-  row is drawn **unreachable** with a reason that says so rather than pretending
-  the navi can be opened. Being listed is not reachability (ADR 0042 decision
-  5). A discovered navi never overwrites a hand-listed peer of the same name:
-  the operator's declaration wins, because a discovery answer is a hint and a
-  hand-listed peer is a decision. A relay entry's `url` is a libp2p
-  multiaddress (the hub dials it as a peer, not over HTTP), so it is not
-  normalised to `http://` the way a navi entry is.
+  pinned like a hand-listed peer. A discovered navi's assertion carries
+  multiaddresses, and the navi's **p2p portal binding** (ADR 0072, ADR 0042
+  decision 10) is what the hub dials them with: the hub opens the unified portal
+  stream on `/navi/portal/1` over libp2p rather than needing a gateway URL. A
+  discovered row is drawn **unreachable** only when a real dial fails — a
+  failure names its reason rather than pretending the navi can be opened. Being
+  listed is still not reachability (ADR 0042 decision 5): a discovery answer is
+  a hint, and the hub dials it as a peer. A discovered navi never overwrites a
+  hand-listed peer of the same name: the operator's declaration wins. A relay
+  entry's `url` is a libp2p multiaddress (the hub dials it as a peer, not over
+  HTTP), so it is not normalised to `http://` the way a navi entry is.
 - **A discovered navi's credential** is the `peers:` entry's if one exists for
   that name, else the hub's `default_credential` (below) — the hub's own
   principal, which the fleet's navis trust (ADR 0021 decision 10). The navi
