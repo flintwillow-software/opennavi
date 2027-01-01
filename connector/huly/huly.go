@@ -274,8 +274,68 @@ func (c *Connector) SendTools() ([]tool.Tool, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The chat tools (NAVI-1030): list channels and DMs, read a channel's
+	// messages, post, reply in a thread, and react.
+	channelList, err := connector.SendTool(channelListDef(), c.live, func(ctx context.Context, cl *Client, args map[string]any) (string, error) {
+		return cl.channelList(ctx, args)
+	})
+	if err != nil {
+		return nil, err
+	}
+	channelRead, err := connector.SendTool(channelReadDef(), c.live, func(ctx context.Context, cl *Client, args map[string]any) (string, error) {
+		return cl.channelRead(ctx, args)
+	})
+	if err != nil {
+		return nil, err
+	}
+	chatPost, err := connector.SendTool(chatPostDef(), c.live, func(ctx context.Context, cl *Client, args map[string]any) (string, error) {
+		return cl.chatPost(ctx, args)
+	})
+	if err != nil {
+		return nil, err
+	}
+	chatReply, err := connector.SendTool(chatReplyDef(), c.live, func(ctx context.Context, cl *Client, args map[string]any) (string, error) {
+		return cl.chatReply(ctx, args)
+	})
+	if err != nil {
+		return nil, err
+	}
+	chatReact, err := connector.SendTool(chatReactDef(), c.live, func(ctx context.Context, cl *Client, args map[string]any) (string, error) {
+		return cl.chatReact(ctx, args)
+	})
+	if err != nil {
+		return nil, err
+	}
+	// The presence tools (NAVI-1030): who is online (user statuses) and who is
+	// in the virtual office.
+	presenceList, err := connector.SendTool(presenceListDef(), c.live, func(ctx context.Context, cl *Client, args map[string]any) (string, error) {
+		return cl.presenceList(ctx, args)
+	})
+	if err != nil {
+		return nil, err
+	}
+	presenceGet, err := connector.SendTool(presenceGetDef(), c.live, func(ctx context.Context, cl *Client, args map[string]any) (string, error) {
+		return cl.presenceGet(ctx, args)
+	})
+	if err != nil {
+		return nil, err
+	}
+	officeList, err := connector.SendTool(officeListDef(), c.live, func(ctx context.Context, cl *Client, args map[string]any) (string, error) {
+		return cl.officeList(ctx, args)
+	})
+	if err != nil {
+		return nil, err
+	}
+	officeParticipants, err := connector.SendTool(officeParticipantsDef(), c.live, func(ctx context.Context, cl *Client, args map[string]any) (string, error) {
+		return cl.officeParticipants(ctx, args)
+	})
+	if err != nil {
+		return nil, err
+	}
 	return []tool.Tool{list, comment, update, search, create, label, relation, description, descriptionSet,
-		milestoneList, milestoneGet, issueMilestone, issueMilestoneSet}, nil
+		milestoneList, milestoneGet, issueMilestone, issueMilestoneSet,
+		channelList, channelRead, chatPost, chatReply, chatReact,
+		presenceList, presenceGet, officeList, officeParticipants}, nil
 }
 
 // resolveRef resolves a credential REFERENCE (ADR 0008): an environment
