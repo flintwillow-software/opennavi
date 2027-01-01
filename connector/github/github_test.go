@@ -58,8 +58,8 @@ func startedConnector(t *testing.T, srv *httptest.Server, cfg Config) (*Connecto
 	if err != nil {
 		t.Fatalf("SendTools: %v", err)
 	}
-	if len(tools) != 1 {
-		t.Fatalf("SendTools = %d tools, want 1", len(tools))
+	if len(tools) != 6 {
+		t.Fatalf("SendTools = %d tools, want 6 (comment + 5 read tools)", len(tools))
 	}
 	return c, tools[0]
 }
