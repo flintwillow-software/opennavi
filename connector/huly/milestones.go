@@ -2,7 +2,6 @@ package huly
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -113,7 +112,7 @@ func issueMilestoneDef() tool.Def {
 	return tool.Def{
 		Name: ToolIssueMilestone,
 		Description: "Reads the milestone an issue is in: the milestone's id, label, status and " +
-			"target date, or null when the issue has no milestone. Read-only.",
+			"target date, or null when the issue has no milestone. Read-only; the credential is never an argument.",
 		InputSchema:   parseSchema(issueMilestoneSchema),
 		OutputFormat:  "json",
 		Access:        tool.AccessReadOnly,
@@ -229,15 +228,15 @@ func (c *Client) milestoneList(ctx context.Context, args map[string]any) (string
 	if err != nil {
 		return "", err
 	}
-	blob, err := json.Marshal(map[string]any{"milestones": milestoneRows(ms), "project": project})
-	if err != nil {
-		return "", fmt.Errorf("huly: encode milestone list: %w", err)
-	}
-	return string(blob), nil
+	return encodeResult(map[string]any{"milestones": milestoneRows(ms), "project": project})
 }
 
-// findMilestone resolves a milestone by id or label.
-func (c *Client) findMilestone(ctx context.Context, ref, project string) (map[string]any, error) {
+// findMilestone resolves a milestone by id or label, scoped to `space` (a
+// project's _id) when non-empty. A milestone is a per-project document: the
+// scope is what keeps a label lookup from resolving to another project's
+// milestone in a multi-project workspace (write it onto an issue and the issue
+// references a milestone of a different project).
+func (c *Client) findMilestone(ctx context.Context, ref, space string) (map[string]any, error) {
 	ref = strings.TrimSpace(ref)
 	if ref == "" {
 		return nil, fmt.Errorf("huly: milestone is required")
@@ -248,16 +247,18 @@ func (c *Client) findMilestone(ctx context.Context, ref, project string) (map[st
 		return nil, err
 	}
 	if len(ms) > 0 {
+		if space != "" && stringField(ms[0], "space") != space {
+			// An id naming another project's milestone is not a match for this
+			// scope — fall through to the label lookup rather than silently
+			// writing a cross-project reference.
+			return nil, fmt.Errorf("huly: milestone %q is not in this project", ref)
+		}
 		return ms[0], nil
 	}
-	// Then by label.
+	// Then by label, scoped to the project when known.
 	query := map[string]any{"label": ref}
-	if strings.TrimSpace(project) != "" {
-		proj, err := c.findProject(ctx, project)
-		if err != nil {
-			return nil, err
-		}
-		query["space"] = stringField(proj, "_id")
+	if space != "" {
+		query["space"] = space
 	}
 	ms, err = c.findAll(ctx, classMilestone, query, map[string]any{"limit": 1})
 	if err != nil {
@@ -271,7 +272,15 @@ func (c *Client) findMilestone(ctx context.Context, ref, project string) (map[st
 
 // milestoneGet reads one milestone by id or label.
 func (c *Client) milestoneGet(ctx context.Context, args map[string]any) (string, error) {
-	m, err := c.findMilestone(ctx, stringArg(args, "milestone"), stringArg(args, "project"))
+	space := ""
+	if p := strings.TrimSpace(stringArg(args, "project")); p != "" {
+		proj, err := c.findProject(ctx, p)
+		if err != nil {
+			return "", err
+		}
+		space = stringField(proj, "_id")
+	}
+	m, err := c.findMilestone(ctx, stringArg(args, "milestone"), space)
 	if err != nil {
 		return "", err
 	}
@@ -280,11 +289,7 @@ func (c *Client) milestoneGet(ctx context.Context, args map[string]any) (string,
 	if desc := stringField(m, "description"); desc != "" {
 		row["description"] = desc
 	}
-	blob, err := json.Marshal(row)
-	if err != nil {
-		return "", fmt.Errorf("huly: encode milestone: %w", err)
-	}
-	return string(blob), nil
+	return encodeResult(row)
 }
 
 // issueMilestone reads the milestone an issue is in.
@@ -300,17 +305,13 @@ func (c *Client) issueMilestone(ctx context.Context, args map[string]any) (strin
 	mid := stringField(issue, "milestone")
 	out := map[string]any{"issue": stringField(issue, "identifier"), "milestone": nil}
 	if mid != "" {
-		m, err := c.findMilestone(ctx, mid, "")
+		m, err := c.findMilestone(ctx, mid, stringField(issue, "space"))
 		if err != nil {
 			return "", err
 		}
 		out["milestone"] = milestoneRows([]map[string]any{m})[0]
 	}
-	blob, err := json.Marshal(out)
-	if err != nil {
-		return "", fmt.Errorf("huly: encode issue milestone: %w", err)
-	}
-	return string(blob), nil
+	return encodeResult(out)
 }
 
 // issueMilestoneSet sets or clears an issue's milestone (a TxUpdateDoc of the
@@ -329,7 +330,10 @@ func (c *Client) issueMilestoneSet(ctx context.Context, args map[string]any) (st
 	var label string
 	if raw, ok := args["milestone"]; ok && raw != nil {
 		if s := strings.TrimSpace(asString(raw)); s != "" {
-			m, err := c.findMilestone(ctx, s, "")
+			// Scope the milestone lookup to the issue's own project: a label is
+			// not unique across projects, and a cross-project milestone on the
+			// issue is the integrity bug this guards.
+			m, err := c.findMilestone(ctx, s, stringField(issue, "space"))
 			if err != nil {
 				return "", err
 			}
@@ -362,12 +366,8 @@ func (c *Client) issueMilestoneSet(ctx context.Context, args map[string]any) (st
 	if err := c.tx(ctx, transaction); err != nil {
 		return "", err
 	}
-	out, err := json.Marshal(map[string]any{
+	return encodeResult(map[string]any{
 		"ok": true, "issue": stringField(issue, "identifier"),
 		"milestone": set, "label": label, "cleared": set == nil,
 	})
-	if err != nil {
-		return "", fmt.Errorf("huly: encode milestone update: %w", err)
-	}
-	return string(out), nil
 }

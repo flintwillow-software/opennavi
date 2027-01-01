@@ -115,8 +115,8 @@ func newFakeHuly(t *testing.T) *fakeHuly {
 			{"_id": "tracker:category:Other", "targetClass": classIssue, "default": true, "label": "Other"},
 		},
 		milestones: []map[string]any{
-			{"_id": "ms-loop", "label": "Worker Loop", "status": 1, "targetDate": int64(1798761600000), "space": "space-1"},
-			{"_id": "ms-core", "label": "SDK Core", "status": 0, "targetDate": int64(1799539200000), "space": "space-1"},
+			{"_id": "ms-loop", "label": "Worker Loop", "status": 1, "targetDate": int64(1798761600000), "space": "space-1", "modifiedOn": int64(2000)},
+			{"_id": "ms-core", "label": "SDK Core", "status": 0, "targetDate": int64(1799539200000), "space": "space-1", "modifiedOn": int64(1000)},
 		},
 		collabRefs: map[string]string{},
 		collabDocs: map[string]string{},

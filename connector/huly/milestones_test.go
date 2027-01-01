@@ -148,13 +148,26 @@ func TestIssueMilestoneSetAndClear(t *testing.T) {
 		t.Errorf("operations = %v, want milestone=ms-loop", found["operations"])
 	}
 
-	// Clear it: an empty milestone writes null.
+	// Clear it: an empty milestone writes null — and the tx must carry it
+	// (a handler that returned cleared:true without posting a tx would pass a
+	// result-only assertion).
+	txsBefore := len(txsOf(f))
 	out, err = callMilestone(t, c, ToolIssueMilestoneSet, map[string]any{"issue": "NAVI-408", "milestone": ""})
 	if err != nil {
 		t.Fatalf("issue_milestone_set (clear): %v", err)
 	}
 	if out["cleared"] != true || out["milestone"] != nil {
 		t.Errorf("clear result = %v, want cleared true, milestone nil", out)
+	}
+	txsAfter := txsOf(f)
+	if len(txsAfter) <= txsBefore {
+		t.Fatal("clear posted no TxUpdateDoc")
+	}
+	clearTx := txsAfter[len(txsAfter)-1]
+	ops, _ = clearTx["operations"].(map[string]any)
+	val, present := ops["milestone"]
+	if !present || val != nil {
+		t.Errorf("clear operations = %v, want milestone present and nil", clearTx["operations"])
 	}
 
 	// An unknown milestone is refused before any tx.
@@ -164,9 +177,38 @@ func TestIssueMilestoneSetAndClear(t *testing.T) {
 	}
 }
 
+// TestMilestoneLabelIsScopedToTheIssuesProject pins the NAVI-1030 review
+// finding: a milestone label is not unique across projects, and a set on an
+// issue in one project must resolve that project's milestone — never another
+// project's same-labelled one.
+func TestMilestoneLabelIsScopedToTheIssuesProject(t *testing.T) {
+	f := newFakeHuly(t)
+	// A second milestone with the SAME label in another project (space-2).
+	f.mu.Lock()
+	f.milestones = append(f.milestones, map[string]any{
+		"_id": "ms-other", "label": "Worker Loop", "status": 0, "space": "space-2", "modifiedOn": int64(3000),
+	})
+	f.mu.Unlock()
+	c, _ := connectFake(t, f, map[string]string{"HULY_TOKEN": "account-token"})
+
+	// NAVI-408 lives in space-1; the label must resolve space-1's ms-loop.
+	out, err := callMilestone(t, c, ToolIssueMilestoneSet, map[string]any{"issue": "NAVI-408", "milestone": "Worker Loop"})
+	if err != nil {
+		t.Fatalf("issue_milestone_set: %v", err)
+	}
+	if out["milestone"] != "ms-loop" {
+		t.Fatalf("milestone = %v, want ms-loop (the issue's own project), not another project's", out["milestone"])
+	}
+
+	// And an id naming another project's milestone is refused.
+	if _, err := callMilestone(t, c, ToolIssueMilestoneSet, map[string]any{"issue": "NAVI-408", "milestone": "ms-other"}); err == nil {
+		t.Fatal("a milestone from another project must be refused")
+	}
+}
+
 // TestMilestoneToolsAreRegisteredAndTyped pins each descriptor: the huly
 // namespace, the access level (reads read-only, the set execute), and the
-// schema.
+// schema (a real parse with the required field present).
 func TestMilestoneToolsAreRegisteredAndTyped(t *testing.T) {
 	c := New(Config{URL: "http://127.0.0.1:1", Workspace: "w", Credential: "HULY_TOKEN"})
 	tools, err := c.SendTools()
@@ -191,6 +233,25 @@ func TestMilestoneToolsAreRegisteredAndTyped(t *testing.T) {
 		}
 		if tl.Def.Access != lvl {
 			t.Errorf("%s access = %v, want %v", tl.Def.Name, tl.Def.Access, lvl)
+		}
+		if len(tl.Def.InputSchema.Raw()) == 0 {
+			t.Errorf("%s has no input schema", tl.Def.Name)
+		}
+	}
+	// The required field each tool's schema must carry.
+	req := map[string]string{
+		ToolMilestoneList:     "project",
+		ToolMilestoneGet:      "milestone",
+		ToolIssueMilestone:    "issue",
+		ToolIssueMilestoneSet: "issue",
+	}
+	for _, tl := range tools {
+		want, ok := req[tl.Def.Name]
+		if !ok {
+			continue
+		}
+		if !strings.Contains(string(tl.Def.InputSchema.Raw()), `"`+want+`"`) {
+			t.Errorf("%s schema does not name %q", tl.Def.Name, want)
 		}
 	}
 	if seen != len(want) {
