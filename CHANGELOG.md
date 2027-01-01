@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0] - 2027-01-01
+
 ### Tests
 - **The priority-reserved lane and its inclusive eligibility band are pinned (NAVI-724)** — with `MaxConcurrent 2` + `PrioritySlots 1` + `ForegroundSlots 0` a p1 arrival claims a free slot while a p3 runs and the running p3 is NOT parked (`PreemptedBy` stays empty); the eligibility band is inclusive, so a p3 thought CAN claim a Reserved slot and a p4 thought CANNOT. No behaviour change: the machinery already existed (`reservedSlotBand`, Reserved slots, `findSlotFor`) and NAVI-706's acceptance named the property without a test pinning it. — `Semver: patch`
 
