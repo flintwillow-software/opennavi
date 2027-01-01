@@ -322,16 +322,30 @@ func (c *Client) channelRead(ctx context.Context, args map[string]any) (string, 
 	if after := strings.TrimSpace(stringArg(args, "after")); after != "" {
 		at, err := time.Parse(time.RFC3339, after)
 		if err != nil {
-			return "", fmt.Errorf("huly: after must be RFC3339: %v", err)
+			return "", fmt.Errorf("huly: after must be RFC3339: %w", err)
 		}
 		query["createdOn"] = map[string]any{"$gt": at.UnixMilli()}
 	}
+	// The read is the MOST RECENT `limit` messages (or the most recent after
+	// `after`), returned oldest-first so the conversation reads forward: sorting
+	// ascending and limiting would return the first N messages ever written on a
+	// busy channel — never the current conversation.
+	sortDir := -1
+	if _, bounded := query["createdOn"]; bounded {
+		sortDir = 1
+	}
 	msgs, err := c.findAll(ctx, class, query, map[string]any{
 		"limit": limit,
-		"sort":  map[string]any{"createdOn": 1},
+		"sort":  map[string]any{"createdOn": sortDir},
 	})
 	if err != nil {
 		return "", err
+	}
+	if sortDir < 0 {
+		// reverse into oldest-first order
+		for i, j := 0, len(msgs)-1; i < j; i, j = i+1, j-1 {
+			msgs[i], msgs[j] = msgs[j], msgs[i]
+		}
 	}
 
 	// Authors are social ids; resolve each to a Person and then to a name.
@@ -437,26 +451,26 @@ func (c *Client) chatReply(ctx context.Context, args map[string]any) (string, er
 			}
 		}
 	}
-	chID := stringField(root, "space")
-	if chID == "" {
-		chID = stringField(root, "attachedTo")
+	// The parent must live in a CHAT CHANNEL. findMessage reads the ChatMessage
+	// class, which an issue comment also is, and a reply attached to an issue
+	// comment would write a ThreadMessage into that comment's replies with the
+	// PROJECT space as its object — so the parent's space is resolved to a
+	// channel/DM and a parent that has none is refused.
+	ch, direct, err := c.findChannel(ctx, stringField(root, "space"))
+	if err != nil {
+		return "", fmt.Errorf("huly: message %q is not in a chat channel: %w", msgRef, err)
 	}
+	chID := stringField(ch, "_id")
 	if ref := strings.TrimSpace(stringArg(args, "channel")); ref != "" {
-		ch, _, err := c.findChannel(ctx, ref)
+		named, _, err := c.findChannel(ctx, ref)
 		if err != nil {
 			return "", err
 		}
-		if stringField(ch, "_id") != chID {
+		if stringField(named, "_id") != chID {
 			return "", fmt.Errorf("huly: message %q is not in the channel %q", msgRef, ref)
 		}
 	}
-	// Name the channel in the result when it can be read, so the caller sees the
-	// same label channel_read and channel_list use rather than a raw id.
-	label := chID
-	if ch, _, err := c.findChannel(ctx, chID); err == nil {
-		label = channelLabel(ch)
-	}
-	return c.postThreadReply(ctx, chID, label, root, body)
+	return c.postThreadReply(ctx, chID, channelLabel(ch), direct, root, body)
 }
 
 // postMessage creates one chat message in a channel/DM's `messages` collection.
@@ -492,7 +506,7 @@ func (c *Client) postMessage(ctx context.Context, ch map[string]any, direct bool
 // postThreadReply creates a ThreadMessage attached to the parent message in
 // its channel's `replies` collection. The reply carries the channel's
 // `objectId`/`objectClass` attributes, the shape Huly's own client writes.
-func (c *Client) postThreadReply(ctx context.Context, channelID, channelLabel string, parent map[string]any, body string) (string, error) {
+func (c *Client) postThreadReply(ctx context.Context, channelID, channelLabel string, direct bool, parent map[string]any, body string) (string, error) {
 	s, err := c.session(ctx)
 	if err != nil {
 		return "", err
@@ -512,7 +526,7 @@ func (c *Client) postThreadReply(ctx context.Context, channelID, channelLabel st
 			"message":     markup(body),
 			"attachments": 0,
 			"objectId":    channelID,
-			"objectClass": classChannel,
+			"objectClass": channelClass(direct),
 		},
 		"collection":      collectionReplies,
 		"attachedTo":      stringField(parent, "_id"),
@@ -544,6 +558,14 @@ func (c *Client) chatReact(ctx context.Context, args map[string]any) (string, er
 	msg, err := c.findMessage(ctx, msgRef)
 	if err != nil {
 		return "", err
+	}
+	// A reaction can only attach to a CHAT message: findMessage reads the
+	// ChatMessage class, which an issue comment also is, and a chat reaction
+	// attached to an issue comment would write an activity:class:Reaction into
+	// the comment's reactions collection with the project space. The parent's
+	// space must resolve to a channel/DM.
+	if _, _, err := c.findChannel(ctx, stringField(msg, "space")); err != nil {
+		return "", fmt.Errorf("huly: message %q is not in a chat channel: %w", msgRef, err)
 	}
 	s, err := c.session(ctx)
 	if err != nil {
@@ -670,7 +692,9 @@ func (c *Client) findChannel(ctx context.Context, ref string) (map[string]any, b
 }
 
 // findMessage resolves a chat message (a channel message or a thread reply) by
-// id.
+// id. Both classes are queried: a live Huly's find-all on ChatMessage returns
+// the ThreadMessage subclass too, but relying on that only for some instances
+// would make a reply unfindable on one that does not.
 func (c *Client) findMessage(ctx context.Context, ref string) (map[string]any, error) {
 	ref = strings.TrimSpace(ref)
 	if ref == "" {
@@ -763,10 +787,10 @@ func (c *Client) personNamesByAccount(ctx context.Context, accountUUIDs []string
 	return names, nil
 }
 
-// personIDsForSocial resolves a set of social ids to their Person ids in one
-// pass, returning socialID → personID. A social id with no Person maps to ""
-// (the author is unknown), which the caller renders as an empty name rather
-// than failing.
+// personIDsForSocial resolves a set of social ids to their Person ids into one
+// map (one lookup per uncached author), returning socialID → personID. A social
+// id with no Person maps to "" (the author is unknown), which the caller
+// renders as an empty name rather than failing.
 func (c *Client) personIDsForSocial(ctx context.Context, socialIDs []string) (map[string]string, error) {
 	out := make(map[string]string, len(socialIDs))
 	for _, id := range socialIDs {

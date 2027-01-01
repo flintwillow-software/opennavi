@@ -243,19 +243,84 @@ func TestChatReplyCreatesThreadMessage(t *testing.T) {
 	if tx["objectSpace"] != "chunter:space:General" {
 		t.Errorf("objectSpace = %v, want the channel id", tx["objectSpace"])
 	}
+	if tx["attachedToClass"] != classChatMessage {
+		t.Errorf("attachedToClass = %v, want %s (the parent is a message)", tx["attachedToClass"], classChatMessage)
+	}
 	attrs, _ := tx["attributes"].(map[string]any)
 	if attrs["objectClass"] != classChannel || attrs["objectId"] != "chunter:space:General" {
 		t.Errorf("reply attributes = %v, want the channel as objectId/objectClass", attrs)
 	}
+}
 
-	// A thread read returns the reply, not the parent.
-	thread, err := callChat(t, c, ToolChannelRead, map[string]any{"channel": "general", "thread": "msg-1"})
-	if err != nil {
-		t.Fatalf("channel_read thread: %v", err)
+// TestChatReplyInDMWritesDirectMessageClass pins the DM reply: the reply's
+// objectClass must be the DirectMessage class, not hardcoded Channel.
+func TestChatReplyInDMWritesDirectMessageClass(t *testing.T) {
+	f := newFakeHuly(t)
+	seedChat(f)
+	// A DM message: its space is the DirectMessage id.
+	f.chatMessages = append(f.chatMessages, map[string]any{
+		"_id": "dm-msg-1", "_class": classChatMessage, "space": "dm-1",
+		"attachedTo": "dm-1", "attachedToClass": classDirectMessage,
+		"collection": collectionMessages, "createdBy": "social-alice", "modifiedBy": "social-alice",
+		"message":   `{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"hi"}]}]}`,
+		"createdOn": int64(3000),
+	})
+	c, _ := connectFake(t, f, map[string]string{"HULY_TOKEN": "account-token"})
+
+	if _, err := callChat(t, c, ToolChatReply, map[string]any{"message": "dm-msg-1", "body": "reply in dm"}); err != nil {
+		t.Fatalf("chat_reply in DM: %v", err)
 	}
-	replies, _ := thread["messages"].([]any)
-	if len(replies) != 1 || replies[0].(map[string]any)["text"] != "a reply" {
-		t.Errorf("thread replies = %v, want the one reply", thread["messages"])
+	attrs, _ := lastCreateTx(t, f)["attributes"].(map[string]any)
+	if attrs["objectClass"] != classDirectMessage {
+		t.Errorf("DM reply objectClass = %v, want %s", attrs["objectClass"], classDirectMessage)
+	}
+}
+
+// TestChatReplyRefusesAnIssueComment pins the scope guard (the blocker a review
+// of this change caught): findMessage reads the ChatMessage class, which an
+// issue comment ALSO is, so a reply naming an issue comment must be refused
+// rather than writing a ThreadMessage into the comment's replies with the
+// project space as its object.
+func TestChatReplyRefusesAnIssueComment(t *testing.T) {
+	f := newFakeHuly(t)
+	seedChat(f)
+	f.comments = append(f.comments, map[string]any{
+		"_id": "issue-cm-1", "_class": classChatMessage, "space": "space-1",
+		"attachedTo": "6acd168268c57585aac3fa3f", "attachedToClass": classIssue,
+		"collection": "comments", "createdBy": "social-9", "modifiedBy": "social-9",
+		"message":   `{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"a comment"}]}]}`,
+		"createdOn": int64(3000),
+	})
+	c, _ := connectFake(t, f, map[string]string{"HULY_TOKEN": "account-token"})
+
+	if _, err := callChat(t, c, ToolChatReply, map[string]any{"message": "issue-cm-1", "body": "nope"}); err == nil {
+		t.Fatal("chat_reply to an issue comment succeeded, want a refusal")
+	}
+	// And no transaction was posted.
+	f.mu.Lock()
+	txs := len(f.txs)
+	f.mu.Unlock()
+	if txs != 0 {
+		t.Errorf("refused reply still posted %d transactions", txs)
+	}
+}
+
+// TestChatReactRefusesAnIssueComment pins the same scope guard on the reaction
+// path: a reaction must not land on an issue comment.
+func TestChatReactRefusesAnIssueComment(t *testing.T) {
+	f := newFakeHuly(t)
+	seedChat(f)
+	f.comments = append(f.comments, map[string]any{
+		"_id": "issue-cm-2", "_class": classChatMessage, "space": "space-1",
+		"attachedTo": "6acd168268c57585aac3fa3f", "attachedToClass": classIssue,
+		"collection": "comments", "createdBy": "social-9", "modifiedBy": "social-9",
+		"message":   `{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"a comment"}]}]}`,
+		"createdOn": int64(3000),
+	})
+	c, _ := connectFake(t, f, map[string]string{"HULY_TOKEN": "account-token"})
+
+	if _, err := callChat(t, c, ToolChatReact, map[string]any{"message": "issue-cm-2", "emoji": "eyes"}); err == nil {
+		t.Fatal("chat_react on an issue comment succeeded, want a refusal")
 	}
 }
 
@@ -277,9 +342,10 @@ func TestChatReplyRejectsCrossChannel(t *testing.T) {
 	}
 }
 
-// TestChatReactAddsGreysAndRemoves pins the reaction write: add is a Reaction
-// in the message's reactions collection, a repeat add is a no-op, and remove is
-// a TxRemoveDoc of the account's own reaction.
+// TestChatReactAddsAndRemoves pins the reaction write end to end: add is a
+// Reaction in the message's reactions collection, a repeat add is a no-op with
+// no new transaction, a remove of the account's own reaction is a TxRemoveDoc,
+// and a remove of one it never gave is a no-op rather than an error.
 func TestChatReactAddsAndRemoves(t *testing.T) {
 	f := newFakeHuly(t)
 	seedChat(f)
@@ -293,6 +359,7 @@ func TestChatReactAddsAndRemoves(t *testing.T) {
 	if out["added"] != true {
 		t.Errorf("added = %v, want true", out["added"])
 	}
+	reactionID, _ := out["id"].(string)
 	tx := lastCreateTx(t, f)
 	if tx["objectClass"] != classReaction {
 		t.Errorf("objectClass = %v, want %s", tx["objectClass"], classReaction)
@@ -302,6 +369,54 @@ func TestChatReactAddsAndRemoves(t *testing.T) {
 	}
 	if tx["attachedToClass"] != classActivityMessage {
 		t.Errorf("attachedToClass = %v, want %s", tx["attachedToClass"], classActivityMessage)
+	}
+
+	// The add is recorded on the fake so the next read sees the account's own
+	// reaction (a real Huly creates the document).
+	f.mu.Lock()
+	f.reactions = append(f.reactions, map[string]any{
+		"_id": reactionID, "_class": classReaction, "attachedTo": "msg-1", "emoji": "eyes",
+		"createBy": "6aa2a3038376b1c099c0403d", "createdBy": "social-1", "space": "chunter:space:General",
+	})
+	before := len(f.txs)
+	f.mu.Unlock()
+
+	// A repeat add is a no-op: no new transaction, added:false.
+	again, err := callChat(t, c, ToolChatReact, map[string]any{"message": "msg-1", "emoji": "eyes"})
+	if err != nil {
+		t.Fatalf("chat_react repeat add: %v", err)
+	}
+	if again["added"] != false {
+		t.Errorf("repeat add added = %v, want false", again["added"])
+	}
+	f.mu.Lock()
+	if len(f.txs) != before {
+		t.Errorf("repeat add posted %d transactions, want 0", len(f.txs)-before)
+	}
+	f.mu.Unlock()
+
+	// Removing the account's own reaction is a TxRemoveDoc of that reaction.
+	removed, err := callChat(t, c, ToolChatReact, map[string]any{"message": "msg-1", "emoji": "eyes", "remove": true})
+	if err != nil {
+		t.Fatalf("chat_react remove: %v", err)
+	}
+	if removed["removed"] != true {
+		t.Errorf("removed = %v, want true", removed["removed"])
+	}
+	f.mu.Lock()
+	var removeTx map[string]any
+	for i := len(f.txs) - 1; i >= 0; i-- {
+		if f.txs[i]["_class"] == classTxRemoveDoc {
+			removeTx = f.txs[i]
+			break
+		}
+	}
+	f.mu.Unlock()
+	if removeTx == nil {
+		t.Fatal("remove posted no TxRemoveDoc")
+	}
+	if removeTx["objectId"] != reactionID || removeTx["objectClass"] != classReaction {
+		t.Errorf("remove tx = %v, want objectId %s class %s", removeTx, reactionID, classReaction)
 	}
 
 	// Removing a reaction the account does not have is a no-op, not an error.
@@ -381,37 +496,32 @@ func TestOfficeListAndParticipants(t *testing.T) {
 	if len(floors) != 1 || floors[0].(map[string]any)["name"] != "Main" {
 		t.Errorf("floors = %v, want the Main floor", out["floors"])
 	}
+	// The seed has ONE Room (War Room) and ONE Office (room-2, owned by Alice)
+	// that is NOT in the Room class result: the office must be appended to the
+	// room list and carry its resolved owner, so a personal office is never
+	// omitted and its owner is named.
 	rooms, _ := out["rooms"].([]any)
-	if len(rooms) != 1 {
-		t.Fatalf("rooms = %d, want 1", len(rooms))
+	if len(rooms) != 2 {
+		t.Fatalf("rooms = %d, want 2 (the room + the personal office): %v", len(rooms), out["rooms"])
 	}
-	room := rooms[0].(map[string]any)
-	if room["name"] != "War Room" {
-		t.Errorf("room name = %v, want War Room", room["name"])
-	}
-	if _, ok := room["position"]; !ok {
-		t.Errorf("room = %v, want a position", room)
-	}
-
-	// The personal office's owner is resolved: the office doc (a separate class)
-	// carries `person`, indexed by id. Seed a room row with the office's id so
-	// the owner lookup is exercised.
-	f.rooms = append(f.rooms, map[string]any{
-		"_id": "room-2", "_class": classOfficeRoom, "name": "", "floor": "love:ids:MainFloor",
-		"type": 1, "access": 1, "x": 4, "y": 0, "width": 2, "height": 2,
-	})
-	owned, err := callChat(t, c, ToolOfficeList, map[string]any{})
-	if err != nil {
-		t.Fatalf("office_list owners: %v", err)
-	}
-	var ownerName string
-	for _, raw := range owned["rooms"].([]any) {
-		if r := raw.(map[string]any); r["id"] == "room-2" {
+	var sawRoom, ownerName string
+	for _, raw := range rooms {
+		r := raw.(map[string]any)
+		switch r["id"] {
+		case "room-1":
+			sawRoom, _ = r["name"].(string)
+			if _, ok := r["position"]; !ok {
+				t.Errorf("room-1 = %v, want a position", r)
+			}
+		case "room-2":
 			ownerName, _ = r["ownerName"].(string)
 		}
 	}
+	if sawRoom != "War Room" {
+		t.Errorf("room-1 name = %q, want War Room", sawRoom)
+	}
 	if ownerName != "Alice" {
-		t.Errorf("room-2 ownerName = %q, want Alice", ownerName)
+		t.Errorf("room-2 ownerName = %q, want Alice (the office appended to the room list)", ownerName)
 	}
 
 	// Participants: who is in the office, with their room named.
@@ -426,6 +536,29 @@ func TestOfficeListAndParticipants(t *testing.T) {
 	p := rows[0].(map[string]any)
 	if p["name"] != "Alice" || p["roomName"] != "War Room" {
 		t.Errorf("participant = %v, want Alice in War Room", p)
+	}
+
+	// A participant document that carries no `name` resolves its `person`
+	// instead, so the row is never nameless.
+	f.participants = append(f.participants, map[string]any{
+		"_id": "part-2", "_class": classParticipantInfo, "person": "person-other",
+		"room": "room-1", "x": 2, "y": 2, "account": "acct-other", "modifiedOn": int64(4000),
+	})
+	named, err := callChat(t, c, ToolOfficeParticipants, map[string]any{})
+	if err != nil {
+		t.Fatalf("office_participants nameless: %v", err)
+	}
+	var found bool
+	for _, raw := range named["participants"].([]any) {
+		if r := raw.(map[string]any); r["id"] == "part-2" {
+			found = true
+			if r["name"] != "Alice" {
+				t.Errorf("nameless participant name = %v, want Alice resolved from person", r["name"])
+			}
+		}
+	}
+	if !found {
+		t.Errorf("nameless participant missing from %v", named["participants"])
 	}
 }
 

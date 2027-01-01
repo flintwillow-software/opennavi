@@ -1,6 +1,7 @@
 package huly
 
 import (
+	"context"
 	"database/sql"
 	"testing"
 	"time"
@@ -137,7 +138,7 @@ func TestInboundChatMessageIsNotAnIssueComment(t *testing.T) {
 func TestInboundChatSeenSetIsDurable(t *testing.T) {
 	f := newFakeHuly(t)
 	chatChannel(f, "chunter:space:General", "general")
-	chatMessage(f, "chat-6", "chunter:space:General", 5000, mentionMarkup(naviPersonID))
+	chatMessage(f, "chat-6", "chunter:space:General", 12000, mentionMarkup(naviPersonID))
 
 	db, err := sql.Open("sqlite", "file:"+t.TempDir()+"/chat-seen.db")
 	if err != nil {
@@ -162,6 +163,13 @@ func TestInboundChatSeenSetIsDurable(t *testing.T) {
 		t.Fatalf("first poll enqueued %d thoughts, want 1", ts.count())
 	}
 
+	// The message must still be INSIDE the second poll's window, or the test
+	// would pass on the poll watermark alone (the restart could never re-read
+	// it) rather than on the persisted seen-set. The fixed clock is 10_000 and
+	// the first poll persists a watermark of 10_000, so the message is stamped
+	// 12_000: ahead of the watermark, included in both polls' window.
+	before := f.countRequests("find-all:" + classChatMessage)
+
 	// A fresh connector + store over the same database stands in for a restart;
 	// the same message is re-read from the window and must be deduped.
 	cl2 := newClient(c.cfg)
@@ -174,6 +182,9 @@ func TestInboundChatSeenSetIsDurable(t *testing.T) {
 	}
 	pollOnceNow(t, c2, ts, seen2, interval2)
 
+	if got := f.countRequests("find-all:" + classChatMessage); got <= before {
+		t.Fatalf("the restart poll never re-read the message window (%d -> %d requests); the test would pass without the seen-set", before, got)
+	}
 	if ts.count() != 1 {
 		t.Fatalf("after a restart the redelivered chat message enqueued again: %d thoughts, want 1", ts.count())
 	}
@@ -221,4 +232,23 @@ func TestInboundChatThreadReplyIsNotAnIssueComment(t *testing.T) {
 	if got.Metadata["channel"] != "general" {
 		t.Errorf("channel = %q, want general", got.Metadata["channel"])
 	}
+}
+
+// TestInboundChatUnknownChannelFailsStart pins the Start-time validation: a
+// subscription narrowed to a channel that does not exist must fail loudly at
+// composition rather than silently delivering nothing.
+func TestInboundChatUnknownChannelFailsStart(t *testing.T) {
+	f := newFakeHuly(t)
+	chatChannel(f, "chunter:space:General", "general")
+	c := New(Config{
+		URL: f.srv.URL, Workspace: "flintwillowsoftware", Credential: "HULY_TOKEN",
+		Env: func(string) string { return "account-token" },
+		Subscriptions: []Subscription{{
+			Name: "chat", Channel: "no-such-channel", Events: []EventKind{EventChatMessage},
+		}},
+	})
+	if err := c.Start(context.Background(), connector.Deps{ThoughtSystem: &fakeTS{}}); err == nil {
+		t.Fatal("Start accepted a subscription narrowed to an unknown channel, want a refusal")
+	}
+	_ = c.Stop()
 }

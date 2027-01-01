@@ -168,7 +168,8 @@ const officeListSchema = `{
 const officeParticipantsSchema = `{
 	"type": "object",
 	"properties": {
-		"room": {"type": "string", "description": "Only participants in this room id (optional)."}
+		"room": {"type": "string", "description": "Only participants in this room id (optional)."},
+		"limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum participants to return (default 200)."}
 	},
 	"additionalProperties": false
 }`
@@ -272,9 +273,10 @@ func (c *Client) officeList(ctx context.Context, args map[string]any) (string, e
 		roomQuery["floor"] = floorID
 	}
 	// A room is a `love:class:Room`; a personal office is a `love:class:Office`
-	// that extends Room, so reading the Room class alone already carries offices
-	// (their extra `person` field marks the owner). Offices are read separately
-	// anyway so an owner's name resolves without a per-room lookup.
+	// that extends Room and carries the `person` owner. Both classes are read — a
+	// Room read may or may not include the Office subclass depending on the
+	// instance — and an Office absent from the Room list is appended so a
+	// personal office is never omitted.
 	rooms, err := c.findAll(ctx, classOfficeRoom, roomQuery, map[string]any{
 		"limit": limit,
 		"sort":  map[string]any{"name": 1},
@@ -303,8 +305,12 @@ func (c *Client) officeList(ctx context.Context, args map[string]any) (string, e
 	if err != nil {
 		return "", err
 	}
-	rows := make([]map[string]any, 0, len(rooms))
+	seenRoom := make(map[string]bool, len(rooms))
 	for _, r := range rooms {
+		seenRoom[stringField(r, "_id")] = true
+	}
+	rows := make([]map[string]any, 0, len(rooms)+len(offices))
+	emit := func(r map[string]any) map[string]any {
 		row := roomRow(r)
 		if o, ok := officeByID[stringField(r, "_id")]; ok {
 			if p := stringField(o, "person"); p != "" {
@@ -312,7 +318,15 @@ func (c *Client) officeList(ctx context.Context, args map[string]any) (string, e
 				row["ownerName"] = ownerNames[p]
 			}
 		}
-		rows = append(rows, row)
+		return row
+	}
+	for _, r := range rooms {
+		rows = append(rows, emit(r))
+	}
+	for _, o := range offices {
+		if !seenRoom[stringField(o, "_id")] {
+			rows = append(rows, emit(o))
+		}
 	}
 	floorRows := make([]map[string]any, 0, len(floors))
 	for _, f := range floors {
@@ -326,20 +340,37 @@ func (c *Client) officeList(ctx context.Context, args map[string]any) (string, e
 
 // officeParticipants lists who is currently in the virtual office.
 func (c *Client) officeParticipants(ctx context.Context, args map[string]any) (string, error) {
+	limit := intArg(args, "limit", 200)
+	if limit < 1 {
+		limit = 200
+	}
+	if limit > 500 {
+		limit = 500
+	}
 	query := map[string]any{}
 	if room := strings.TrimSpace(stringArg(args, "room")); room != "" {
 		query["room"] = room
 	}
 	participants, err := c.findAll(ctx, classParticipantInfo, query, map[string]any{
-		"limit": 200,
+		"limit": limit,
 		"sort":  map[string]any{"name": 1},
 	})
 	if err != nil {
 		return "", err
 	}
 	roomIDs := make([]string, 0, len(participants))
+	personIDs := make([]string, 0, len(participants))
 	for _, p := range participants {
 		roomIDs = appendUnique(roomIDs, stringField(p, "room"))
+		// A participant's `name` is usually carried on the document; when it is
+		// not, resolve its `person` so the row is never nameless.
+		if stringField(p, "name") == "" {
+			personIDs = appendUnique(personIDs, stringField(p, "person"))
+		}
+	}
+	personNames, err := c.personNames(ctx, personIDs)
+	if err != nil {
+		return "", err
 	}
 	roomNames := map[string]string{}
 	if len(roomIDs) > 0 {
@@ -360,9 +391,13 @@ func (c *Client) officeParticipants(ctx context.Context, args map[string]any) (s
 	rows := make([]map[string]any, 0, len(participants))
 	for _, p := range participants {
 		roomID := stringField(p, "room")
+		name := stringField(p, "name")
+		if name == "" {
+			name = personNames[stringField(p, "person")]
+		}
 		row := map[string]any{
 			"id":         stringField(p, "_id"),
-			"name":       stringField(p, "name"),
+			"name":       name,
 			"person":     stringField(p, "person"),
 			"room":       roomID,
 			"roomName":   roomNames[roomID],
