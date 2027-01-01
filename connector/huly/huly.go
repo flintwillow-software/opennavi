@@ -246,7 +246,36 @@ func (c *Connector) SendTools() ([]tool.Tool, error) {
 	if err != nil {
 		return nil, err
 	}
-	return []tool.Tool{list, comment, update, search, create, label, relation, description, descriptionSet}, nil
+	// The milestone tools (NAVI-1030): the plan now lives in milestones
+	// (NAVI-1036 deprecated epic issues), so a worker picking work reads which
+	// milestone an issue is in, lists a project's milestones, and sets or
+	// clears one.
+	milestoneList, err := connector.SendTool(milestoneListDef(), c.live, func(ctx context.Context, cl *Client, args map[string]any) (string, error) {
+		return cl.milestoneList(ctx, args)
+	})
+	if err != nil {
+		return nil, err
+	}
+	milestoneGet, err := connector.SendTool(milestoneGetDef(), c.live, func(ctx context.Context, cl *Client, args map[string]any) (string, error) {
+		return cl.milestoneGet(ctx, args)
+	})
+	if err != nil {
+		return nil, err
+	}
+	issueMilestone, err := connector.SendTool(issueMilestoneDef(), c.live, func(ctx context.Context, cl *Client, args map[string]any) (string, error) {
+		return cl.issueMilestone(ctx, args)
+	})
+	if err != nil {
+		return nil, err
+	}
+	issueMilestoneSet, err := connector.SendTool(issueMilestoneSetDef(), c.live, func(ctx context.Context, cl *Client, args map[string]any) (string, error) {
+		return cl.issueMilestoneSet(ctx, args)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return []tool.Tool{list, comment, update, search, create, label, relation, description, descriptionSet,
+		milestoneList, milestoneGet, issueMilestone, issueMilestoneSet}, nil
 }
 
 // resolveRef resolves a credential REFERENCE (ADR 0008): an environment

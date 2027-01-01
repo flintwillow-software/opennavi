@@ -61,6 +61,7 @@ type fakeHuly struct {
 	tags          []map[string]any
 	tagRefs       []map[string]any
 	tagCategories []map[string]any
+	milestones    []map[string]any
 
 	collabRefs  map[string]string
 	collabDocs  map[string]string
@@ -112,6 +113,10 @@ func newFakeHuly(t *testing.T) *fakeHuly {
 		},
 		tagCategories: []map[string]any{
 			{"_id": "tracker:category:Other", "targetClass": classIssue, "default": true, "label": "Other"},
+		},
+		milestones: []map[string]any{
+			{"_id": "ms-loop", "label": "Worker Loop", "status": 1, "targetDate": int64(1798761600000), "space": "space-1", "modifiedOn": int64(2000)},
+			{"_id": "ms-core", "label": "SDK Core", "status": 0, "targetDate": int64(1799539200000), "space": "space-1", "modifiedOn": int64(1000)},
 		},
 		collabRefs: map[string]string{},
 		collabDocs: map[string]string{},
@@ -213,6 +218,8 @@ func (f *fakeHuly) serveFindAll(w http.ResponseWriter, r *http.Request) {
 		data = f.tagRefs
 	case classTagCategory:
 		data = f.tagCategories
+	case classMilestone:
+		data = f.milestones
 	}
 	matched := sortDocs(filterDocs(data, query), options)
 	if limit := intField(options, "limit"); limit > 0 && len(matched) > limit {
@@ -607,8 +614,8 @@ func TestEgressToolsRefuseBeforeStart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SendTools: %v", err)
 	}
-	if len(tools) != 9 {
-		t.Fatalf("got %d tools, want 9", len(tools))
+	if len(tools) != 13 {
+		t.Fatalf("got %d tools, want 13 (9 issue tools + 4 milestone tools)", len(tools))
 	}
 	for _, tl := range tools {
 		if _, err := tl.Handler(context.Background(), nil); !errors.Is(err, connector.ErrNotStarted) {
