@@ -60,6 +60,12 @@ const (
 	// EventCommentOnMyIssue fires for a comment on an issue assigned to the
 	// navi.
 	EventCommentOnMyIssue EventKind = "comment_on_my_issue"
+	// EventChatMessage fires for a message posted in a Huly chat channel that
+	// mentions this navi's Huly user, or — a subscription may narrow it to a
+	// channel — for any message in that channel. It is the chat half of the
+	// inbound (NAVI-1030): the same subscription shape as the issue-assigned
+	// inbound, with the same durable seen-set (ADR 0023 decision 5).
+	EventChatMessage EventKind = "chat_message"
 )
 
 // Intent is what an inbound event does to the queue (ADR 0023 decision 8). It
@@ -88,6 +94,10 @@ type Subscription struct {
 	// mention or comment kind is not project-scoped by this binding: a mention
 	// is a mention wherever it lands.
 	Project string
+	// Channel narrows the `chat_message` kind to one Huly chat channel (a name
+	// or id). Empty = every channel the navi can read. A mention or comment
+	// kind ignores it.
+	Channel string
 	// Events are the event kinds to poll. Empty = no events (a no-op).
 	Events []EventKind
 	// Intent is what an event does to the queue. Empty = IntentSpawn.
@@ -159,6 +169,12 @@ type inboundEvent struct {
 	// the seam reads as "no account" (ExternalIdentity.IsZero).
 	AuthorID string
 	Status   string
+	// Channel is the NAME of the Huly chat channel a `chat_message` event came
+	// from (empty for every other kind); ChannelID is its document id. Both are
+	// on the thought's metadata so the running thought can reply to the right
+	// channel.
+	Channel   string
+	ChannelID string
 	// Priority is the ISSUE's own priority name (Huly's scale), when the
 	// event came from an issue. Empty for an event that has none (a mention
 	// or a comment), so the subscription's hint is the fallback.
@@ -178,6 +194,8 @@ func (e inboundEvent) dedupeKey() string {
 		return "mention:" + e.ID
 	case EventCommentOnMyIssue:
 		return "comment:" + e.ID
+	case EventChatMessage:
+		return "chat:" + e.ID
 	default:
 		return string(e.Kind) + ":" + e.ID
 	}
@@ -190,6 +208,11 @@ func (e inboundEvent) contextText() string {
 	}
 	if e.Title != "" {
 		fmt.Fprintf(&b, "title: %s\n", e.Title)
+	}
+	if e.Channel != "" {
+		fmt.Fprintf(&b, "channel: %s\n", e.Channel)
+	} else if e.ChannelID != "" {
+		fmt.Fprintf(&b, "channel: %s\n", e.ChannelID)
 	}
 	if e.Status != "" {
 		fmt.Fprintf(&b, "status: %s\n", e.Status)
@@ -228,7 +251,7 @@ func validateSubscription(s Subscription, hasResolver bool) error {
 	}
 	for _, k := range s.Events {
 		switch k {
-		case EventIssueAssigned, EventIssueMentioned, EventIssueStatusChanged, EventCommentOnMyIssue:
+		case EventIssueAssigned, EventIssueMentioned, EventIssueStatusChanged, EventCommentOnMyIssue, EventChatMessage:
 		default:
 			return fmt.Errorf("subscription %q: unknown event kind %q", s.Name, k)
 		}
@@ -559,6 +582,15 @@ func (c *Connector) pollSubscription(ctx context.Context, deps connector.Deps, c
 			return nil, err
 		}
 		for _, cm := range comments {
+			// A chat-channel message is the same `chunter:class:ChatMessage`
+			// class as an issue comment; the two are told apart by the class of
+			// their parent. A message whose parent is a channel is NOT an issue
+			// comment: it belongs to the chat path below, and letting it into
+			// this loop would make a channel message matching a person id
+			// enqueue an issue "mention" thought with no issue on it.
+			if isChannelMessage(cm) {
+				continue
+			}
 			raw := stringField(cm, "message")
 			text := proseMirrorText(raw)
 			author := stringField(cm, "createdBy")
@@ -609,6 +641,135 @@ func (c *Connector) pollSubscription(ctx context.Context, deps connector.Deps, c
 			}
 			out = append(out, commentEvent(kind, cm, text, author, authorID, refs[issueID]))
 		}
+	}
+
+	// The chat path (NAVI-1030): a message in a Huly chat channel that
+	// mentions this navi — or any message in the channel a subscription was
+	// narrowed to — becomes a thought, the same subscription shape as the
+	// issue-assigned inbound. It is a SEPARATE read from the comment path
+	// because a chat message and an issue comment share the ChatMessage class
+	// and are told apart by their parent's class, not by a query the server
+	// can filter on.
+	if sub.declares(EventChatMessage) {
+		msgs, err := cl.listChatMessagesSince(ctx, since)
+		if err != nil {
+			return nil, err
+		}
+		chatOut, err := c.chatEvents(ctx, deps, cl, sub, msgs, personID)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, chatOut...)
+	}
+	return out, nil
+}
+
+// isChannelMessage reports whether a ChatMessage document is a CHAT-side
+// message rather than an issue comment. Huly stores an issue comment, a channel
+// message and a thread reply all as `chunter:class:ChatMessage` (ThreadMessage
+// extends it, and find-all returns subclasses), so the parent's CLASS is what
+// tells them apart: an issue comment's parent is a `tracker:class:Issue`, while
+// a channel message's is a `chunter:class:Channel` / `chunter:class:DirectMessage`
+// and a thread reply's is the chat message it answers.
+func isChannelMessage(cm map[string]any) bool {
+	switch stringField(cm, "attachedToClass") {
+	case classChannel, classDirectMessage, classChatMessage, classThreadMessage:
+		return true
+	case "":
+		// A document that carries only a collection name is a channel message
+		// when it says so; otherwise assume an issue comment (the class the
+		// comment path has always served).
+		return stringField(cm, "collection") == collectionMessages ||
+			stringField(cm, "collection") == collectionReplies
+	default:
+		return false
+	}
+}
+
+// chatMessageChannelID is the channel (or DM) a chat message lives in. A
+// channel message is keyed on `space` (the channel's own `_id`), with
+// `attachedTo` naming the same channel; a document that carries only the
+// latter still resolves.
+func chatMessageChannelID(m map[string]any) string {
+	if s := stringField(m, "space"); s != "" {
+		return s
+	}
+	return stringField(m, "attachedTo")
+}
+
+// chatEvents turns the chat messages of one poll into events, dropping the ones
+// the subscription does not want: a message in another channel, a message the
+// channel's author posted without mentioning the navi (when the subscription is
+// not narrowed to that channel), or the navi's own write.
+func (c *Connector) chatEvents(ctx context.Context, deps connector.Deps, cl *Client, sub Subscription, msgs []map[string]any, personID string) ([]inboundEvent, error) {
+	if len(msgs) == 0 {
+		return nil, nil
+	}
+	// Resolve the narrowing channel once: a name is a label lookup, an id a
+	// single read. A narrowing that resolves to nothing is an error rather
+	// than a silent empty poll — a subscription declared for a channel that
+	// does not exist would otherwise quietly deliver nothing.
+	narrowID := ""
+	if ref := strings.TrimSpace(sub.Channel); ref != "" {
+		ch, _, err := cl.findChannel(ctx, ref)
+		if err != nil {
+			return nil, err
+		}
+		narrowID = stringField(ch, "_id")
+	}
+	// The channels these messages are in, so the event can name the channel (a
+	// message's `space` IS the channel/DM it lives in).
+	chIDs := make([]string, 0, len(msgs))
+	for _, m := range msgs {
+		chIDs = appendUnique(chIDs, chatMessageChannelID(m))
+	}
+	chanNames := map[string]string{}
+	if len(chIDs) > 0 {
+		ids := make([]any, 0, len(chIDs))
+		for _, id := range chIDs {
+			ids = append(ids, id)
+		}
+		for _, class := range []string{classChannel, classDirectMessage} {
+			chans, err := cl.findAll(ctx, class, map[string]any{"_id": map[string]any{"$in": ids}}, map[string]any{"limit": len(chIDs)})
+			if err != nil {
+				return nil, err
+			}
+			for _, ch := range chans {
+				chanNames[stringField(ch, "_id")] = channelLabel(ch)
+			}
+		}
+	}
+	var out []inboundEvent
+	for _, m := range msgs {
+		if !isChannelMessage(m) {
+			continue
+		}
+		chID := chatMessageChannelID(m)
+		if narrowID != "" && chID != narrowID {
+			continue
+		}
+		raw := stringField(m, "message")
+		// A mention is the signal that a message is meant for this navi. A
+		// subscription narrowed to one channel takes every message in it,
+		// the way a subscription to a project takes every assignment there.
+		if narrowID == "" && !mentionsPerson(raw, personID) {
+			continue
+		}
+		author := stringField(m, "createdBy")
+		authorID, aerr := cl.personIDForSocial(ctx, author)
+		if aerr != nil && deps.Log != nil {
+			deps.Log.Warn("huly: resolving a chat author to a Person failed; the event is emitted without the stable id",
+				"subscription", sub.Name, "message", stringField(m, "_id"), "err", aerr.Error())
+		}
+		out = append(out, inboundEvent{
+			Kind:      EventChatMessage,
+			ID:        stringField(m, "_id"),
+			Body:      proseMirrorText(raw),
+			Author:    author,
+			AuthorID:  authorID,
+			Channel:   chanNames[chID],
+			ChannelID: chID,
+		})
 	}
 	return out, nil
 }
@@ -900,6 +1061,12 @@ func (c *Connector) enqueueEvent(ctx context.Context, deps connector.Deps, sub S
 	if ev.Identifier != "" {
 		t.Metadata["identifier"] = ev.Identifier
 	}
+	if ev.ChannelID != "" {
+		t.Metadata["channel_id"] = ev.ChannelID
+	}
+	if ev.Channel != "" {
+		t.Metadata["channel"] = ev.Channel
+	}
 	return deps.ThoughtSystem.Enqueue(t)
 }
 
@@ -938,6 +1105,12 @@ func defaultPrompt(ev inboundEvent) string {
 		return fmt.Sprintf("You were mentioned in Huly on %s", name)
 	case EventCommentOnMyIssue:
 		return fmt.Sprintf("New comment on your Huly issue %s", name)
+	case EventChatMessage:
+		where := ev.Channel
+		if where == "" {
+			where = ev.ChannelID
+		}
+		return fmt.Sprintf("Huly chat message in %s", where)
 	default:
 		return fmt.Sprintf("Huly event %s on %s", ev.Kind, name)
 	}
@@ -1339,10 +1512,35 @@ func (c *Client) listAssignedIssues(ctx context.Context, personID, project strin
 // walking the keyset so a burst larger than one page is read whole rather than
 // truncated. The bound is inclusive so a comment written in the same millisecond
 // as the watermark is re-read (and deduped) rather than skipped.
+//
+// The read is of the whole ChatMessage class: an issue comment and a chat
+// channel message are the same class, and the class of their parent is what
+// tells them apart. The comment path drops the channel messages; the chat path
+// (listChatMessagesSince) drops the issue comments.
 func (c *Client) listCommentsSince(ctx context.Context, since time.Time) ([]map[string]any, error) {
 	start := since.UnixMilli()
 	return c.findAllKeyset(ctx, classChatMessage, "createdOn", false, &start, nil,
 		map[string]any{"limit": commentPageSize})
+}
+
+// listChatMessagesSince returns the ChatMessage documents created at or after t
+// that hang off a CHAT CHANNEL — the chat half of the same class read the
+// comment path does. It is the caller that knows the parent class, so this
+// reads the same window and the caller filters with isChannelMessage; keeping
+// it a named function makes the two intent-level reads (a comment, a chat
+// message) distinct at the call site even though they share a class.
+func (c *Client) listChatMessagesSince(ctx context.Context, since time.Time) ([]map[string]any, error) {
+	all, err := c.listCommentsSince(ctx, since)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]map[string]any, 0, len(all))
+	for _, m := range all {
+		if isChannelMessage(m) {
+			out = append(out, m)
+		}
+	}
+	return out, nil
 }
 
 // baselineSeeded reports whether sub has already decided its cold start, from

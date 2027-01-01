@@ -63,6 +63,19 @@ type fakeHuly struct {
 	tagCategories []map[string]any
 	milestones    []map[string]any
 
+	// chat and presence documents (NAVI-1030): channels, DMs, channel messages,
+	// thread replies, reactions, user statuses, and the virtual office.
+	channels       []map[string]any
+	directMessages []map[string]any
+	chatMessages   []map[string]any
+	threadMessages []map[string]any
+	reactions      []map[string]any
+	userStatuses   []map[string]any
+	floors         []map[string]any
+	rooms          []map[string]any
+	offices        []map[string]any
+	participants   []map[string]any
+
 	collabRefs  map[string]string
 	collabDocs  map[string]string
 	collabCalls []map[string]any
@@ -205,7 +218,12 @@ func (f *fakeHuly) serveFindAll(w http.ResponseWriter, r *http.Request) {
 	case classPerson:
 		data = f.persons
 	case classChatMessage:
-		data = f.comments
+		// An issue comment, a channel message and a thread reply are all
+		// ChatMessage in Huly (ThreadMessage extends ChatMessage, and find-all
+		// returns subclasses), so a real find-all returns all three. The
+		// parent's class is what tells them apart.
+		data = append(append([]map[string]any(nil), f.comments...), f.chatMessages...)
+		data = append(data, f.threadMessages...)
 	case classSocialIdentity:
 		data = f.socialIdentities
 	case classProject:
@@ -220,6 +238,24 @@ func (f *fakeHuly) serveFindAll(w http.ResponseWriter, r *http.Request) {
 		data = f.tagCategories
 	case classMilestone:
 		data = f.milestones
+	case classChannel:
+		data = f.channels
+	case classDirectMessage:
+		data = f.directMessages
+	case classThreadMessage:
+		data = f.threadMessages
+	case classReaction:
+		data = f.reactions
+	case classUserStatus:
+		data = f.userStatuses
+	case classOfficeFloor:
+		data = f.floors
+	case classOfficeRoom:
+		data = f.rooms
+	case classOffice:
+		data = f.offices
+	case classParticipantInfo:
+		data = f.participants
 	}
 	matched := sortDocs(filterDocs(data, query), options)
 	if limit := intField(options, "limit"); limit > 0 && len(matched) > limit {
@@ -614,8 +650,8 @@ func TestEgressToolsRefuseBeforeStart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SendTools: %v", err)
 	}
-	if len(tools) != 13 {
-		t.Fatalf("got %d tools, want 13 (9 issue tools + 4 milestone tools)", len(tools))
+	if len(tools) != 22 {
+		t.Fatalf("got %d tools, want 22 (9 issue tools + 4 milestone tools + 5 chat tools + 4 presence tools)", len(tools))
 	}
 	for _, tl := range tools {
 		if _, err := tl.Handler(context.Background(), nil); !errors.Is(err, connector.ErrNotStarted) {
