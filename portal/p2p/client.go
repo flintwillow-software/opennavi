@@ -488,6 +488,23 @@ func (c *Client) Act(typeName, id, action string, args map[string]any) error {
 	return err
 }
 
+// StreamErr reports why the live stream stopped, or nil when it is still
+// flowing — the p2p counterpart of gateway.Client.StreamErr (ADR 0077).
+func (c *Client) StreamErr() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return fmt.Errorf("portal/p2p: client is closed")
+	}
+	if c.streamErr != nil {
+		return c.streamErr
+	}
+	if !c.opened {
+		return fmt.Errorf("portal/p2p: stream is not open")
+	}
+	return nil
+}
+
 // Watch returns the deltas after a cursor from the local bounded window fed by
 // the stream. It fails when the stream has failed or was never opened, so a
 // caller is never told "no changes" by a broken stream.

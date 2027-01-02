@@ -109,7 +109,7 @@ type PeerState struct {
 	// unreachable, and for a peer that has not been dialled. The TUI binds a
 	// navi page (and every write) to THIS stream — one dial per navi, not a
 	// second one.
-	Stream *Stream
+	Stream Stream
 }
 
 // PeerManager is the hub's model of the fleet: every configured peer is
@@ -287,7 +287,7 @@ func (m *PeerManager) Refresh(ctx context.Context) {
 // The stream stays open until Close (or until a refresh finds the peer
 // unreachable, which drops it); calling Attach twice returns the same stream
 // rather than dialling again.
-func (m *PeerManager) Attach(ctx context.Context, name string) (*Stream, error) {
+func (m *PeerManager) Attach(ctx context.Context, name string) (Stream, error) {
 	m.mu.RLock()
 	st, ok := m.byName[name]
 	var p *Peer
@@ -313,7 +313,7 @@ func (m *PeerManager) Attach(ctx context.Context, name string) (*Stream, error) 
 		return nil, fmt.Errorf("hub: peer manager is closed")
 	}
 	if existing != nil {
-		return &existing, nil
+		return existing, nil
 	}
 	endpoint, peerID, addrs := st.Endpoint, st.PeerID, append([]string(nil), st.Addrs...)
 	client, err := m.dialPeer(*p, endpoint, peerID, addrs)
@@ -339,18 +339,18 @@ func (m *PeerManager) Attach(ctx context.Context, name string) (*Stream, error) 
 		// stream already recorded and close ours, so one peer has one stream.
 		m.mu.Unlock()
 		_ = client.Close()
-		return &prev, nil
+		return prev, nil
 	}
 	m.open[name] = client
 	if st2, ok := m.byName[name]; ok {
-		st2.Stream = &client
+		st2.Stream = client
 		if st2.Status == StatusUnreachable || st2.Status == "" {
 			st2.Status = StatusIdle
 			st2.Reason = ""
 		}
 	}
 	m.mu.Unlock()
-	return &client, nil
+	return client, nil
 }
 
 // Close drops every portal stream the hub has attached (ADR 0077 decision 2).
@@ -508,13 +508,27 @@ func (m *PeerManager) refreshPortal(ctx context.Context, p Peer, endpoint, peerI
 		if opened {
 			// The stream we kept open for a bound model has stopped
 			// answering: drop it (so the next Attach dials again) and record
-			// the failure honestly. A fresh dial's stream is closed too — a
-			// stats dial leaves no stream behind.
+			// the failure honestly.
 			m.forgetStream(p.Name)
 		} else {
 			_ = client.Close()
 		}
-		m.fail(p.Name, StatusDegraded, serr)
+		// A stream that opened but whose surface cannot be read is a door
+		// that reported failed (the UX doc's `degraded`) when the surface
+		// itself refused the read; a peer whose gateway has gone away from
+		// under an opened stream is `unreachable` — the next refresh dials
+		// again. The distinction matters on the serr: a policy refusal is a
+		// degraded door, a transport failure is an unreachable peer.
+		status := StatusDegraded
+		if isTransportErr(serr) || opened {
+			status = StatusUnreachable
+		}
+		if isPolicyRefusal(serr) {
+			// The navi answered and refused this principal a read: the door
+			// reported failed — honest `degraded`, with the reason kept.
+			status = StatusDegraded
+		}
+		m.fail(p.Name, status, serr)
 		return
 	}
 	if !opened {
@@ -537,7 +551,7 @@ func (m *PeerManager) refreshPortal(ctx context.Context, p Peer, endpoint, peerI
 			if _, exists := m.open[p.Name]; !exists {
 				m.open[p.Name] = client
 				if st, ok := m.byName[p.Name]; ok {
-					st.Stream = &client
+					st.Stream = client
 				}
 			} else {
 				// Lost the race to an Attach: close ours, keep theirs.
@@ -563,6 +577,38 @@ func streamErrOf(c peerClient) error {
 		return ch.StreamErr()
 	}
 	return nil
+}
+
+// isPolicyRefusal reports whether an error is a principal's policy refusal (a
+// 403 / "unauthorized" / "no role or group grants") rather than a transport
+// failure: the navi answered, it just said this principal may not read that
+// type. A glance the navi will not provide is `—`, not a broken peer.
+func isPolicyRefusal(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := err.Error()
+	for _, frag := range []string{"unauthorized", "http 403", "no role or group grants", "forbidden"} {
+		if strings.Contains(s, frag) {
+			return true
+		}
+	}
+	return false
+}
+
+// isTransportErr reports whether an error looks like the peer is gone rather
+// than refusing a read: a connection failure, an EOF, or a closed stream.
+func isTransportErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := err.Error()
+	for _, frag := range []string{"connection refused", "no such host", "connection reset", "i/o timeout", "EOF", "stream is closed", "stream is not open", "broken pipe"} {
+		if strings.Contains(s, frag) {
+			return true
+		}
+	}
+	return false
 }
 
 // refreshDiscovered dials every relay-discovered navi over p2p (NAVI-753):
@@ -719,8 +765,21 @@ func readStats(ctx context.Context, c object.Surface) (*PeerState, string, error
 	}
 	out := &PeerState{}
 
+	// A surface that ERRORS on a read is a broken door, not a navi with an
+	// empty queue: report the error rather than a zero that looks like an
+	// idle navi (ADR 0019 decision 8). A navi whose gateway has stopped
+	// answering fails on the very first read.
 	if has["navi_config"] {
-		if objs, _, err := c.List("navi_config", object.Query{Limit: 1}); err == nil {
+		// The navi's own name is a nicety: a principal that may read the
+		// queue but not `navi_config` (a policy refusal) is still a reachable
+		// navi with a queue; the read is best-effort, a TRANSPORT failure is
+		// not.
+		objs, _, err := c.List("navi_config", object.Query{Limit: 1})
+		if err != nil {
+			if !isPolicyRefusal(err) {
+				return nil, "", fmt.Errorf("list navi_config: %w", err)
+			}
+		} else {
 			for _, o := range objs {
 				if n, ok := o.Fields["name"].(string); ok && n != "" {
 					out.NameFromSurface = n
@@ -733,7 +792,7 @@ func readStats(ctx context.Context, c object.Surface) (*PeerState, string, error
 		// Count by status through the declared filter: a bounded read of each
 		// state is enough for a glance (the UX doc's stats are counts, not a
 		// full table).
-		count := func(status string) int {
+		count := func(status string) (int, error) {
 			n := 0
 			cursor := ""
 			for page := 0; page < 50; page++ {
@@ -743,7 +802,7 @@ func readStats(ctx context.Context, c object.Surface) (*PeerState, string, error
 					Limit:  500,
 				})
 				if err != nil {
-					return n
+					return n, fmt.Errorf("list thought (status %s): %w", status, err)
 				}
 				n += len(objs)
 				if next == "" {
@@ -751,13 +810,21 @@ func readStats(ctx context.Context, c object.Surface) (*PeerState, string, error
 				}
 				cursor = next
 			}
-			return n
+			return n, nil
 		}
-		qs := &QueueStats{
-			Running:  count("running"),
-			Pending:  count("pending"),
-			Awaiting: count("awaiting_input"),
+		running, err := count("running")
+		if err != nil {
+			return nil, "", err
 		}
+		pending, err := count("pending")
+		if err != nil {
+			return nil, "", err
+		}
+		awaiting, err := count("awaiting_input")
+		if err != nil {
+			return nil, "", err
+		}
+		qs := &QueueStats{Running: running, Pending: pending, Awaiting: awaiting}
 		out.Queue = qs
 		if qs.Running > 0 || qs.Awaiting > 0 {
 			out.Status = StatusBusy
@@ -769,9 +836,17 @@ func readStats(ctx context.Context, c object.Surface) (*PeerState, string, error
 	}
 
 	if has["memory"] {
-		ms := &MemoryStats{HasMemory: true}
-		if objs, _, err := c.List("memory", object.Query{Limit: 500}); err == nil {
+		// The memory count is a GLANCE, and a principal may be refused
+		// `read:memory` while the queue is readable — the surface still
+		// exposes the type, so the navi is busy/idle on its queue, and the
+		// memory cell is `—` rather than the whole peer going degraded.
+		ms := &MemoryStats{HasMemory: false}
+		objs, _, err := c.List("memory", object.Query{Limit: 500})
+		if err == nil {
+			ms.HasMemory = true
 			ms.Notes = len(objs)
+		} else if !isPolicyRefusal(err) {
+			return nil, "", fmt.Errorf("list memory: %w", err)
 		}
 		out.Memory = ms
 	}

@@ -40,17 +40,22 @@ func (m *tuiModel) queueNaviName() string {
 	return "local"
 }
 
-// queueNaviOf returns the navi a row belongs to. Every row of the attached
-// client is the attached navi's; a multi-peer hub would resolve this per peer.
-func (m *tuiModel) queueNaviOf(string) string {
+// queueNaviOf returns the navi a row belongs to: the row's own navi field when
+// the cross-navi merge tagged it (fleetQueueRows sets it from the peer the row
+// came from), else the attached navi (the single-stream shape).
+func (m *tuiModel) queueNaviOf(id string) string {
+	if o, ok := m.items[id]; ok {
+		if n := stringField(o, naviField); n != "" {
+			return n
+		}
+	}
 	return m.queueNaviName()
 }
 
-// queuePeersDown reports whether the attached navi's fleet row says it is
+// queuePeersDown reports whether the named navi's fleet row says it is
 // disconnected, and the last-seen time when known — the same reading the chats
 // tab uses, so a disconnected navi's queue rows are kept stale the same way.
-func (m *tuiModel) queuePeersDown() (bool, time.Time) {
-	name := m.queueNaviName()
+func (m *tuiModel) queuePeersDown(name string) (bool, time.Time) {
 	for _, p := range m.peers {
 		if p.Name == name {
 			down := p.Status == "down" || p.Status == "unreachable" || p.Status == ""
@@ -87,7 +92,7 @@ func (m *tuiModel) withNaviColumn(cols []view.Column) []view.Column {
 // knows it.
 func (m *tuiModel) naviCell(id string) string {
 	name := m.queueNaviOf(id)
-	down, lastSeen := m.queuePeersDown()
+	down, lastSeen := m.queuePeersDown(name)
 	if !down {
 		return name
 	}

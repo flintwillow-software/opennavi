@@ -90,14 +90,13 @@ func (m *tuiModel) chatNaviName() string {
 	return "local"
 }
 
-// chatPeersDown reports whether the attached navi's peer row says it is
+// chatPeersDown reports whether the named navi's peer row says it is
 // disconnected (down/unreachable), and the last-seen time when known. A peer
 // row is matched by the chat's navi name; no matching row means the tab is
 // attached to a navi the hub is not tracking as a fleet peer (an in-process
 // test, or a single-nav direct attach), which is not "down" — the stream is
 // the truth there.
-func (m *tuiModel) chatPeersDown() (bool, time.Time) {
-	name := m.chatNaviName()
+func (m *tuiModel) chatPeersDown(name string) (bool, time.Time) {
 	for _, p := range m.peers {
 		if p.Name == name {
 			down := p.Status == "down" || p.Status == "unreachable" || p.Status == ""
@@ -108,9 +107,15 @@ func (m *tuiModel) chatPeersDown() (bool, time.Time) {
 }
 
 // chatRows builds the chats table from the loaded thought page: foreground
-// thoughts only, sorted pinned-first then newest-activity-first.
+// thoughts only, sorted pinned-first then newest-activity-first. With more
+// than one fleet peer the rows are the cross-navi merge (fleetChats, ADR 0077
+// decision 3); with one peer it is that peer's page.
 func (m *tuiModel) chatRows() []chatRow {
-	down, lastSeen := m.chatPeersDown()
+	if len(m.fleet()) > 1 {
+		if t, ok := m.currentType(); ok && t.Name == objectThought {
+			return m.fleetChats(t)
+		}
+	}
 	now := m.nowNow()
 	rows := make([]chatRow, 0, len(m.list.Rows))
 	for _, r := range m.list.Rows {
@@ -118,9 +123,11 @@ func (m *tuiModel) chatRows() []chatRow {
 		if !ok || !isForeground(o) {
 			continue
 		}
+		name := m.chatNaviName()
+		down, lastSeen := m.chatPeersDown(name)
 		row := chatRow{
 			ID:       r.ID,
-			Navi:     m.chatNaviName(),
+			Navi:     name,
 			Title:    sanitizeLine(stringField(o, "prompt")),
 			Status:   chatStatusWord(m.statusOf(r.ID)),
 			Pinned:   m.chatPins[r.ID],
@@ -132,7 +139,7 @@ func (m *tuiModel) chatRows() []chatRow {
 		}
 		// Last activity: the live overlay's timestamp when the stream has one,
 		// else the declared updated_at.
-		if b, ok := m.badges[r.ID]; ok && !b.at.IsZero() {
+		if b, ok := m.badgeOf(r.ID); ok && !b.at.IsZero() {
 			row.sortTime = b.at
 		} else {
 			row.sortTime = timeField(o, "updated_at")

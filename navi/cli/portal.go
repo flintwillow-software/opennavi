@@ -29,6 +29,12 @@ type PortalDef struct {
 	// credential source the flags produced. A nil Run means the portal is
 	// listed but has no client transport in this binary.
 	Run func(ctx context.Context, endpoint string, creds portal.CredentialSource) error
+	// RunHub runs the portal as the HUB over the operator's peer list
+	// (ADR 0077 decision 4): no endpoint resolution, no --url — the peer list
+	// is the address. A portal with RunHub set is dispatched to it instead of
+	// to Run; `--peer <name>` still parses (it means "start with this peer
+	// attached"), and --url is refused.
+	RunHub func(ctx context.Context, attachPeer string) error
 }
 
 // Portal is the `portal` client role: lists the portals this binary carries or
@@ -63,6 +69,24 @@ func Portal(args []string, defs []PortalDef) error {
 	flags, positional := PartitionArgs(args[1:], fs)
 	if err := fs.Parse(flags); err != nil {
 		return err
+	}
+
+	if def.RunHub != nil {
+		// The hub portal addresses the operator's PEER LIST, not one endpoint
+		// (ADR 0077 decision 4). --url was the single-nav attach and is
+		// retired: an operator script that still passes it is told so.
+		if strings.TrimSpace(*url) != "" {
+			return fmt.Errorf("portal %s is the hub: it reads the peer list (%s), not --url — use --peer <name> to start attached to one peer", name, hub.PeersPath())
+		}
+		if strings.TrimSpace(*token) != "" || strings.TrimSpace(*principalRef) != "" || strings.TrimSpace(*keyPath) != "" || strings.TrimSpace(*keyID) != "" {
+			return fmt.Errorf("portal %s is the hub: credentials come from peers.yaml (credential references) and settings.yaml default_credential, not from flags", name)
+		}
+		if pos := strings.TrimSpace(firstArg(positional)); pos != "" {
+			return fmt.Errorf("portal %s is the hub: it reads the peer list (%s), not a positional endpoint — use --peer <name>", name, hub.PeersPath())
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		return def.RunHub(ctx, strings.TrimSpace(*peer))
 	}
 
 	endpoint, err := resolvePortalTarget(def, *url, *peer, firstArg(positional))

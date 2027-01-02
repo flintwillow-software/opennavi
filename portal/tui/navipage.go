@@ -225,6 +225,24 @@ func (m *tuiModel) openNavipage(p PeerRow) {
 	m.naviRegion = int(naviRegionDAG)
 	m.naviSteerID = ""
 	m.inputFocused = false
+	// A navi page IS "attach to this peer" (ADR 0077 decision 1): the page's
+	// DAG, running region, queue and config are that peer's own stream, so
+	// the page reads through it, and its steer/enqueue writes go to it. A
+	// peer the fleet has no stream for yet asks the caller to dial one (the
+	// hub runtime's Attach hook); without a hook the page draws `not
+	// connected`, as the UX doc says for a down navi.
+	if m.peerForNavi(p.Name) == nil {
+		if m.attachHook != nil {
+			if ps, err := m.attachHook(p.Name); err == nil && ps.Stream != nil {
+				m.SetPeerStreams(append(m.currentFleetStreams(), ps))
+			} else if err != nil {
+				m.status = "attach " + p.Name + ": " + err.Error()
+			}
+		}
+	}
+	if m.peerForNavi(p.Name) != nil {
+		m.AttachPeer(p.Name)
+	}
 	m.trackRunning("")
 }
 
