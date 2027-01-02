@@ -429,6 +429,26 @@ func (c *Client) Act(typeName, id, action string, args map[string]any) error {
 	return err
 }
 
+// StreamErr reports why the live stream stopped, or nil when it is still
+// flowing. It is the cheap "is this peer usable" probe a hub asks after a
+// surface read: an HTTP gateway still answers Surface calls after its SSE
+// stream was refused or closed, so a read that worked does not prove the
+// stream is alive (ADR 0019 decision 8, ADR 0077).
+func (c *Client) StreamErr() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return fmt.Errorf("gateway: stream is closed")
+	}
+	if c.streamErr != nil {
+		return c.streamErr
+	}
+	if !c.streamOpen {
+		return fmt.Errorf("gateway: stream is not open")
+	}
+	return nil
+}
+
 // Watch returns the deltas after a cursor from the local bounded window fed
 // by the stream. It fails when the stream has failed or was never opened, so
 // a caller is never told "no changes" by a broken stream.

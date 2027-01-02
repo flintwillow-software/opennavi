@@ -104,6 +104,12 @@ type PeerState struct {
 	Stale bool
 	// Reason is the last error/refusal, when Status is down/unreachable/degraded.
 	Reason string
+	// Stream is the peer's OPEN portal stream, when the hub has attached one
+	// to it (ADR 0077 decision 2). Nil for a relay, for a peer that is down or
+	// unreachable, and for a peer that has not been dialled. The TUI binds a
+	// navi page (and every write) to THIS stream — one dial per navi, not a
+	// second one.
+	Stream *Stream
 }
 
 // PeerManager is the hub's model of the fleet: every configured peer is
@@ -140,6 +146,16 @@ type PeerManager struct {
 
 	mu     sync.RWMutex
 	byName map[string]*PeerState
+	// open holds the portal streams the hub currently has ATTACHED, keyed by
+	// peer name. A stream is opened by Attach (the TUI binding) or by a
+	// refresh that found the peer reachable while nothing was attached; it
+	// stays open until Close, or until a dial fails. Refresh reads its stats
+	// through the open stream instead of opening a second one and closing it
+	// again (ADR 0077 decision 2).
+	open map[string]peerClient
+	// closed is set by Close so a late Refresh cannot re-open a stream on a
+	// manager the caller has finished with.
+	closed bool
 }
 
 // peerClient is the ONE dialling seam the model needs: the portal stream
@@ -154,6 +170,13 @@ type peerClient interface {
 	portal.Stream
 }
 
+// Stream is the exported form of the dialling seam (ADR 0077 decision 2): an
+// OPEN portal stream to one peer — its object surface, its observation feed,
+// and control — plus the lifecycle. Both bindings (`gateway.Client` over HTTP,
+// `p2p.Client` over libp2p) satisfy it, so a caller that has a Stream does not
+// know (and does not need to know) which transport carried the dial.
+type Stream = peerClient
+
 // NewPeerManager builds a manager over the peer list and settings. The state
 // dir is used for the last-known stats cache; it may be empty to disable
 // caching (tests).
@@ -165,6 +188,7 @@ func NewPeerManager(peers []Peer, settings *Settings, stateDir string) *PeerMana
 		peers:  append([]Peer(nil), peers...),
 		cfg:    settings,
 		byName: make(map[string]*PeerState, len(peers)),
+		open:   make(map[string]peerClient),
 	}
 	if stateDir != "" {
 		m.state = newStateStore(filepath.Join(stateDir, "peer-state.json"))
@@ -253,6 +277,128 @@ func (m *PeerManager) Refresh(ctx context.Context) {
 	}
 }
 
+// Attach opens (or returns the already-open) portal stream to one peer and
+// records it on the peer's state (ADR 0077 decision 2). It is the seam the TUI
+// binds a navi page and every write to: one dial per navi, over whichever
+// binding the endpoint's shape names (ADR 0072/0074) and presenting the same
+// credential rules a refresh uses. A relay has no portal stream and is
+// refused; a peer that is not in the list is refused.
+//
+// The stream stays open until Close (or until a refresh finds the peer
+// unreachable, which drops it); calling Attach twice returns the same stream
+// rather than dialling again.
+func (m *PeerManager) Attach(ctx context.Context, name string) (*Stream, error) {
+	m.mu.RLock()
+	st, ok := m.byName[name]
+	var p *Peer
+	for i := range m.peers {
+		if m.peers[i].Name == name {
+			p = &m.peers[i]
+			break
+		}
+	}
+	var existing peerClient
+	if m.open != nil {
+		existing = m.open[name]
+	}
+	closed := m.closed
+	m.mu.RUnlock()
+	if !ok || p == nil {
+		return nil, fmt.Errorf("hub: unknown peer %q", name)
+	}
+	if p.IsRelay() {
+		return nil, fmt.Errorf("hub: %s is a relay — it has no portal stream to attach to", name)
+	}
+	if closed {
+		return nil, fmt.Errorf("hub: peer manager is closed")
+	}
+	if existing != nil {
+		return &existing, nil
+	}
+	endpoint, peerID, addrs := st.Endpoint, st.PeerID, append([]string(nil), st.Addrs...)
+	client, err := m.dialPeer(*p, endpoint, peerID, addrs)
+	if err != nil {
+		m.fail(name, StatusUnreachable, err)
+		return nil, err
+	}
+	openCtx, cancel := context.WithTimeout(ctx, m.timeout())
+	defer cancel()
+	if err := client.OpenStream(openCtx); err != nil {
+		_ = client.Close()
+		m.fail(name, StatusUnreachable, err)
+		return nil, err
+	}
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		_ = client.Close()
+		return nil, fmt.Errorf("hub: peer manager is closed")
+	}
+	if prev := m.open[name]; prev != nil {
+		// Another goroutine attached the same peer while we dialled: keep the
+		// stream already recorded and close ours, so one peer has one stream.
+		m.mu.Unlock()
+		_ = client.Close()
+		return &prev, nil
+	}
+	m.open[name] = client
+	if st2, ok := m.byName[name]; ok {
+		st2.Stream = &client
+		if st2.Status == StatusUnreachable || st2.Status == "" {
+			st2.Status = StatusIdle
+			st2.Reason = ""
+		}
+	}
+	m.mu.Unlock()
+	return &client, nil
+}
+
+// Close drops every portal stream the hub has attached (ADR 0077 decision 2).
+// It does not shut the discovery host down — the caller owns that — so a
+// manager that was given a shared Discovery keeps its host for the next one.
+// Safe to call more than once; a closed manager refuses further Attaches.
+func (m *PeerManager) Close() {
+	m.mu.Lock()
+	m.closed = true
+	clients := make([]peerClient, 0, len(m.open))
+	for name, c := range m.open {
+		clients = append(clients, c)
+		delete(m.open, name)
+	}
+	for _, st := range m.byName {
+		st.Stream = nil
+	}
+	m.mu.Unlock()
+	for _, c := range clients {
+		_ = c.Close()
+	}
+}
+
+// openStreamFor returns the peer's already-open stream, if any.
+func (m *PeerManager) openStreamFor(name string) peerClient {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.open == nil {
+		return nil
+	}
+	return m.open[name]
+}
+
+// forgetStream drops a stream the manager owns because the peer stopped
+// answering, so the next Attach dials again.
+func (m *PeerManager) forgetStream(name string) {
+	m.mu.Lock()
+	c := m.open[name]
+	delete(m.open, name)
+	if st, ok := m.byName[name]; ok {
+		st.Stream = nil
+	}
+	m.mu.Unlock()
+	if c != nil {
+		_ = c.Close()
+	}
+}
+
 // mergeDiscovered folds verified discovery answers into the fleet. A relay
 // peer's own state is set from its answer (idle when it answered, unreachable
 // when it could not be asked); a discovered navi is added under
@@ -334,20 +480,24 @@ func (m *PeerManager) refreshOne(ctx context.Context, p Peer) {
 // configured navi reached by gateway url and a relay-discovered navi reached
 // by multiaddress differ only in the transport (ADR 0072).
 func (m *PeerManager) refreshPortal(ctx context.Context, p Peer, endpoint, peerID string, addrs []string) {
-	client, err := m.dialPeer(p, endpoint, peerID, addrs)
-	if err != nil {
-		m.fail(p.Name, StatusUnreachable, err)
-		return
+	client := m.openStreamFor(p.Name)
+	opened := client != nil
+	if client == nil {
+		var err error
+		client, err = m.dialPeer(p, endpoint, peerID, addrs)
+		if err != nil {
+			m.fail(p.Name, StatusUnreachable, err)
+			return
+		}
+		openCtx, cancel := context.WithTimeout(ctx, m.timeout())
+		err = client.OpenStream(openCtx)
+		cancel()
+		if err != nil {
+			_ = client.Close()
+			m.fail(p.Name, StatusUnreachable, err)
+			return
+		}
 	}
-	openCtx, cancel := context.WithTimeout(ctx, m.timeout())
-	err = client.OpenStream(openCtx)
-	cancel()
-	if err != nil {
-		_ = client.Close()
-		m.fail(p.Name, StatusUnreachable, err)
-		return
-	}
-	defer client.Close()
 
 	// Reading the surface is a second failure point: the stream opened but the
 	// navi refused the read (a policy refusal, a broken surface) → down, not
@@ -355,10 +505,64 @@ func (m *PeerManager) refreshPortal(ctx context.Context, p Peer, endpoint, peerI
 	// per the UX doc ("stream open, a door reported failed"), so report that.
 	stats, name, serr := readStats(ctx, client.Objects())
 	if serr != nil {
+		if opened {
+			// The stream we kept open for a bound model has stopped
+			// answering: drop it (so the next Attach dials again) and record
+			// the failure honestly. A fresh dial's stream is closed too — a
+			// stats dial leaves no stream behind.
+			m.forgetStream(p.Name)
+		} else {
+			_ = client.Close()
+		}
 		m.fail(p.Name, StatusDegraded, serr)
 		return
 	}
+	if !opened {
+		// A peer whose surface READS but whose stream has already died (the
+		// gateway's HTTP surface still answers a read AFTER the observation
+		// stream was refused or closed, ADR 0019 decision 8) is not reachable:
+		// the row must say `down` with the reason, not idle. This is the
+		// difference between "the stats read worked" and "the peer is usable".
+		if err := streamErrOf(client); err != nil {
+			_ = client.Close()
+			m.fail(p.Name, StatusDown, err)
+			return
+		}
+		m.success(p.Name, stats, name)
+		// A stats-only dial keeps its stream when the peer answered: the
+		// model may attach to it next (ADR 0077 decision 2). The stream is
+		// the hub's from here on and is closed by Close.
+		m.mu.Lock()
+		if !m.closed {
+			if _, exists := m.open[p.Name]; !exists {
+				m.open[p.Name] = client
+				if st, ok := m.byName[p.Name]; ok {
+					st.Stream = &client
+				}
+			} else {
+				// Lost the race to an Attach: close ours, keep theirs.
+				m.mu.Unlock()
+				_ = client.Close()
+				return
+			}
+		} else {
+			m.mu.Unlock()
+			_ = client.Close()
+			return
+		}
+		m.mu.Unlock()
+		return
+	}
 	m.success(p.Name, stats, name)
+}
+
+// streamErrOf asks a client whether its stream is dead. A binding that cannot
+// say (a fake in a test) is treated as healthy.
+func streamErrOf(c peerClient) error {
+	if ch, ok := c.(interface{ StreamErr() error }); ok {
+		return ch.StreamErr()
+	}
+	return nil
 }
 
 // refreshDiscovered dials every relay-discovered navi over p2p (NAVI-753):
