@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **ADR 0077 — the TUI is the hub: a fleet transport over N portal streams (NAVI-1042)** — records the transport model the milestone implements: the model holds a FLEET of peer streams with one *attached* peer (the navi page IS "attach to this peer"); `hub.PeerManager` keeps the streams it dials open and exposes a per-peer `Stream` to the TUI; the fleet-wide screens read the `PeerRows` projection while the peer-scoped ones read the attached peer's own stream; writes go through the attached peer's stream; aggregation is a client-side merge (the hub never owns navi state — no new server, no new wire protocol); `opennavi portal tui` takes the peer list only (`--url` retired; `--peer` is "start with this peer attached"); the single-nav `tui.RunAttached(ctx, endpoint, creds)` is removed. Design record only — no code change. — `Semver: patch`
+
 ## [1.0.0] - 2027-01-01
 
 ### Tests
