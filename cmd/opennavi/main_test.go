@@ -6,6 +6,8 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/flintwillow-software/opennavi/navi/cli"
 )
 
 // captureStdout runs fn with stdout redirected and returns what it printed.
@@ -51,16 +53,26 @@ func TestPortalListCarriesTUIAndGUI(t *testing.T) {
 	}
 }
 
-// TestPortalDefsCarryRun pins that every portal in the table has a Run
-// (replacing the old hard-coded switch): the tui is the real terminal portal,
-// and the gui slot reports that no graphical portal ships.
+// TestPortalDefsCarryRun pins that every portal in the table has a Run or a
+// RunHub (replacing the old hard-coded switch): the tui is the hub terminal
+// portal (ADR 0077 — RunHub over the peer list), the gui slot reports that no
+// graphical portal ships, and NO portal is the retired single-nav attach
+// (tui.RunAttached a single endpoint).
 func TestPortalDefsCarryRun(t *testing.T) {
 	defs := portalDefs()
 	seen := map[string]bool{}
 	for _, d := range defs {
 		seen[d.Name] = true
-		if d.Run == nil {
-			t.Errorf("portal %q has no Run", d.Name)
+		if d.Run == nil && d.RunHub == nil {
+			t.Errorf("portal %q has neither Run nor RunHub", d.Name)
+		}
+		if d.Name == "tui" {
+			if d.RunHub == nil {
+				t.Error("the tui portal must be the hub (RunHub); the single-nav RunAttached is removed")
+			}
+			if d.Run != nil {
+				t.Error("the tui portal must not carry the single-nav Run")
+			}
 		}
 	}
 	for _, want := range []string{"tui", "gui"} {
@@ -75,6 +87,22 @@ func TestPortalDefsCarryRun(t *testing.T) {
 			if err := d.Run(context.Background(), "http://127.0.0.1:1", nil); err == nil {
 				t.Error("the gui slot must report that no graphical portal ships")
 			}
+		}
+	}
+}
+
+// TestPortalTUITakesThePeerListNotAnEndpoint pins the deprecation guard
+// (NAVI-1047, ADR 0077 decision 4): `portal tui` is the hub over the peer
+// list, so --url and a positional endpoint are refused rather than silently
+// falling back to single-nav attach.
+func TestPortalTUITakesThePeerListNotAnEndpoint(t *testing.T) {
+	for _, args := range [][]string{
+		{"portal", "tui", "--url", "http://127.0.0.1:8090"},
+		{"portal", "tui", "http://127.0.0.1:8090"},
+		{"portal", "tui", "--principal", "service:cli", "--key", "/tmp/k.pem", "--key-id", "k1"},
+	} {
+		if err := cli.Portal(args[1:], portalDefs()); err == nil {
+			t.Errorf("cli.Portal(%v) must refuse the single-nav addressing", args)
 		}
 	}
 }

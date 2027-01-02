@@ -24,7 +24,6 @@ import (
 
 	"github.com/flintwillow-software/opennavi/navi/cli"
 	"github.com/flintwillow-software/opennavi/portal"
-	"github.com/flintwillow-software/opennavi/portal/tui"
 )
 
 const usage = `opennavi — the portal hub and client roles
@@ -36,8 +35,8 @@ const usage = `opennavi — the portal hub and client roles
   opennavi health [...]          probe a navi
   opennavi enqueue "prompt" ...  enqueue a thought on a navi
 
-  opennavi portal tui --url http://host:8090 [--token T | --principal P --key K --key-id ID]
-  opennavi portal tui --peer bastilli      (a named peer from ~/.config/navi/peers.yaml)
+  opennavi portal tui [--peer bastilli]    the hub over ~/.config/navi/peers.yaml
+                                           (--peer starts with that peer attached)
 `
 
 func main() {
@@ -76,8 +75,8 @@ func portalDefs() []cli.PortalDef {
 	return []cli.PortalDef{
 		{
 			Name:        "tui",
-			Description: "Terminal UI portal",
-			Run:         tui.RunAttached,
+			Description: "Terminal UI portal — the hub over the operator's peer list",
+			RunHub:      cli.RunHub,
 		},
 		{
 			Name:        "gui",

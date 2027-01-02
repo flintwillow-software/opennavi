@@ -342,6 +342,10 @@ type tuiModel struct {
 	// favouriteToggle persists a favourite pin (the hub's settings file) when
 	// one is installed; nil means the pin is local to this process.
 	favouriteToggle func(name string) bool
+	// attachHook lets the caller (the hub runtime) supply a peer stream when a
+	// navi page opens for a peer the fleet has no stream for yet (an attach
+	// that re-dials). Nil falls back to the fleet's already-open stream.
+	attachHook func(name string) (PeerStream, error)
 	// clipper copies text to the terminal clipboard when installed (the
 	// navis-tab `c` connect command, NAVI-748); nil puts it on the status bar.
 	clipper func(text string)
@@ -431,6 +435,12 @@ type tuiModel struct {
 	// revamp removes is actions gated on `m.mode`, not on which widget is
 	// focused.
 	inputFocused bool
+	// The fleet (NAVI-1041, ADR 0077): every navi peer the hub holds an open
+	// stream for, keyed by name, in peer-list order; attached is the peer the
+	// focused peer-scoped screen reads and writes through (see fleet.go).
+	peersByName map[string]*peerState
+	peerOrder   []*peerState
+	attached    string
 	// actionMenu is the leader (`ctrl+a`) menu: the focused object's declared
 	// actions, so an action is reachable even while the input owns the
 	// keyboard. Empty when the menu is closed.
@@ -538,13 +548,22 @@ type tuiModel struct {
 
 // NewModel builds the model over a transport.
 func NewModel(tr Transport) *tuiModel {
+	if tr == nil {
+		return newModel(nil)
+	}
+	return newModel(tr)
+}
+
+// newModel is NewModel's body, tolerating a nil transport: the hub model with
+// an EMPTY peer list (NewEmptyHubModel) has no stream to read, and its navis
+// tab says the peer list is empty.
+func newModel(tr Transport) *tuiModel {
 	m := &tuiModel{
 		transport:   tr,
-		objects:     tr.Objects(),
-		feed:        tr.Feed(),
 		items:       make(map[string]object.Object),
 		badges:      make(map[string]badge),
 		transcripts: make(map[string][]turn),
+		peersByName: make(map[string]*peerState),
 		mode:        ModeHome,
 		theme:       newTheme(),
 		keys:        defaultKeyMap(),
@@ -565,7 +584,23 @@ func NewModel(tr Transport) *tuiModel {
 		width:  defaultWidth,
 		height: defaultHeight,
 	}
-	m.loadTypes()
+	// The degenerate one-entry fleet: NewModel(tr) over one stream is the hub
+	// model with a single peer (ADR 0077 decision 1). SetPeerStreams replaces
+	// the fleet with the hub's own; the label is "local" until the caller names
+	// the peer (the hub runtime passes the peer's own name). A nil transport
+	// is the empty fleet (an empty peers.yaml): no attached peer.
+	if tr != nil {
+		m.peersByName["local"] = &peerState{
+			Name:   "local",
+			stream: tr,
+			feed:   tr.Feed(),
+			items:  make(map[string]object.Object),
+		}
+		m.peerOrder = []*peerState{m.peersByName["local"]}
+		m.attached = "local"
+		m.attachState(m.peersByName["local"])
+		m.loadTypes()
+	}
 	return m
 }
 
@@ -640,6 +675,27 @@ func (m *tuiModel) refreshList() {
 		m.status = "list " + t.Name + ": " + err.Error()
 		return
 	}
+	if st := m.attachedState(); st != nil {
+		// The attached peer's page is the one the focused screen reads; keep
+		// it on the peer's state so an attach switch back to it re-merges the
+		// same rows (fleet.go).
+		st.items = make(map[string]object.Object, len(objs))
+		for _, o := range objs {
+			st.items[o.ID] = o
+		}
+		st.loaded = true
+	}
+	// The cross-navi tables (the thought queue tab, the chats table) are a
+	// client-side merge of every fleet peer's loaded page (ADR 0077 decision
+	// 3), each row tagged with the peer it came from. The NAVI PAGE's queue
+	// region is NOT the cross-navi table: it is this peer's own page (the
+	// attached peer's rows), so a page for one navi stays that navi's.
+	// With one peer the merge is that peer's page — the same rows the
+	// single-stream model read.
+	if t.Name == objectThought && len(m.fleet()) > 1 && m.mode != ModeNaviPage {
+		objs = m.fleetQueueRows(t)
+		next = ""
+	}
 	objs = m.applyClientFilters(objs)
 	objs = m.globalOrder(objs)
 	m.list = view.ListOf(t, objs, next)
@@ -652,12 +708,20 @@ func (m *tuiModel) refreshList() {
 	for _, o := range objs {
 		m.items[o.ID] = o
 	}
-	// The overlay is keyed by object id and outlives the page, so a row the
-	// filter removed must not keep a stale badge. Prune to what is on screen:
-	// a filtered-out thought's live status is not this page's to show.
-	for id := range m.badges {
-		if _, on := m.items[id]; !on {
-			delete(m.badges, id)
+	// The overlay is keyed by (peer, object id) and outlives the page, so a
+	// row the filter removed must not keep a stale badge. Prune to what is on
+	// screen: a filtered-out thought's live status is not this page's to show.
+	// A merged (multi-peer) page keeps each peer's badge: its row belongs to
+	// that peer.
+	if len(m.fleet()) <= 1 {
+		for key := range m.badges {
+			peer, id := splitPeerKey(key)
+			if peer != "" && peer != m.attached {
+				continue
+			}
+			if _, on := m.items[id]; !on {
+				delete(m.badges, key)
+			}
 		}
 	}
 	if m.sel >= len(m.list.Rows) {
@@ -772,6 +836,11 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, expireStatus(m.status)
 		}
 		return m, nil
+	case PeerFeedMsg:
+		// One fleet member's batch (ADR 0077 decision 1): folded into THAT
+		// peer's namespaced page, with its own cursor.
+		m.applyPeerFeed(msg)
+		return m, nil
 	case feedMsg:
 		// Apply only events past the consumer cursor, and never move the
 		// cursor backwards: a duplicate delivery of an applied range must
@@ -824,17 +893,60 @@ func (m *tuiModel) refreshBlocked() {
 // statusOf reports an object's status: the live overlay when the event stream
 // has updated it, else the declared field the surface served.
 func (m *tuiModel) statusOf(id string) string {
-	if b, ok := m.badges[id]; ok && b.status != "" {
+	if b, ok := m.badgeOf(id); ok && b.status != "" {
 		return b.status
 	}
 	return stringField(m.items[id], "status")
 }
 
-// setBadge merges the live overlay for one object.
+// objectOf returns the object for id from the attached peer's page or, for a
+// merged row, from the peer's own loaded page.
+func (m *tuiModel) objectOf(id string) (object.Object, bool) {
+	if o, ok := m.items[id]; ok {
+		return o, true
+	}
+	if name := m.peerNameOfRow(id); name != "" {
+		if st := m.peerForNavi(name); st != nil {
+			o, ok := st.items[id]
+			return o, ok
+		}
+	}
+	return object.Object{}, false
+}
+
+// badgeKey namespaces a badge by peer: a MULTI-peer fleet keys its badges
+// (peer, id) so two navis with the same thought id never share a badge
+// (fleet.go's peerKey). The single-peer model (NewModel, attached "local")
+// keeps the bare id, so the single-stream tests and the model's overlay seam
+// are unchanged.
+func (m *tuiModel) badgeKey(id string) string {
+	if len(m.fleet()) > 1 && m.attached != "" {
+		return peerKey(m.attached, id)
+	}
+	return id
+}
+
+// setBadge merges the live overlay for one object of the ATTACHED peer.
 func (m *tuiModel) setBadge(id string, mutate func(*badge)) {
-	b := m.badges[id]
+	key := m.badgeKey(id)
+	b := m.badges[key]
 	mutate(&b)
-	m.badges[id] = b
+	m.badges[key] = b
+}
+
+// badgeOf reads the live badge for an object: the row's own peer when the
+// cross-navi merge tagged it (its navi field), else the attached peer's.
+func (m *tuiModel) badgeOf(id string) (badge, bool) {
+	if len(m.fleet()) > 1 {
+		if name := m.peerNameOfRow(id); name != "" {
+			if b, ok := m.badges[peerKey(name, id)]; ok {
+				return b, true
+			}
+		}
+	}
+	key := m.badgeKey(id)
+	b, ok := m.badges[key]
+	return b, ok
 }
 
 func (m *tuiModel) age(t time.Time) string {
@@ -1314,13 +1426,20 @@ func (m *tuiModel) loadTranscript(thoughtID string) {
 // yields just the prompt, so an empty transcript still renders something.
 func (m *tuiModel) seedTurns(thoughtID string) []turn {
 	var out []turn
-	if m.objects != nil {
+	surf, _, serr := m.surfaceFor(thoughtID)
+	if serr != nil {
+		// A down peer's conversation is simply not readable; the prompt (from
+		// the loaded page) still renders, and the status line says why.
+		m.status = "transcript " + thoughtID + ": " + serr.Error()
+		surf = nil
+	}
+	if surf != nil {
 		if t, ok := m.typeByName(objectThought); ok {
 			detail := "transcript"
 			if v, ok := view.Hint(t, object.ViewChat); ok && v.Detail != "" {
 				detail = v.Detail
 			}
-			chat, err := view.ReadChat(m.objects, t.Name, thoughtID, detail, object.Query{Limit: listPage})
+			chat, err := view.ReadChat(surf, t.Name, thoughtID, detail, object.Query{Limit: listPage})
 			if err != nil {
 				// A failed transcript read is not silent: a completed thought
 				// whose conversation will not load is a defect the reader should
@@ -2319,7 +2438,17 @@ func (m *tuiModel) enqueueStep() {
 		if m.enqMin > 0 {
 			notBefore = time.Now().UTC().Add(time.Duration(float64(m.enqMin) * float64(time.Minute)))
 		}
-		if err := m.transport.Enqueue(m.enqPrompt, m.enqPrio, notBefore); err != nil {
+		tr := m.transport
+		if st := m.peerForNavi(m.enqNavi); st != nil {
+			tr = st.stream
+		}
+		var err error
+		if tr != nil {
+			err = tr.Enqueue(m.enqPrompt, m.enqPrio, notBefore)
+		} else {
+			err = fmt.Errorf("tui: no peer stream to enqueue on")
+		}
+		if err != nil {
 			m.status = "enqueue failed: " + err.Error()
 		} else {
 			deferNote := ""
@@ -2424,7 +2553,12 @@ func (m *tuiModel) open(id string) {
 		m.enterLive(id)
 		return
 	}
-	d, err := view.ReadDetail(m.objects, t.Name, id)
+	surf, _, err := m.surfaceFor(id)
+	if err != nil {
+		m.status = "detail " + id + ": " + err.Error()
+		return
+	}
+	d, err := view.ReadDetail(surf, t.Name, id)
 	if err != nil {
 		m.status = "detail " + id + ": " + err.Error()
 		return
@@ -2442,10 +2576,66 @@ func (m *tuiModel) open(id string) {
 // id to act on.
 func (m *tuiModel) act(id, action string, args map[string]any) error {
 	t, ok := m.currentType()
-	if !ok || m.objects == nil {
+	if !ok {
 		return fmt.Errorf("tui: no object surface")
 	}
-	return m.objects.Act(t.Name, id, action, args)
+	// The write goes to the PEER THE ROW BELONGS TO (NAVI-1043, ADR 0077
+	// decision 3): the merged queue table carries rows from every peer, and a
+	// row's `navi` field names whose stream to write through. A peer that is
+	// down refuses with a message naming the peer and why, rather than writing
+	// to another peer or silently doing nothing.
+	surf, peer, err := m.surfaceFor(id)
+	if err != nil {
+		return err
+	}
+	if err := surf.Act(t.Name, id, action, args); err != nil {
+		if peer != "" {
+			return fmt.Errorf("%s: %w", peer, err)
+		}
+		return err
+	}
+	return nil
+}
+
+// surfaceFor resolves the object surface a write for id goes to: the peer the
+// row belongs to when the page is a multi-peer merge (the row's navi field),
+// else the attached peer's surface. A peer whose stream is down is refused
+// with a message naming it (NAVI-1043).
+func (m *tuiModel) surfaceFor(id string) (object.Surface, string, error) {
+	if len(m.fleet()) > 1 {
+		if name := m.peerNameOfRow(id); name != "" {
+			st := m.peerForNavi(name)
+			if st == nil || st.stream == nil {
+				return nil, name, fmt.Errorf("%s: not connected", name)
+			}
+			if !peerUp(st.Status) && st.Status != "" {
+				return nil, name, fmt.Errorf("%s: %s — %s", name, st.Status, "not connected")
+			}
+			return st.stream.Objects(), name, nil
+		}
+	}
+	if m.objects == nil {
+		return nil, m.queueNaviName(), fmt.Errorf("tui: no object surface")
+	}
+	return m.objects, "", nil
+}
+
+// peerNameOfRow returns the navi a row belongs to when the cross-navi merge
+// tagged it, else "".
+func (m *tuiModel) peerNameOfRow(id string) string {
+	if o, ok := m.items[id]; ok {
+		if n := stringField(o, naviField); n != "" {
+			return n
+		}
+	}
+	// A chat row (chats tab) may come from another peer's page; look it up by
+	// id across the fleet.
+	for _, st := range m.fleet() {
+		if _, ok := st.items[id]; ok && st.Name != m.attached {
+			return st.Name
+		}
+	}
+	return ""
 }
 
 // doAction dispatches one of the list's action keys. The descriptor decides
@@ -3273,7 +3463,8 @@ func (m *tuiModel) withOutputColumn(cols []view.Column) []view.Column {
 // running thought's activity preview, empty for every other row. Single-line
 // by construction — the preview is sanitized when it lands (NAVI-704).
 func (m *tuiModel) outputCell(id string) string {
-	return m.badges[id].activity
+	b, _ := m.badgeOf(id)
+	return b.activity
 }
 
 // buildGrid resolves the descriptor's columns against the frame.
@@ -3341,7 +3532,7 @@ func (g grid) separator(th theme) string {
 // row renders one data row: the marker gutter, each cell aligned by its
 // column's kind (the live-output column included), and the flags.
 func (g grid) row(th theme, m *tuiModel, i int, row view.Row) []string {
-	b := m.badges[row.ID]
+	b, _ := m.badgeOf(row.ID)
 
 	mark := " "
 	if i == m.sel {
@@ -3690,7 +3881,7 @@ const (
 // append the live-output column, so a quiet page gets the width back.
 func (m *tuiModel) pageHasActivity() bool {
 	for _, row := range m.list.Rows {
-		if m.badges[row.ID].activity != "" {
+		if b, _ := m.badgeOf(row.ID); b.activity != "" {
 			return true
 		}
 	}

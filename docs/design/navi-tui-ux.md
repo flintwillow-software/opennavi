@@ -1,7 +1,7 @@
 ---
-status: draft
+status: accepted
 created: '2026-12-23'
-updated: '2026-12-23'
+updated: '2027-01-01'
 tags:
   - design
   - portal
@@ -12,11 +12,12 @@ tags:
 # The `opennavi` hub — UX design
 
 > Illustrative shapes for the portal hub decided in
-> [ADR 0058](../adr/0058-portal-shipped-from-the-sdk.md). The ADR holds the
-> decisions (one binary, a command per portal, a peer list, one stream version);
-> this note holds the screens: what the operator sees, how they move, and what
-> each screen can do. It is deliberately concrete so the model can be built
-> before the transport is finished.
+> [ADR 0058](../adr/0058-portal-shipped-from-the-sdk.md) and
+> [ADR 0077](../adr/0077-the-tui-is-the-hub.md). The ADRs hold the decisions
+> (one binary, a command per portal, a peer list, one stream version; the hub
+> is the only TUI — a fleet of peer streams with one attached peer); this note
+> holds the screens: what the operator sees, how they move, and what each
+> screen can do.
 
 ## The model in one paragraph
 

@@ -15,8 +15,8 @@
 //	func main() {
 //	    args := os.Args[1:]
 //	    switch role(args) {
-//	    case "connect":
-//	        err = cli.Connect(args[1:])
+//	    case "portal":
+//	        err = cli.Portal(args[1:], defs)
 //	    case "enqueue":
 //	        err = cli.Enqueue(args[1:])
 //	    case "health":
