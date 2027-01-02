@@ -129,3 +129,76 @@ func runHubModel(ctx context.Context, m *tuiModel, opts HubOptions) error {
 	_, err := prog.Run()
 	return err
 }
+
+// The hub model's small exported accessors: what a caller (the CLI's e2e, a
+// tool) needs to drive the hub model without reaching into unexported state.
+// They are reads plus the two navigation actions the hub is about.
+
+// Attached is the attached peer's name ("" when the fleet is empty).
+func (m *tuiModel) Attached() string { return m.attached }
+
+// QueueRows returns the current queue table's rows as (id, navi) pairs: the
+// cross-navi merge with each row's navi, in table order.
+type QueueRow struct {
+	ID   string
+	Navi string
+}
+
+// QueueRows returns the queue table's rows with the navi each belongs to.
+func (m *tuiModel) QueueRows() []QueueRow {
+	out := make([]QueueRow, 0, len(m.list.Rows))
+	for _, r := range m.list.Rows {
+		out = append(out, QueueRow{ID: r.ID, Navi: m.queueNaviOf(r.ID)})
+	}
+	return out
+}
+
+// ShowQueueTab switches the model to the queue tab (the cross-navi table).
+func (m *tuiModel) ShowQueueTab() { m.goTab(tabQueue) }
+
+// ShowChatsTab switches the model to the chats tab.
+func (m *tuiModel) ShowChatsTab() { m.goTab(tabChats) }
+
+// ShowNavisTab switches the model to the navis tab.
+func (m *tuiModel) ShowNavisTab() { m.goTab(tabNavis) }
+
+// OpenNaviPage pushes the navi page for the named peer (attaching its stream).
+func (m *tuiModel) OpenNaviPage(name string) {
+	for _, p := range m.peers {
+		if p.Name == name {
+			m.openNavipage(p)
+			return
+		}
+	}
+	m.openNavipage(PeerRow{Name: name, Kind: "navi", Via: "local"})
+}
+
+// ChatRows returns the chats table's rows (the cross-navi foreground
+// conversations): id, navi, status, stale.
+type ChatRow struct {
+	ID     string
+	Navi   string
+	Status string
+	Stale  bool
+}
+
+// ChatRows returns the chats table's rows.
+func (m *tuiModel) ChatRows() []ChatRow {
+	rows := m.chatRows()
+	out := make([]ChatRow, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, ChatRow{ID: r.ID, Navi: r.Navi, Status: r.Status, Stale: r.Stale})
+	}
+	return out
+}
+
+// StatusOf reports an object's status through the model's live overlay.
+func (m *tuiModel) StatusOf(id string) string { return m.statusOf(id) }
+
+// AttachPeerByName attaches the named peer's stream (the navi page's attach
+// without pushing the page): returns false when the peer has no stream.
+func (m *tuiModel) AttachPeerByName(name string) bool { return m.AttachPeer(name) }
+
+// ThemeForTest installs the plain (no-colour) theme on a hub model, for a
+// caller's e2e that renders frames without a terminal.
+func ThemeForTest(m *tuiModel) { m.theme = newThemeFor(false) }

@@ -132,6 +132,10 @@ func (m *tuiModel) goTab(i int) {
 		m.mode = ModeList
 		m.inputFocused = false
 		m.dagFocus = false
+		// The queue tab is the cross-navi table when the fleet has more than
+		// one peer (ADR 0077 decision 3), so entering it re-reads the page:
+		// the merged rows differ from a navi page's own page.
+		m.refreshList()
 	case tabSettings:
 		// The settings tab is the HUB's own settings (NAVI-751) — not the
 		// navi's config, which shows read-only on the navi page's config

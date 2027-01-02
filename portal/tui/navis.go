@@ -94,6 +94,19 @@ func (m *tuiModel) loadPeers() {
 		return
 	}
 	m.peers = m.peersFn()
+	// Fold the hub's fresh status into the fleet state so the cross-navi
+	// tables mark a down peer stale (and clear it when it returns) the moment
+	// the fleet rows change (ADR 0077 decision 3).
+	for _, p := range m.peers {
+		if st, ok := m.peersByName[p.Name]; ok {
+			if p.Status != "" {
+				st.Status = p.Status
+			}
+			if !p.LastSeen.IsZero() {
+				st.updatedAt = p.LastSeen
+			}
+		}
+	}
 }
 
 // peersRefresh invokes the hub refresh if one was installed.

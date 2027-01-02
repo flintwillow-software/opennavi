@@ -899,6 +899,21 @@ func (m *tuiModel) statusOf(id string) string {
 	return stringField(m.items[id], "status")
 }
 
+// objectOf returns the object for id from the attached peer's page or, for a
+// merged row, from the peer's own loaded page.
+func (m *tuiModel) objectOf(id string) (object.Object, bool) {
+	if o, ok := m.items[id]; ok {
+		return o, true
+	}
+	if name := m.peerNameOfRow(id); name != "" {
+		if st := m.peerForNavi(name); st != nil {
+			o, ok := st.items[id]
+			return o, ok
+		}
+	}
+	return object.Object{}, false
+}
+
 // badgeKey namespaces a badge by peer: a MULTI-peer fleet keys its badges
 // (peer, id) so two navis with the same thought id never share a badge
 // (fleet.go's peerKey). The single-peer model (NewModel, attached "local")
@@ -919,8 +934,16 @@ func (m *tuiModel) setBadge(id string, mutate func(*badge)) {
 	m.badges[key] = b
 }
 
-// badgeOf reads the attached peer's live badge for an object.
+// badgeOf reads the live badge for an object: the row's own peer when the
+// cross-navi merge tagged it (its navi field), else the attached peer's.
 func (m *tuiModel) badgeOf(id string) (badge, bool) {
+	if len(m.fleet()) > 1 {
+		if name := m.peerNameOfRow(id); name != "" {
+			if b, ok := m.badges[peerKey(name, id)]; ok {
+				return b, true
+			}
+		}
+	}
 	key := m.badgeKey(id)
 	b, ok := m.badges[key]
 	return b, ok
@@ -1403,13 +1426,20 @@ func (m *tuiModel) loadTranscript(thoughtID string) {
 // yields just the prompt, so an empty transcript still renders something.
 func (m *tuiModel) seedTurns(thoughtID string) []turn {
 	var out []turn
-	if m.objects != nil {
+	surf, _, serr := m.surfaceFor(thoughtID)
+	if serr != nil {
+		// A down peer's conversation is simply not readable; the prompt (from
+		// the loaded page) still renders, and the status line says why.
+		m.status = "transcript " + thoughtID + ": " + serr.Error()
+		surf = nil
+	}
+	if surf != nil {
 		if t, ok := m.typeByName(objectThought); ok {
 			detail := "transcript"
 			if v, ok := view.Hint(t, object.ViewChat); ok && v.Detail != "" {
 				detail = v.Detail
 			}
-			chat, err := view.ReadChat(m.objects, t.Name, thoughtID, detail, object.Query{Limit: listPage})
+			chat, err := view.ReadChat(surf, t.Name, thoughtID, detail, object.Query{Limit: listPage})
 			if err != nil {
 				// A failed transcript read is not silent: a completed thought
 				// whose conversation will not load is a defect the reader should
@@ -2523,7 +2553,12 @@ func (m *tuiModel) open(id string) {
 		m.enterLive(id)
 		return
 	}
-	d, err := view.ReadDetail(m.objects, t.Name, id)
+	surf, _, err := m.surfaceFor(id)
+	if err != nil {
+		m.status = "detail " + id + ": " + err.Error()
+		return
+	}
+	d, err := view.ReadDetail(surf, t.Name, id)
 	if err != nil {
 		m.status = "detail " + id + ": " + err.Error()
 		return
@@ -2541,10 +2576,66 @@ func (m *tuiModel) open(id string) {
 // id to act on.
 func (m *tuiModel) act(id, action string, args map[string]any) error {
 	t, ok := m.currentType()
-	if !ok || m.objects == nil {
+	if !ok {
 		return fmt.Errorf("tui: no object surface")
 	}
-	return m.objects.Act(t.Name, id, action, args)
+	// The write goes to the PEER THE ROW BELONGS TO (NAVI-1043, ADR 0077
+	// decision 3): the merged queue table carries rows from every peer, and a
+	// row's `navi` field names whose stream to write through. A peer that is
+	// down refuses with a message naming the peer and why, rather than writing
+	// to another peer or silently doing nothing.
+	surf, peer, err := m.surfaceFor(id)
+	if err != nil {
+		return err
+	}
+	if err := surf.Act(t.Name, id, action, args); err != nil {
+		if peer != "" {
+			return fmt.Errorf("%s: %w", peer, err)
+		}
+		return err
+	}
+	return nil
+}
+
+// surfaceFor resolves the object surface a write for id goes to: the peer the
+// row belongs to when the page is a multi-peer merge (the row's navi field),
+// else the attached peer's surface. A peer whose stream is down is refused
+// with a message naming it (NAVI-1043).
+func (m *tuiModel) surfaceFor(id string) (object.Surface, string, error) {
+	if len(m.fleet()) > 1 {
+		if name := m.peerNameOfRow(id); name != "" {
+			st := m.peerForNavi(name)
+			if st == nil || st.stream == nil {
+				return nil, name, fmt.Errorf("%s: not connected", name)
+			}
+			if !peerUp(st.Status) && st.Status != "" {
+				return nil, name, fmt.Errorf("%s: %s — %s", name, st.Status, "not connected")
+			}
+			return st.stream.Objects(), name, nil
+		}
+	}
+	if m.objects == nil {
+		return nil, m.queueNaviName(), fmt.Errorf("tui: no object surface")
+	}
+	return m.objects, "", nil
+}
+
+// peerNameOfRow returns the navi a row belongs to when the cross-navi merge
+// tagged it, else "".
+func (m *tuiModel) peerNameOfRow(id string) string {
+	if o, ok := m.items[id]; ok {
+		if n := stringField(o, naviField); n != "" {
+			return n
+		}
+	}
+	// A chat row (chats tab) may come from another peer's page; look it up by
+	// id across the fleet.
+	for _, st := range m.fleet() {
+		if _, ok := st.items[id]; ok && st.Name != m.attached {
+			return st.Name
+		}
+	}
+	return ""
 }
 
 // doAction dispatches one of the list's action keys. The descriptor decides

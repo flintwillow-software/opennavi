@@ -25,7 +25,6 @@ import (
 func RunHub(ctx context.Context, attachPeer string) error {
 	peersPath := hub.PeersPath()
 	settingsPath := hub.SettingsPath()
-	stateDir := hub.StateDir()
 
 	peersFile, err := hub.LoadPeers(peersPath)
 	if err != nil {
@@ -36,34 +35,17 @@ func RunHub(ctx context.Context, attachPeer string) error {
 		return err
 	}
 
-	mgr := hub.NewPeerManager(peersFile.Peers, settings, stateDir)
-	mgr.ApplyCache()
-
-	// Relay discovery (ADR 0042/0074/0075): only when the operator pinned a
-	// trust store and declared relay peers. A hand-listed fleet needs neither.
-	var disc *hub.Discovery
-	if len(peersFile.Peers) > 0 {
-		if trust, terr := hub.LoadTrustSource(hub.TrustPath()); terr != nil {
-			return terr
-		} else if trust != nil {
-			d, derr := hub.NewDiscoveryWithDialer(peersFile.Peers, trust, settings, nil, peersFile.RelayDialURL)
-			if derr != nil {
-				return derr
-			}
-			if d.Enabled() {
-				disc = d
-				mgr.SetDiscovery(disc)
-				defer disc.Close()
-			}
-		}
+	rt, err := newHubRuntime(ctx, peersFile, settings, peersPath, settingsPath)
+	if err != nil {
+		return err
 	}
-	defer mgr.Close()
+	defer rt.Close()
 
 	// One dial pass to fill the fleet before the first frame: an unreachable
 	// peer records its reason, it does not stop the UI.
-	mgr.Refresh(ctx)
+	rt.mgr.Refresh(ctx)
 
-	fleet := peerStreams(mgr.Peers())
+	fleet := peerStreams(rt.mgr.Peers())
 	// A named peer starts attached; the fleet is dialled either way.
 	if attachPeer != "" {
 		found := false
@@ -88,26 +70,93 @@ func RunHub(ctx context.Context, attachPeer string) error {
 		}
 	}
 
-	opts := tui.HubOptions{
+	opts := rt.options(ctx, fleet)
+	model := tui.NewHubModel(opts)
+	if attachPeer != "" {
+		model.AttachPeer(attachPeer)
+	}
+	return tui.RunHubModel(ctx, model, opts)
+}
+
+// hubRuntime is the hub as `opennavi portal tui` builds it: the PeerManager,
+// the optional relay Discovery, the settings document and the paths they were
+// loaded from. It is a value so a test can build one over temp files and drive
+// the fleet without opening a terminal.
+type hubRuntime struct {
+	mgr          *hub.PeerManager
+	disc         *hub.Discovery
+	settings     *hub.Settings
+	peersFile    *hub.PeersFile
+	peersPath    string
+	settingsPath string
+}
+
+// newHubRuntime builds the manager over the loaded peer list and settings, plus
+// a Discovery when the operator pinned a trust store AND declared relay peers
+// (ADR 0042/0074/0075 — the fail-closed default otherwise: a hand-listed fleet
+// needs neither).
+func newHubRuntime(ctx context.Context, peersFile *hub.PeersFile, settings *hub.Settings, peersPath, settingsPath string) (*hubRuntime, error) {
+	mgr := hub.NewPeerManager(peersFile.Peers, settings, hub.StateDir())
+	mgr.ApplyCache()
+	rt := &hubRuntime{mgr: mgr, settings: settings, peersFile: peersFile, peersPath: peersPath, settingsPath: settingsPath}
+	if len(peersFile.Peers) > 0 {
+		trust, terr := hub.LoadTrustSource(hub.TrustPath())
+		if terr != nil {
+			mgr.Close()
+			return nil, terr
+		}
+		if trust != nil {
+			d, derr := hub.NewDiscoveryWithDialer(peersFile.Peers, trust, settings, nil, peersFile.RelayDialURL)
+			if derr != nil {
+				mgr.Close()
+				return nil, derr
+			}
+			if d.Enabled() {
+				rt.disc = d
+				mgr.SetDiscovery(d)
+			} else {
+				// A host that could not be built because there is no default
+				// credential: discovery is off, the fleet is the hand-listed
+				// peers (the fail-closed default).
+				_ = d.Close()
+			}
+		}
+	}
+	return rt, nil
+}
+
+// Close drops the hub's streams and shuts the discovery host down.
+func (rt *hubRuntime) Close() {
+	rt.mgr.Close()
+	if rt.disc != nil {
+		_ = rt.disc.Close()
+	}
+}
+
+// options projects the runtime into the TUI's hub seams (ADR 0077 decision 4):
+// the peer rows, the favourite pin persisted to settings.yaml, the settings
+// tab's load/save/editor, and the attach hook that re-dials a peer the fleet
+// has no stream for yet.
+func (rt *hubRuntime) options(ctx context.Context, fleet []tui.PeerStream) tui.HubOptions {
+	settings := rt.settings
+	return tui.HubOptions{
 		Fleet: fleet,
 		PeerRows: func() []tui.PeerRow {
-			return mgr.PeerRows(settings.IsFavourite)
+			return rt.mgr.PeerRows(settings.IsFavourite)
 		},
-		Refresh: func() { go mgr.Refresh(ctx) },
+		Refresh: func() { go rt.mgr.Refresh(ctx) },
 		FavouriteToggle: func(name string) bool {
 			pin := settings.ToggleFavourite(name)
-			if err := hub.SaveSettings(settingsPath, settings); err != nil {
-				return pin
-			}
+			_ = hub.SaveSettings(rt.settingsPath, settings)
 			return pin
 		},
 		Clipper: nil,
 		LoadSettings: func() (tui.HubSettings, error) {
-			return hub.SettingsToTUI(settings, peersPath), nil
+			return hub.SettingsToTUI(settings, rt.peersPath), nil
 		},
 		SaveSettings: func(v tui.HubSettings) error {
 			next := hub.SettingsFromTUI(v, settings)
-			if err := hub.SaveSettings(settingsPath, next); err != nil {
+			if err := hub.SaveSettings(rt.settingsPath, next); err != nil {
 				return err
 			}
 			*settings = *next
@@ -115,26 +164,21 @@ func RunHub(ctx context.Context, attachPeer string) error {
 		},
 		OpenEditor: hub.OpenInEditor,
 		Attach: func(name string) (tui.PeerStream, error) {
-			st, ok := mgr.Get(name)
+			st, ok := rt.mgr.Get(name)
 			if !ok {
 				return tui.PeerStream{}, fmt.Errorf("unknown peer %q", name)
 			}
 			if st.Stream == nil {
-				s, err := mgr.Attach(ctx, name)
+				s, err := rt.mgr.Attach(ctx, name)
 				if err != nil {
 					return tui.PeerStream{}, err
 				}
+				st, _ = rt.mgr.Get(name)
 				return tui.PeerStream{Name: name, Status: string(st.Status), Stream: s}, nil
 			}
 			return tui.PeerStream{Name: name, Status: string(st.Status), Stream: st.Stream}, nil
 		},
 	}
-
-	model := tui.NewHubModel(opts)
-	if attachPeer != "" {
-		model.AttachPeer(attachPeer)
-	}
-	return tui.RunHubModel(ctx, model, opts)
 }
 
 // peerStreams projects the hub's peer states into the TUI's fleet: one entry

@@ -75,6 +75,69 @@ The architecture is documented in [`docs/architecture/`](./docs/architecture/):
 Design decisions are recorded as immutable records in [`docs/adr/`](./docs/adr/).
 Work and planning are tracked in Huly; durable design lives in this repo.
 
+## The TUI is the hub
+
+`opennavi portal tui` opens **the hub** (ADR 0077): one model over the
+operator's peer list, holding one portal stream per navi peer, with five tabs —
+`home` (favourite navis at a glance), `navis` (the fleet directory), `chats`
+(foreground conversations across navis), `queue` (every thought, every navi),
+`settings` (the hub's own). A **navi page** is the drill-down — pushed from a
+fleet box, a navis row or a thought — showing that navi's DAG, running thought,
+queue and config over its own stream; `esc` returns to the fleet. There is no
+single-nav mode: a one-entry peer list is the degenerate fleet, and the one-nav
+client roles (`opennavi thought`, `health`, `enqueue`) keep their
+`--url`/`--peer`/`$NAVI_PORTAL` addressing.
+
+### The hub's files
+
+Config dir: `$NAVI_CONFIG_DIR`, else `$XDG_CONFIG_HOME/navi` or
+`~/.config/navi`. State dir: `$NAVI_STATE_DIR`, else `$XDG_STATE_HOME/navi` or
+`~/.local/state/navi`. Nothing secret is stored: credentials are references
+(ADR 0008).
+
+`peers.yaml` (`$NAVI_PEERS` overrides the path) — the list `opennavi portal tui`
+dials. Every entry is configured peer: a `navi` (default) or a `relay`:
+
+```yaml
+peers:
+  - name: bastilli
+    url: http://10.0.0.51:8090
+    credential:                 # a reference, never a key
+      principal: service:cli
+      key: ~/.config/opennavi/bastilli/cli.pem
+      key_id: k1
+  - name: tutore
+    url: http://10.0.0.51:8091
+    credential: {principal: service:cli, key: ~/.config/opennavi/bastilli/cli.pem, key_id: k1}
+  - name: home-relay            # a p2p discovery source
+    kind: relay
+    url: /ip4/203.0.113.9/udp/7300/quic-v1/p2p/<relay-id>
+    scopes: [team/alpha]        # or ["*"] for everything the principal may see
+```
+
+`settings.yaml` (`$NAVI_SETTINGS`) — the hub's own, written by the settings tab
+and the navis tab's `f` pin:
+
+```yaml
+favourites: [bastilli, tutore]
+default_peer: bastilli
+default_credential:             # used for a navi with no per-peer credential
+  principal: user:operator
+  key: ~/.config/opennavi/operator.pem
+  key_id: laptop-1
+theme: auto                     # auto | dark | light
+keymap: default                 # default | vim-like
+refresh: 2s
+telemetry: off
+```
+
+`trust.yaml` (`$NAVI_TRUST`), optional — the pinned public keys a relay's
+presence assertions are verified against (same document as
+`navi.NewFileTrustStore`). Absent, the hub trusts no discovery answer and lists
+no relay navis; a hand-listed peer still works.
+
+The screens themselves are [`docs/design/navi-tui-ux.md`](./docs/design/navi-tui-ux.md).
+
 ## Repository Structure
 
 ```

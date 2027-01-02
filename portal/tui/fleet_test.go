@@ -331,3 +331,143 @@ func TestHubNaviPageDownDrawsNotConnected(t *testing.T) {
 
 var _ = view.Hint
 var _ = thought.ThoughtPending
+
+// TestHubActionRoutesToTheRowsPeer: an action on a row of the merged queue
+// reaches THAT peer's surface and no other (NAVI-1043). Rows from two peers in
+// a row each hit their own peer.
+func TestHubActionRoutesToTheRowsPeer(t *testing.T) {
+	m, bastilli, tutore := hubFleetModel(t)
+	m.goTab(tabQueue)
+	m.refreshList()
+	if len(m.list.Rows) == 0 {
+		t.Fatal("merged queue empty")
+	}
+	// Pick one row from each peer and act on it.
+	var bRow, tRow string
+	for _, r := range m.list.Rows {
+		switch m.queueNaviOf(r.ID) {
+		case "bastilli":
+			bRow = r.ID
+		case "tutore":
+			tRow = r.ID
+		}
+	}
+	if bRow == "" || tRow == "" {
+		t.Fatalf("merged queue missing a row from each peer: bastilli=%q tutore=%q", bRow, tRow)
+	}
+	if err := m.act(bRow, "pause", nil); err != nil {
+		t.Fatalf("act on bastilli row: %v", err)
+	}
+	if err := m.act(tRow, "pause", nil); err != nil {
+		t.Fatalf("act on tutore row: %v", err)
+	}
+	if len(bastilli.surf.acted) != 1 || !strings.Contains(bastilli.surf.acted[0], bRow) {
+		t.Errorf("bastilli surface acted = %v, want exactly %q", bastilli.surf.acted, bRow)
+	}
+	if len(tutore.surf.acted) != 1 || !strings.Contains(tutore.surf.acted[0], tRow) {
+		t.Errorf("tutore surface acted = %v, want exactly %q", tutore.surf.acted, tRow)
+	}
+}
+
+// TestHubDownPeerRefusesCleanly: an action on a row of a down peer refuses
+// with a message naming the peer and why, and writes to NO other peer
+// (NAVI-1043).
+func TestHubDownPeerRefusesCleanly(t *testing.T) {
+	m, bastilli, tutore := hubFleetModel(t)
+	m.goTab(tabQueue)
+	m.SetPeers(func() []PeerRow {
+		return []PeerRow{
+			{Name: "bastilli", Kind: "navi", Status: "busy"},
+			{Name: "tutore", Kind: "navi", Status: "down", Stale: true, LastSeen: time.Now().Add(-4 * time.Minute)},
+		}
+	}, nil)
+	m.loadPeers()
+	m.peersByName["tutore"].Status = "down"
+	m.refreshList()
+	var tRow string
+	for _, r := range m.list.Rows {
+		if m.queueNaviOf(r.ID) == "tutore" {
+			tRow = r.ID
+		}
+	}
+	if tRow == "" {
+		t.Fatal("no tutore row in the merged queue (stale rows must be kept)")
+	}
+	err := m.act(tRow, "pause", nil)
+	if err == nil {
+		t.Fatal("an action on a down peer's row must be refused")
+	}
+	if !strings.Contains(err.Error(), "tutore") {
+		t.Errorf("refusal %q does not name the peer", err.Error())
+	}
+	if len(tutore.surf.acted) != 0 || len(bastilli.surf.acted) != 0 {
+		t.Errorf("a refused write reached a surface: bastilli=%v tutore=%v", bastilli.surf.acted, tutore.surf.acted)
+	}
+}
+
+// TestHubStaleRowKeptWithAge: a row from a disconnected peer stays in the
+// merged queue, marked stale with its age (NAVI-1039), and its chat row stays
+// too.
+func TestHubStaleRowKeptWithAge(t *testing.T) {
+	m, _, _ := hubFleetModel(t)
+	now := time.Now()
+	m.nowFn = func() time.Time { return now }
+	m.SetPeers(func() []PeerRow {
+		return []PeerRow{
+			{Name: "bastilli", Kind: "navi", Status: "busy"},
+			{Name: "tutore", Kind: "navi", Status: "down", Stale: true, LastSeen: now.Add(-4 * time.Minute)},
+		}
+	}, nil)
+	m.loadPeers()
+	m.peersByName["tutore"].Status = "down"
+	m.peersByName["tutore"].updatedAt = now.Add(-4 * time.Minute)
+	m.goTab(tabQueue)
+	m.refreshList()
+	rows := m.list.Rows
+	found := false
+	for _, r := range rows {
+		if m.queueNaviOf(r.ID) == "tutore" {
+			found = true
+			if cell := m.naviCell(r.ID); !strings.Contains(cell, "4m") {
+				t.Errorf("stale row navi cell = %q, want the age mark (4m)", cell)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("a disconnected peer's rows were dropped from the merged queue")
+	}
+	chats := m.chatRows()
+	tc := false
+	for _, c := range chats {
+		if c.Navi == "tutore" {
+			tc = true
+			if !c.Stale {
+				t.Errorf("a disconnected peer's chat row is not marked stale: %+v", c)
+			}
+		}
+	}
+	if !tc {
+		t.Error("a disconnected peer's chat row vanished")
+	}
+}
+
+// TestHubSinglePeerFleetIsTheOldView: with a one-entry fleet the queue rows are
+// that peer's and carry its navi column — the degenerate fleet is the same
+// model, not a second code path (NAVI-1039).
+func TestHubSinglePeerFleetIsTheOldView(t *testing.T) {
+	bastilli := newHubPeerStream("bastilli", []object.Type{thoughtType()}, map[string]object.Object{
+		"b-run": thoughtObj("b-run", "run", "running", true),
+	})
+	m := NewModel(bastilli)
+	m.theme = newThemeFor(false)
+	m.SetPeers(func() []PeerRow { return []PeerRow{{Name: "bastilli", Kind: "navi", Status: "busy"}} }, nil)
+	m.SetPeerStreams([]PeerStream{{Name: "bastilli", Status: "busy", Stream: bastilli}})
+	_ = m.Init()
+	m.refreshList()
+	if m.AttachedPeer() != "bastilli" {
+		t.Errorf("attached = %q, want bastilli", m.AttachedPeer())
+	}
+	if len(m.list.Rows) != 1 || m.queueNaviOf(m.list.Rows[0].ID) != "bastilli" {
+		t.Errorf("single-peer queue = %v, want the one row on bastilli", m.list.Rows)
+	}
+}
