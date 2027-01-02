@@ -121,9 +121,30 @@ func (m *tuiModel) SetPeerStreams(peers []PeerStream) {
 			st.items = old.items
 			st.cursor = old.cursor
 			st.loaded = old.loaded
+			st.updatedAt = old.updatedAt
 		}
 		fleet = append(fleet, st)
 		byName[ps.Name] = st
+	}
+	// A peer the hub no longer holds a stream for (it went down, or the
+	// manager dropped it) is kept in the fleet as a DOWN peer with its loaded
+	// page — its rows stay, marked stale, rather than vanishing from the
+	// cross-navi tables (UX doc §3/§4).
+	for _, old := range m.peerOrder {
+		if _, ok := byName[old.Name]; ok {
+			continue
+		}
+		if old.stream == nil || old.Name == "local" {
+			// The single-stream constructor's placeholder peer is not a fleet
+			// member to keep: replacing the fleet replaces it.
+			continue
+		}
+		down := *old
+		down.stream = nil
+		down.feed = nil
+		down.Status = "down"
+		fleet = append(fleet, &down)
+		byName[down.Name] = &down
 	}
 	m.peersByName = byName
 	m.peerOrder = fleet
@@ -353,6 +374,9 @@ func (m *tuiModel) peerPage(st *peerState, t object.Type) []object.Object {
 			out = append(out, o)
 		}
 		return out
+	}
+	if st.stream == nil {
+		return nil
 	}
 	objs, _, err := st.stream.Objects().List(t.Name, object.Query{Limit: listPage})
 	if err != nil {

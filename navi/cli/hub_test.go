@@ -2,6 +2,11 @@ package cli
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/pem"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -199,4 +204,96 @@ func TestHubRuntimeDiscoversARelayPeerIsNotAPortal(t *testing.T) {
 	if !found {
 		t.Error("the relay row is missing from the fleet table")
 	}
+}
+
+// TestHubRuntimeWiresDiscoveryForARelayPeer: a peers.yaml with a relay entry,
+// a trust store, and a default_credential builds and installs the Discovery
+// (NAVI-1044) — and the fail-closed defaults hold: no trust store, or no
+// default_credential, leaves discovery off and the relay row says why.
+func TestHubRuntimeWiresDiscoveryForARelayPeer(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv(hub.EnvConfigDir, dir)
+	t.Setenv(hub.EnvStateDir, filepath.Join(dir, "state"))
+	t.Setenv(hub.EnvPeers, "")
+	t.Setenv(hub.EnvSettings, "")
+	t.Setenv(hub.EnvTrust, "")
+
+	relayPeer := "  - name: home-relay\n    kind: relay\n    url: /ip4/127.0.0.1/tcp/7300/p2p/abc\n    scopes: [\"*\"]\n"
+	peersPath := filepath.Join(dir, "peers.yaml")
+	if err := os.WriteFile(peersPath, []byte("peers:\n"+relayPeer), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pf, err := hub.LoadPeers(peersPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// No trust store: discovery is off, and the relay row says why.
+	settings, _ := hub.LoadSettings(filepath.Join(dir, "settings.yaml"))
+	rtOff, err := newHubRuntime(context.Background(), pf, settings, peersPath, filepath.Join(dir, "settings.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rtOff.Close()
+	if rtOff.disc != nil {
+		t.Fatal("discovery must be off with no trust store")
+	}
+	rtOff.mgr.Refresh(context.Background())
+	st, _ := rtOff.mgr.Get("home-relay")
+	if st.Status != hub.StatusUnreachable || st.Reason == "" {
+		t.Errorf("relay row with no trust store = %+v, want unreachable with a stated reason", st)
+	}
+
+	// A trust store but NO default_credential: still off (no host to ask from).
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	trustPath := filepath.Join(dir, "trust.yaml")
+	doc := "principals:\n  - ref: navi:alpha\n    keys:\n      - id: k1\n        type: ed25519\n        public_key: " +
+		base64.StdEncoding.EncodeToString(pub) + "\n"
+	if err := os.WriteFile(trustPath, []byte(doc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(hub.EnvTrust, trustPath)
+	rtNoCred, err := newHubRuntime(context.Background(), pf, settings, peersPath, filepath.Join(dir, "settings.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rtNoCred.Close()
+	if rtNoCred.disc != nil {
+		t.Fatal("discovery must be off with no default_credential (no host to ask from)")
+	}
+	rtNoCred.mgr.Refresh(context.Background())
+	st2, _ := rtNoCred.mgr.Get("home-relay")
+	if st2.Reason == "" {
+		t.Errorf("relay row with a trust store but no credential = %+v, want a stated reason", st2)
+	}
+
+	// Both a trust store and a default_credential: discovery is installed.
+	keyPath := writeHubKeyPEM(t, filepath.Join(dir, "hub.pem"), priv)
+	s := hub.DefaultSettings()
+	s.DefaultCredential = &hub.Credential{Principal: "navi:hub", Key: keyPath, KeyID: "hub-1"}
+	rtOn, err := newHubRuntime(context.Background(), pf, s, peersPath, filepath.Join(dir, "settings.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rtOn.Close()
+	if rtOn.disc == nil || !rtOn.disc.Enabled() {
+		t.Fatal("discovery must be installed with a trust store + default_credential + relay peer")
+	}
+}
+
+// writeHubKeyPEM writes an Ed25519 private key as PKCS#8 PEM (what
+// gateway.LoadEd25519Key and navi.WithIdentity read).
+func writeHubKeyPEM(t *testing.T, path string, priv ed25519.PrivateKey) string {
+	t.Helper()
+	der, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
 }

@@ -246,6 +246,22 @@ func (m *PeerManager) Peers() []PeerState {
 	return out
 }
 
+// Streams returns every portal stream the manager currently holds open, in
+// peer-list order (ADR 0077 decision 2): one per reachable navi peer, the
+// same streams Peers() carries in PeerState.Stream. It is what a caller pumps
+// (the hub TUI's per-peer feed pumps).
+func (m *PeerManager) Streams() []Stream {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]Stream, 0, len(m.open))
+	for _, p := range m.peers {
+		if c, ok := m.open[p.Name]; ok {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
 // Get returns one peer's tracked state and whether it exists.
 func (m *PeerManager) Get(name string) (PeerState, bool) {
 	m.mu.RLock()
@@ -367,6 +383,12 @@ func (m *PeerManager) Close() {
 	}
 	for _, st := range m.byName {
 		st.Stream = nil
+		if st.Status == StatusBusy || st.Status == StatusIdle {
+			// The stream is gone with the manager: the row must not keep
+			// reading as reachable with nothing behind it.
+			st.Status = StatusDown
+			st.Reason = "hub closed"
+		}
 	}
 	m.mu.Unlock()
 	for _, c := range clients {
@@ -469,6 +491,15 @@ func (m *PeerManager) refreshOne(ctx context.Context, p Peer) {
 		if st, ok := m.byName[p.Name]; ok && st.Status == "" {
 			st.Status = StatusUnreachable
 		}
+		// A relay with no discovery to ask (no trust store, or no credential
+		// to build the hub host from) is INERT, and the row says why rather
+		// than pretending the relay refused (NAVI-1044, the fail-closed
+		// default).
+		if m.discovery == nil || !m.discovery.Enabled() {
+			if st, ok := m.byName[p.Name]; ok && st.Status == StatusUnreachable {
+				st.Reason = "discovery is off: the hub has no trust store (trust.yaml) or no default_credential to ask a relay with"
+			}
+		}
 		m.mu.Unlock()
 		return
 	}
@@ -480,6 +511,12 @@ func (m *PeerManager) refreshOne(ctx context.Context, p Peer) {
 // configured navi reached by gateway url and a relay-discovered navi reached
 // by multiaddress differ only in the transport (ADR 0072).
 func (m *PeerManager) refreshPortal(ctx context.Context, p Peer, endpoint, peerID string, addrs []string) {
+	m.mu.RLock()
+	closed := m.closed
+	m.mu.RUnlock()
+	if closed {
+		return
+	}
 	client := m.openStreamFor(p.Name)
 	opened := client != nil
 	if client == nil {
@@ -513,19 +550,14 @@ func (m *PeerManager) refreshPortal(ctx context.Context, p Peer, endpoint, peerI
 		} else {
 			_ = client.Close()
 		}
-		// A stream that opened but whose surface cannot be read is a door
-		// that reported failed (the UX doc's `degraded`) when the surface
-		// itself refused the read; a peer whose gateway has gone away from
-		// under an opened stream is `unreachable` — the next refresh dials
-		// again. The distinction matters on the serr: a policy refusal is a
-		// degraded door, a transport failure is an unreachable peer.
-		status := StatusDegraded
-		if isTransportErr(serr) || opened {
-			status = StatusUnreachable
-		}
+		// The status word for a read that failed:
+		//   - a principal POLICY refusal (403 / unauthorized): the navi
+		//     answered and said no — a door reported failed, `degraded`;
+		//   - anything else (transport failed, the peer is gone): the peer
+		//     is not answering — `unreachable`, and the next refresh dials
+		//     again.
+		status := StatusUnreachable
 		if isPolicyRefusal(serr) {
-			// The navi answered and refused this principal a read: the door
-			// reported failed — honest `degraded`, with the reason kept.
 			status = StatusDegraded
 		}
 		m.fail(p.Name, status, serr)
@@ -542,29 +574,29 @@ func (m *PeerManager) refreshPortal(ctx context.Context, p Peer, endpoint, peerI
 			m.fail(p.Name, StatusDown, err)
 			return
 		}
-		m.success(p.Name, stats, name)
 		// A stats-only dial keeps its stream when the peer answered: the
 		// model may attach to it next (ADR 0077 decision 2). The stream is
-		// the hub's from here on and is closed by Close.
+		// the hub's from here on and is closed by Close. Record the stream
+		// FIRST (under the lock, refusing if the manager closed meanwhile),
+		// so a closed manager never reports a reachable peer with no stream.
 		m.mu.Lock()
-		if !m.closed {
-			if _, exists := m.open[p.Name]; !exists {
-				m.open[p.Name] = client
-				if st, ok := m.byName[p.Name]; ok {
-					st.Stream = client
-				}
-			} else {
-				// Lost the race to an Attach: close ours, keep theirs.
-				m.mu.Unlock()
-				_ = client.Close()
-				return
-			}
-		} else {
+		if m.closed {
 			m.mu.Unlock()
 			_ = client.Close()
 			return
 		}
+		if _, exists := m.open[p.Name]; exists {
+			// Lost the race to an Attach: close ours, keep theirs.
+			m.mu.Unlock()
+			_ = client.Close()
+			return
+		}
+		m.open[p.Name] = client
+		if st, ok := m.byName[p.Name]; ok {
+			st.Stream = client
+		}
 		m.mu.Unlock()
+		m.success(p.Name, stats, name)
 		return
 	}
 	m.success(p.Name, stats, name)

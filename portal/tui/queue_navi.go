@@ -58,7 +58,7 @@ func (m *tuiModel) queueNaviOf(id string) string {
 func (m *tuiModel) queuePeersDown(name string) (bool, time.Time) {
 	for _, p := range m.peers {
 		if p.Name == name {
-			down := p.Status == "down" || p.Status == "unreachable" || p.Status == ""
+			down := p.Status == "down" || p.Status == "unreachable"
 			return down, p.LastSeen
 		}
 	}

@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
 
 	"github.com/flintwillow-software/opennavi/hub"
 	"github.com/flintwillow-software/opennavi/portal/tui"
@@ -89,6 +90,8 @@ type hubRuntime struct {
 	peersFile    *hub.PeersFile
 	peersPath    string
 	settingsPath string
+	// refreshing guards the TUI's `r` refresh against stacking dials.
+	refreshing atomic.Bool
 }
 
 // newHubRuntime builds the manager over the loaded peer list and settings, plus
@@ -144,7 +147,15 @@ func (rt *hubRuntime) options(ctx context.Context, fleet []tui.PeerStream) tui.H
 		PeerRows: func() []tui.PeerRow {
 			return rt.mgr.PeerRows(settings.IsFavourite)
 		},
-		Refresh: func() { go rt.mgr.Refresh(ctx) },
+		Refresh: func() {
+			// One refresh at a time: pressing `r` twice must not stack dials.
+			if rt.refreshing.CompareAndSwap(false, true) {
+				go func() {
+					defer rt.refreshing.Store(false)
+					rt.mgr.Refresh(ctx)
+				}()
+			}
+		},
 		FavouriteToggle: func(name string) bool {
 			pin := settings.ToggleFavourite(name)
 			_ = hub.SaveSettings(rt.settingsPath, settings)

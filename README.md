@@ -138,6 +138,25 @@ no relay navis; a hand-listed peer still works.
 
 The screens themselves are [`docs/design/navi-tui-ux.md`](./docs/design/navi-tui-ux.md).
 
+### Migration from `opennavi portal tui --url …`
+
+The single-nav attach is gone (ADR 0077 decision 5). An old script line
+
+```bash
+opennavi portal tui --url http://10.0.0.51:8090 --principal service:cli --key ~/.config/opennavi/bastilli/cli.pem --key-id k1
+```
+
+becomes a peer entry in `peers.yaml` (the credential is the same reference) and
+one command:
+
+```bash
+opennavi portal tui                    # the fleet
+opennavi portal tui --peer bastilli    # start with bastilli attached
+```
+
+The one-nav admin verbs are unchanged: `opennavi thought`, `opennavi health`,
+and `opennavi enqueue` still take `--url` / `--peer` / `$NAVI_PORTAL`.
+
 ## Repository Structure
 
 ```
